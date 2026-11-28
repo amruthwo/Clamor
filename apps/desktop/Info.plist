@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Merged into the macOS app's Info.plist by Tauri. Since macOS 15 an app must be allowed to
+     reach devices on the local network; without these, finding a swarm (Bonjour) and connecting
+     to a coordinator's address can be blocked silently. -->
+<plist version="1.0">
+<dict>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Clamor finds your swarm and shares work with your other devices on this network.</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_clamor._tcp</string>
+  </array>
+</dict>
+</plist>

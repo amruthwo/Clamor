@@ -66,6 +66,21 @@ jobs:
             sleep 30
           done
           exit 1
+      - name: Check the macOS signature
+        if: runner.os == 'macOS'
+        shell: bash
+        # Without a valid signature (ad-hoc here: no Apple developer account), a downloaded app is
+        # refused as "damaged". Tauri deletes the loose .app after making the .dmg, so check the
+        # app inside the .dmg (what people install): the app and the bundled clamor-node.
+        run: |
+          set -euo pipefail
+          dmg=$(find apps/desktop/target/${{ matrix.target }}/release/bundle/dmg -name '*.dmg' | head -1)
+          mnt=$(mktemp -d)
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg"
+          app=$(find "$mnt" -maxdepth 1 -name '*.app' | head -1)
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dv "$app/Contents/MacOS/clamor-node" 2>&1 | grep -E "Signature=adhoc|Authority="
+          hdiutil detach "$mnt"
       - name: Flatpak
         if: matrix.flatpak
         # Flathub's builder runs sandboxed and needs a session bus, which a headless runner lacks.

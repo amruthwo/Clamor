@@ -304,7 +304,9 @@ impl LlamaStage {
         let is_tail = layers.end == hp.n_layer && !(layers == (0..0) && is_head);
 
         unsafe {
-            let dev = sys::ggml_backend_dev_get(opts.device);
+            // CPU_DEVICE reaches the CPU directly: listing devices starts every compiled-in GPU
+            // backend, and Metal's start on a hosted Mac's virtual GPU sometimes hangs.
+            let dev = if opts.device == crate::CPU_DEVICE { sys::ggml_backend_reg_dev_get(sys::ggml_backend_cpu_reg(), 0) } else { sys::ggml_backend_dev_get(opts.device) };
             if dev.is_null() {
                 return Err(Error::NoDevice(opts.device.to_string()));
             }

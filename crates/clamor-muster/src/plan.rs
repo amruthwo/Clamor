@@ -166,6 +166,23 @@ pub fn catalog(q: Quant) -> Vec<ModelSpec> {
 
 // ---------------------------------------------------------------- nodes
 
+/// Memory always left free on a device, on top of its owner's RAM share.
+pub const RAM_MARGIN: u64 = 512 << 20;
+
+/// What a device may give the swarm right now: its owner's share of all its memory, but never
+/// more than what is free (less a margin). The planner and the device's own check before loading
+/// use this same rule, so a plan the planner makes is one the device accepts.
+pub fn ram_budget(max_ram_fraction: f32, ram_available: u64, ram_total: u64) -> u64 {
+    let share = (ram_total as f64 * max_ram_fraction.clamp(0.0, 1.0) as f64) as u64;
+    share.min(ram_available.saturating_sub(RAM_MARGIN))
+}
+
+/// What the planner fills with layers: a device's budget less room for its stage's working
+/// memory (scratch, fixed overhead) and some to spare, so a plan never needs every last byte.
+pub fn planning_budget(budget: u64) -> f64 {
+    (budget as f64 * 0.9 - (384u64 << 20) as f64).max(0.0)
+}
+
 /// A device reduced to what the planner needs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlanNode {
@@ -198,10 +215,11 @@ pub fn plan_nodes(reports: &[NodeReport], coordinator: Option<&NodeId>) -> Vec<P
                 .filter(|_| bench.accel_mem_bw_gbps.is_some());
             let (base_mem, bw, gflops) = match accel {
                 Some(a) => {
-                    let mem = if a.unified { r.info.ram_available_bytes.min(a.mem_bytes) } else { a.mem_bytes };
+                    let ram = ram_budget(r.policy.max_ram_fraction, r.info.ram_available_bytes, r.info.ram_total_bytes);
+                    let mem = if a.unified { ram.min(a.mem_bytes) } else { (a.mem_bytes as f64 * r.policy.max_ram_fraction as f64) as u64 };
                     (mem, bench.accel_mem_bw_gbps.unwrap_or(bench.mem_bw_gbps), bench.accel_tflops.map(|t| t * 1000.0).unwrap_or(bench.cpu_gflops_mt))
                 }
-                None => (r.info.ram_available_bytes, bench.mem_bw_gbps, bench.cpu_gflops_mt),
+                None => (ram_budget(r.policy.max_ram_fraction, r.info.ram_available_bytes, r.info.ram_total_bytes), bench.mem_bw_gbps, bench.cpu_gflops_mt),
             };
             let is_coord = coordinator.map(|c| c == &r.info.id).unwrap_or(false);
             let (rtt, mbps, measured) = if is_coord { (0.0, LOCAL_LINK_MBPS, true) } else { match &r.link {
@@ -217,7 +235,7 @@ pub fn plan_nodes(reports: &[NodeReport], coordinator: Option<&NodeId>) -> Vec<P
             } };
             Some(PlanNode {
                 id: r.info.id.clone(),
-                mem_budget_bytes: base_mem as f64 * r.policy.max_ram_fraction as f64,
+                mem_budget_bytes: planning_budget(base_mem),
                 mem_bw_gbps: bw,
                 gflops,
                 rtt_ms: if is_coord { 0.0 } else { rtt },

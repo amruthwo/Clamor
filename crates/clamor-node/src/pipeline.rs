@@ -185,23 +185,33 @@ pub fn stage_memory(sizes: &HashMap<String, u64>, hp: &LlamaHparams, layers: std
     Ok(StageMemory { weights, kv_per_request, working: STAGE_OVERHEAD + scratch })
 }
 
-/// Most requests every stage can hold at once within its node's budget (capped at 8), or an
-/// explanation naming the stage that cannot fit even one.
-pub fn fit_requests(stages: &[(NodeId, StageMemory, u64)]) -> std::result::Result<u32, String> {
-    let mut best = 8u32;
+/// Most conversations a pipeline reserves memory for at once.
+pub const MAX_PARALLEL: u32 = 4;
+
+/// Memory a stage leaves unused in its budget: free memory moves a little between planning and
+/// loading, and a plan that needs every last byte is refused by the device's own check.
+pub fn headroom(budget: u64) -> u64 {
+    (budget / 10).max(256 << 20)
+}
+
+/// Most requests every stage can hold at once within its node's budget, less headroom (at most
+/// MAX_PARALLEL), or the index of the stage that cannot fit even one and why.
+pub fn fit_requests(stages: &[(NodeId, StageMemory, u64)]) -> std::result::Result<u32, (usize, String)> {
+    let mut best = MAX_PARALLEL;
     for (i, (node, m, budget)) in stages.iter().enumerate() {
+        let room = budget.saturating_sub(headroom(*budget));
         let fixed = m.weights + m.working;
-        let fits = if m.kv_per_request == 0 { u32::MAX as u64 } else { budget.saturating_sub(fixed) / m.kv_per_request };
-        if fixed > *budget || fits == 0 {
-            return Err(format!(
+        let fits = if m.kv_per_request == 0 { u32::MAX as u64 } else { room.saturating_sub(fixed) / m.kv_per_request };
+        if fixed > room || fits == 0 {
+            return Err((i, format!(
                 "stage {i} on {node} needs {:.1} GB ({:.1} GB of weights, {:.2} GB of context per request) but may use {:.1} GB: give it fewer layers, use a smaller context (ctx), or raise its RAM share",
                 m.need(1) as f64 / 1e9,
                 m.weights as f64 / 1e9,
                 m.kv_per_request as f64 / 1e9,
-                *budget as f64 / 1e9
-            ));
+                room as f64 / 1e9
+            )));
         }
-        best = best.min(fits.min(8) as u32);
+        best = best.min(fits.min(MAX_PARALLEL as u64) as u32);
     }
     Ok(best)
 }
@@ -320,35 +330,14 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
             Err(e) => (hp, None, Some(e.to_string())),
         }
     };
-    let n_ctx = req.ctx.unwrap_or(2048).clamp(16, hp.n_ctx_train.max(16));
+    // Thinking models (a "</think>" token) get a longer default context: their thinking alone
+    // often runs past 1,000 tokens before the answer starts.
+    let thinks = tokenizer.as_ref().is_some_and(|t| t.token_id("</think>").is_some());
+    let n_ctx = req.ctx.unwrap_or(if thinks { 4096 } else { 2048 }).clamp(16, hp.n_ctx_train.max(16));
 
-    let layout: Vec<(NodeId, u32, u32)> = match &req.stages {
-        Some(specs) => specs.iter().map(|s| (NodeId(s.node.clone()), s.layers[0], s.layers[1])).collect(),
-        None => {
-            let (reports, coord) = {
-                let sw = shared.lock().unwrap();
-                let r: Vec<NodeReport> = sw
-                    .nodes
-                    .values()
-                    .filter(|e| matches!(e.state, NodeState::Ready | NodeState::Busy) && e.paused.is_none())
-                    .map(|e| e.report.clone())
-                    .collect();
-                (r, sw.coordinator.clone())
-            };
-            let nodes = plan::plan_nodes(&reports, Some(&coord));
-            let p = plan::plan_model_with(&model_spec(&req.model, info.size, &hp), n_ctx, &nodes, plan::Topology::Ring);
-            if !p.feasible {
-                bail!("the planner found no layout that fits: {}", p.notes.join("; "));
-            }
-            p.stages.iter().map(|s| (s.node.clone(), s.layer_start, s.layer_end)).collect()
-        }
-    };
-    let layout = normalize(layout, &coordinator, hp.n_layer)?;
-    let n = layout.len() as u32;
-
-    // Memory: size every stage, then allow as many simultaneous requests as all of them fit.
-    let (max_requests, needs) = if req.ignore_limits {
-        (8, vec![None; layout.len()])
+    // Tensor sizes, to size every stage exactly (skipped when limits are ignored).
+    let sizes: Option<HashMap<String, u64>> = if req.ignore_limits {
+        None
     } else {
         let table = if holders.contains(&coordinator) {
             let p = meta_path.clone();
@@ -361,12 +350,46 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
             let (name, key) = (req.model.clone(), engine.share_key.clone());
             tokio::task::spawn_blocking(move || crate::share::fetch_tensor_table(&src, &name, key.as_ref())).await??
         };
-        let sizes: HashMap<String, u64> = table.into_iter().collect();
+        Some(table.into_iter().collect())
+    };
+
+    // The planner's view of the devices (when it chooses the layout). If a stage it planned turns
+    // out not to fit when sized exactly, that device is planned with less and the planner tries
+    // again, rather than failing the start.
+    let mut planner_nodes: Option<Vec<plan::PlanNode>> = None;
+    let mut replans = 0;
+    let (layout, max_requests, needs) = loop {
+        let layout: Vec<(NodeId, u32, u32)> = match &req.stages {
+            Some(specs) => specs.iter().map(|s| (NodeId(s.node.clone()), s.layers[0], s.layers[1])).collect(),
+            None => {
+                if planner_nodes.is_none() {
+                    let sw = shared.lock().unwrap();
+                    let reports: Vec<NodeReport> = sw
+                        .nodes
+                        .values()
+                        .filter(|e| matches!(e.state, NodeState::Ready | NodeState::Busy) && e.paused.is_none())
+                        .map(|e| e.report.clone())
+                        .collect();
+                    planner_nodes = Some(plan::plan_nodes(&reports, Some(&sw.coordinator)));
+                }
+                let p = plan::plan_model_with(&model_spec(&req.model, info.size, &hp), n_ctx, planner_nodes.as_ref().unwrap(), plan::Topology::Ring);
+                if !p.feasible {
+                    bail!("the planner found no layout that fits: {}", p.notes.join("; "));
+                }
+                p.stages.iter().map(|s| (s.node.clone(), s.layer_start, s.layer_end)).collect()
+            }
+        };
+        let layout = normalize(layout, &coordinator, hp.n_layer)?;
+        let Some(sizes) = &sizes else {
+            let n = layout.len();
+            break (layout, 8, vec![None; n]);
+        };
+        // Memory: size every stage, then allow as many simultaneous requests as all of them fit.
         let plans: Vec<(NodeId, StageMemory, u64)> = {
             let sw = shared.lock().unwrap();
             let mut v = Vec::new();
             for (i, (node, a, b)) in layout.iter().enumerate() {
-                let m = stage_memory(&sizes, &hp, *a..*b, i == 0, n_ctx)?;
+                let m = stage_memory(sizes, &hp, *a..*b, i == 0, n_ctx)?;
                 let e = sw.nodes.get(node).ok_or_else(|| anyhow!("unknown node {node}"))?;
                 // Memory this node's stage in the pipeline being replaced will give back.
                 let freed: u64 = sw.pipeline.as_ref().map(|p| p.stages.iter().filter(|s| &s.node == node).map(|s| s.need_bytes).sum()).unwrap_or(0);
@@ -375,9 +398,20 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
             }
             v
         };
-        let r = fit_requests(&plans).map_err(|e| anyhow!(e))?;
-        (r, plans.iter().map(|(_, m, _)| Some(m.need(r))).collect())
+        match fit_requests(&plans) {
+            Ok(r) => break (layout, r, plans.iter().map(|(_, m, _)| Some(m.need(r))).collect()),
+            Err((i, why)) => {
+                let Some(nodes) = planner_nodes.as_mut().filter(|_| replans < 4) else { bail!(why) };
+                let (node, m, budget) = &plans[i];
+                let over = (m.need(1) + headroom(*budget)).saturating_sub(*budget) as f64;
+                let Some(n) = nodes.iter_mut().find(|n| &n.id == node) else { bail!(why) };
+                println!("replanning: {why}");
+                n.mem_budget_bytes = (n.mem_budget_bytes - over - n.mem_budget_bytes * 0.05).max(0.0);
+                replans += 1;
+            }
+        }
     };
+    let n = layout.len() as u32;
 
     // Resolve how stages reach each other, and claim the epoch, under one lock.
     let (epoch, assigns, senders) = {
@@ -605,14 +639,34 @@ mod tests {
 
     #[test]
     fn requests_are_capped_to_what_every_stage_fits() {
-        let m = StageMemory { weights: 1000, kv_per_request: 100, working: 0 };
+        const G: u64 = 1 << 30;
+        let m = StageMemory { weights: 4 * G, kv_per_request: G, working: 0 };
         let st = |b| (id("a"), m, b);
-        assert_eq!(fit_requests(&[st(1350)]), Ok(3), "room for 3 KV caches");
-        assert_eq!(fit_requests(&[st(1_000_000)]), Ok(8), "never more than 8");
-        assert_eq!(fit_requests(&[st(1_000_000), st(1250)]), Ok(2), "the tightest stage decides");
-        let e = fit_requests(&[st(1050)]).unwrap_err();
-        assert!(e.contains("stage 0 on a") && e.contains("may use"), "{e}");
-        assert!(fit_requests(&[st(900)]).is_err(), "weights alone do not fit");
+        assert_eq!(fit_requests(&[st(8 * G)]), Ok(3), "room for 3 KV caches in 8 GB less 10% headroom");
+        assert_eq!(fit_requests(&[st(1000 * G)]), Ok(MAX_PARALLEL), "never more than MAX_PARALLEL");
+        assert_eq!(fit_requests(&[st(1000 * G), st(7 * G)]), Ok(2), "the tightest stage decides");
+        let (i, e) = fit_requests(&[st(1000 * G), st(5 * G + G / 4)]).unwrap_err();
+        assert_eq!(i, 1, "names the stage");
+        assert!(e.contains("stage 1 on a") && e.contains("may use"), "{e}");
+        assert!(fit_requests(&[st(3 * G)]).is_err(), "weights alone do not fit");
+    }
+
+    /// Regression (user report, 2026-11-28): a plan that needed every byte of a device's budget
+    /// was refused by the device's own check moments later. Every stage now keeps headroom.
+    #[test]
+    fn a_plan_never_needs_the_whole_budget() {
+        const G: u64 = 1 << 30;
+        for budget in [2 * G, 7 * G, 30 * G] {
+            for kv in [G / 8, G] {
+                let m = StageMemory { weights: G, kv_per_request: kv, working: 256 << 20 };
+                if let Ok(r) = fit_requests(&[(id("a"), m, budget)]) {
+                    assert!(m.need(r) + headroom(budget) <= budget, "budget {budget}, kv {kv}: {r} requests leave no headroom");
+                }
+            }
+        }
+        // The planner fills less than the device's budget, leaving room for working memory.
+        assert!(plan::planning_budget(4 * G) < (4 * G) as f64 * 0.95 - (256u64 << 20) as f64);
+        assert_eq!(plan::planning_budget(100 << 20), 0.0, "a nearly full device gets no layers");
     }
 
     #[test]

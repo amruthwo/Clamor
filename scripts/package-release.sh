@@ -12,6 +12,11 @@ stage="$(mktemp -d)/$name"
 mkdir -p "$stage"
 for b in clamor-node clamor-muster; do cp "$bin_dir/$b$exe" "$stage/"; done
 cp README.md LICENSE "$stage/"
+# Windows Vulkan builds: the Vulkan loader (Apache-2.0) next to the .exe, so Clamor starts on PCs
+# without a Vulkan driver too.
+if [[ -n "$exe" && "$variant" == vulkan ]]; then
+  cp "${VULKAN_LOADER_DLL:?VULKAN_LOADER_DLL must name vulkan-1.dll}" "$stage/vulkan-1.dll"
+fi
 if [[ -n "$exe" ]]; then
   file="$name.zip"; (cd "$(dirname "$stage")" && 7z a -tzip -bso0 "$out/$file" "$name" >/dev/null)
 else

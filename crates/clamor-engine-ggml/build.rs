@@ -119,7 +119,16 @@ fn main() {
             }
         }
         // ggml-cpu reads CPU info from the registry (RegOpenKeyExA etc.).
-        "windows" => println!("cargo:rustc-link-lib=advapi32"),
+        "windows" => {
+            println!("cargo:rustc-link-lib=advapi32");
+            if on("vulkan") {
+                // The Vulkan SDK's import library; vulkan-1.dll itself ships next to the .exe.
+                if let Ok(sdk) = env::var("VULKAN_SDK") {
+                    println!("cargo:rustc-link-search=native={sdk}/Lib");
+                }
+                println!("cargo:rustc-link-lib=vulkan-1");
+            }
+        }
         "android" => {
             println!("cargo:rustc-link-lib=c++_shared");
             println!("cargo:rustc-link-lib=log");

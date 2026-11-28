@@ -33,6 +33,7 @@ jobs:
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, variant: cpu, cpu: armv8.2-a+dotprod+fp16, features: "" }
           # Apple's arm64 default already includes dotprod/fp16 (it targets the M1).
           - { os: macos-15, target: aarch64-apple-darwin, variant: metal, cpu: generic, features: metal }
+          - { os: windows-2022, target: x86_64-pc-windows-msvc, variant: vulkan, cpu: x86-64-v3, features: vulkan }
           - { os: windows-2022, target: x86_64-pc-windows-msvc, variant: cpu, cpu: x86-64-v3, features: "" }
           # Android (Termux) until the app exists.
           - { os: ubuntu-24.04, target: aarch64-linux-android, variant: cpu, cpu: armv8.2-a+dotprod+fp16, features: "", android: true }
@@ -46,6 +47,22 @@ jobs:
       - name: Vulkan SDK (Linux)
         if: matrix.variant == 'vulkan'
         run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources; sudo apt-get update && sudo apt-get install -y libvulkan-dev glslc spirv-headers
+      - name: Vulkan SDK (Windows)
+        if: runner.os == 'Windows' && contains(matrix.features, 'vulkan')
+        shell: pwsh
+        # Headers, vulkan-1.lib and glslc to build ggml's Vulkan backend; vulkan-1.dll (the Vulkan
+        # loader, Apache-2.0) ships next to clamor-node.exe so it starts on PCs without a Vulkan
+        # driver too (it then finds no GPU and runs on the CPU).
+        run: |
+          $v = "1.4.309.0"
+          Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$v/windows/VulkanSDK-$v-Installer.exe" -OutFile vk.exe
+          Start-Process -Wait -FilePath .\vk.exe -ArgumentList "--root","C:\VulkanSDK","--accept-licenses","--default-answer","--confirm-command","install"
+          "VULKAN_SDK=C:\VulkanSDK" | Out-File -Append $env:GITHUB_ENV
+          "C:\VulkanSDK\Bin" | Out-File -Append $env:GITHUB_PATH
+          $dll = Get-ChildItem -Recurse -Filter vulkan-1.dll C:\VulkanSDK, C:\Windows\System32 -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $dll) { throw "vulkan-1.dll not found in the SDK or System32" }
+          "VULKAN_LOADER_DLL=$($dll.FullName)" | Out-File -Append $env:GITHUB_ENV
+          Write-Host "Vulkan loader: $($dll.FullName)"
       - name: Android NDK
         if: matrix.android
         id: ndk
@@ -69,6 +86,8 @@ jobs:
         shell: bash
         run: |
           B=target/${{ matrix.target }}/release/clamor-node
+          # As shipped: the Vulkan loader next to the .exe (Windows Vulkan build).
+          if [ -n "${VULKAN_LOADER_DLL:-}" ]; then cp "$VULKAN_LOADER_DLL" target/${{ matrix.target }}/release/; fi
           $B version
           $B version --json | grep -q '"variant": "${{ matrix.variant }}"'
           $B devices

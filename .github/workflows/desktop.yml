@@ -29,7 +29,7 @@ jobs:
           - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, cpu: x86-64-v3, features: vulkan, bundles: "deb,rpm,appimage", flatpak: true }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, cpu: armv8.2-a+dotprod+fp16, features: vulkan, bundles: "deb,rpm", flatpak: true }
           - { os: macos-15, target: aarch64-apple-darwin, cpu: generic, features: metal, bundles: dmg }
-          - { os: windows-2022, target: x86_64-pc-windows-msvc, cpu: x86-64-v3, features: "", bundles: nsis }
+          - { os: windows-2022, target: x86_64-pc-windows-msvc, cpu: x86-64-v3, features: vulkan, bundles: nsis }
     env:
       CLAMOR_GGML_CPU: ${{ matrix.cpu }}
       CLAMOR_TARGET: ${{ matrix.target }}
@@ -46,6 +46,22 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf \
             libvulkan-dev glslc spirv-headers flatpak
+      - name: Vulkan SDK (Windows)
+        if: runner.os == 'Windows' && contains(matrix.features, 'vulkan')
+        shell: pwsh
+        # Headers, vulkan-1.lib and glslc to build ggml's Vulkan backend; vulkan-1.dll (the Vulkan
+        # loader, Apache-2.0) ships next to clamor-node.exe so it starts on PCs without a Vulkan
+        # driver too (it then finds no GPU and runs on the CPU).
+        run: |
+          $v = "1.4.309.0"
+          Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$v/windows/VulkanSDK-$v-Installer.exe" -OutFile vk.exe
+          Start-Process -Wait -FilePath .\vk.exe -ArgumentList "--root","C:\VulkanSDK","--accept-licenses","--default-answer","--confirm-command","install"
+          "VULKAN_SDK=C:\VulkanSDK" | Out-File -Append $env:GITHUB_ENV
+          "C:\VulkanSDK\Bin" | Out-File -Append $env:GITHUB_PATH
+          $dll = Get-ChildItem -Recurse -Filter vulkan-1.dll C:\VulkanSDK, C:\Windows\System32 -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $dll) { throw "vulkan-1.dll not found in the SDK or System32" }
+          "VULKAN_LOADER_DLL=$($dll.FullName)" | Out-File -Append $env:GITHUB_ENV
+          Write-Host "Vulkan loader: $($dll.FullName)"
       - name: Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
       - name: clamor-node
@@ -53,6 +69,8 @@ jobs:
         run: |
           F="${{ matrix.features }}"
           if [ -n "$F" ]; then apps/desktop/prepare.sh --features "$F"; else apps/desktop/prepare.sh; fi
+          # Windows + Vulkan: the loader goes next to clamor-node.exe (tauri.windows.conf.json).
+          if [ -n "${VULKAN_LOADER_DLL:-}" ]; then cp "$VULKAN_LOADER_DLL" apps/desktop/binaries/vulkan-1.dll; fi
       - name: App and installers
         working-directory: apps/desktop
         shell: bash

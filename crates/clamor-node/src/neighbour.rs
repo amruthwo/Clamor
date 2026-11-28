@@ -11,13 +11,11 @@
 use clamor_muster::probe::Load;
 use clamor_proto::{Participation, Policy, PowerState};
 
-/// Memory always left free, on top of the policy share.
-pub const RAM_MARGIN: u64 = 512 << 20;
+pub use clamor_muster::plan::RAM_MARGIN;
 
 /// Bytes a stage may use on this device now.
 pub fn ram_budget(policy: &Policy, ram_available: u64, ram_total: u64) -> u64 {
-    let share = (ram_total as f64 * policy.max_ram_fraction.clamp(0.0, 1.0) as f64) as u64;
-    share.min(ram_available.saturating_sub(RAM_MARGIN))
+    clamor_muster::plan::ram_budget(policy.max_ram_fraction, ram_available, ram_total)
 }
 
 /// CPU threads for a stage: an explicit `--threads`, or the policy's share of the performance

@@ -81,6 +81,20 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$app"
           codesign -dv "$app/Contents/MacOS/clamor-node" 2>&1 | grep -E "Signature=adhoc|Authority="
           hdiutil detach "$mnt"
+      - name: Check the macOS app may use the local network
+        if: runner.os == 'macOS'
+        shell: bash
+        # macOS 15 blocks local network access (finding and joining a swarm) unless it is declared.
+        run: |
+          set -euo pipefail
+          # Tauri deletes the loose .app after making the .dmg: check the app inside the .dmg.
+          dmg=$(find apps/desktop/target/${{ matrix.target }}/release/bundle/dmg -name '*.dmg' | head -1)
+          mnt=$(mktemp -d)
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg"
+          app=$(find "$mnt" -maxdepth 1 -name '*.app' | head -1)
+          /usr/libexec/PlistBuddy -c "Print :NSLocalNetworkUsageDescription" "$app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :NSBonjourServices:0" "$app/Contents/Info.plist" | grep -qx "_clamor._tcp"
+          hdiutil detach "$mnt"
       - name: Flatpak
         if: matrix.flatpak
         # Flathub's builder runs sandboxed and needs a session bus, which a headless runner lacks.

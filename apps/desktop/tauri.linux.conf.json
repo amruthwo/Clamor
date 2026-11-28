@@ -1,0 +1,15 @@
+{
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Clamor",
+        "width": 1100,
+        "height": 760,
+        "minWidth": 380,
+        "minHeight": 480,
+        "decorations": false
+      }
+    ]
+  }
+}

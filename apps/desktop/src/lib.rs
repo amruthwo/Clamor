@@ -259,7 +259,7 @@ async fn start_swarm(shared: State<'_, Shared>, name: String, passphrase: Option
 }
 
 #[tauri::command]
-async fn join_swarm(shared: State<'_, Shared>, swarm: Option<String>, address: Option<String>, secret: String, name: Option<String>) -> Result<(), String> {
+async fn join_swarm(shared: State<'_, Shared>, swarm: Option<String>, address: Option<String>, secret: String, name: Option<String>, device_name: Option<String>) -> Result<(), String> {
     let secret = secret.trim().to_string();
     let mut args = vec!["join".to_string()];
     if let Some(n) = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()) {
@@ -287,6 +287,12 @@ async fn join_swarm(shared: State<'_, Shared>, swarm: Option<String>, address: O
     tauri::async_runtime::spawn_blocking(move || {
         spawn_node(&shared, &args)?;
         wait_joined(&shared, if asking { 640 } else { 45 })?;
+        // The device's own name, if one was given (its owner may rename it, as the dashboard does).
+        if let Some(dn) = device_name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()) {
+            if let Err(e) = rename_this_device(&dn) {
+                eprintln!("could not name this device {dn:?}: {e}");
+            }
+        }
         // The swarm's name, from what the node now remembers.
         let name = swarms_json(false).ok().and_then(|v| v["joined"][0]["name"].as_str().map(str::to_string)).or(swarm);
         save_setup(&Setup { mode: Some("member".into()), swarm: name })
@@ -305,6 +311,26 @@ async fn restart(shared: State<'_, Shared>) -> Result<(), String> {
 /// so joining it again needs no passphrase).
 /// A request to this device's own dashboard (127.0.0.1:7421, which signs requests with the
 /// device's key and passes them to the coordinator): (status, body).
+/// Rename this device in its swarm, through its own Clamor (which knows the device's id).
+fn rename_this_device(name: &str) -> Result<(), String> {
+    // The dashboard may take a moment to answer right after joining.
+    let mut me = None;
+    for _ in 0..20 {
+        if let Ok((200, body)) = local_http("GET", "/api/me", "") {
+            me = serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| v["device"].as_str().map(str::to_string));
+            if me.is_some() {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let id = me.ok_or("this device's id is not known yet")?;
+    match local_http("POST", &format!("/api/nodes/{id}/name"), &serde_json::json!({ "name": name }).to_string())? {
+        (200, _) => Ok(()),
+        (s, b) => Err(format!("{s}: {b}")),
+    }
+}
+
 fn local_http(method: &str, path: &str, body: &str) -> Result<(u16, String), String> {
     use std::io::{Read, Write};
     let mut s = std::net::TcpStream::connect_timeout(&"127.0.0.1:7421".parse().unwrap(), Duration::from_secs(5)).map_err(|e| format!("this device's Clamor is not running ({e})"))?;
@@ -563,10 +589,10 @@ pub fn run() {
 /// The tray (open, models folder, quit), and starting hidden when started at login.
 #[cfg(desktop)]
 fn desktop_setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
-    if own_title_bar() {
-        if let Some(w) = app.get_webview_window("main") {
-            let _ = w.set_decorations(false);
-        }
+    // Linux creates the window without one (tauri.linux.conf.json: KDE on Wayland ignores taking
+    // it away afterwards); Windows takes it away here. CLAMOR_NATIVE_TITLEBAR brings it back.
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.set_decorations(!own_title_bar());
     }
     let open = MenuItem::with_id(app, "open", "Open Clamor", true, None::<&str>)?;
     let models = MenuItem::with_id(app, "models", "Open models folder", true, None::<&str>)?;

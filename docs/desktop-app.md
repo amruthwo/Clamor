@@ -18,9 +18,22 @@ Download the installer for your system from the
 | macOS (Apple silicon) | `Clamor_<version>_aarch64.dmg` |
 | Windows | `Clamor_<version>_x64-setup.exe` |
 
-The macOS and Windows installers are not signed yet: macOS says the app "cannot be checked for
-malicious software" (right-click the app, **Open**, then **Open** again), and Windows shows
-"Windows protected your PC" (**More info**, **Run anyway**).
+The macOS and Windows installers are not signed with a paid developer certificate yet, so both
+systems ask once before the first start:
+
+- **macOS:** drag Clamor to Applications and open it. macOS says Apple could not verify that it
+  is free of malware: press **Done**, then open **System Settings → Privacy & Security**, scroll
+  down to "Clamor was blocked" and press **Open Anyway** (macOS 15 and later; on macOS 14,
+  right-click the app, **Open**, then **Open** again). After that it opens normally.
+- **Windows:** "Windows protected your PC": press **More info**, then **Run anyway**.
+
+**Clamor 0.8.0 on macOS** says the app "is damaged and can't be opened": that build was not
+signed at all, which macOS reports this way. It is not damaged. Either install a later version,
+or, after dragging it to Applications, run this once in Terminal and open it again:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Clamor.app
+```
 
 ## First start
 

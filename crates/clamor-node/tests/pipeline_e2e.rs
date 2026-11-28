@@ -890,8 +890,19 @@ fn people_roles_and_signing_in() {
     // PIN: Bea sets one, signs in with it; wrong PINs lock it.
     assert_eq!(http(dash, "POST", "/api/me/pin", Some(json!({ "pin": "12" }))).0, 400);
     assert_eq!(http(dash, "POST", "/api/me/pin", Some(json!({ "pin": "4821" }))).0, 200);
-    let (st, pin_cookie, _) = http_c(portal, "POST", "/api/login/pin", Some(json!({ "name": "bea", "pin": "4821" })), None);
+    // A browser that reloads replaces its own request (the old code leaves others' screens), and
+    // signing in with the PIN withdraws the request (no prompt left behind).
+    let pending_codes = || http(dash, "GET", "/api/login/pending", None).1["pending"].as_array().unwrap().iter().map(|p| p["code"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let (_, _, first) = http_c(portal, "POST", "/api/login/start", None, None);
+    let (_, _, second) = http_c(portal, "POST", "/api/login/start", Some(json!({ "replaces": first["id"] })), None);
+    let codes = pending_codes();
+    assert!(!codes.contains(&first["code"].as_str().unwrap().to_string()) && codes.contains(&second["code"].as_str().unwrap().to_string()), "{codes:?}");
+    let (st, pin_cookie, _) = http_c(portal, "POST", "/api/login/pin", Some(json!({ "name": "bea", "pin": "4821", "signin": second["id"] })), None);
     assert_eq!((st, pin_cookie.is_some()), (200, true));
+    assert!(!pending_codes().contains(&second["code"].as_str().unwrap().to_string()), "the PIN sign-in withdrew the request");
+    let connect = http(portal, "GET", "/api/connect", None).1;
+    // This coordinator listens on 127.0.0.1 only: no address another device could open.
+    assert!(connect["url"].is_null() && connect["swarm"] == "home", "{connect}");
     for _ in 0..5 {
         assert_eq!(http_c(portal, "POST", "/api/login/pin", Some(json!({ "name": "Bea", "pin": "0000" })), None).0, 401);
     }

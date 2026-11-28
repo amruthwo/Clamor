@@ -94,7 +94,7 @@ pub fn required(method: &Method, path: &str) -> Option<Role> {
     let p: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     let m = method.as_str();
     match (m, p.as_slice()) {
-        ("GET", [""]) | ("GET", ["favicon.ico"]) | ("GET", ["icon.svg"]) => None,
+        ("GET", [""]) | ("GET", ["favicon.ico"]) | ("GET", ["icon.svg"]) | ("GET", ["apple-touch-icon.png"]) | ("GET", ["icon-192.png"]) | ("GET", ["icon-512.png"]) | ("GET", ["manifest.webmanifest"]) => None,
         ("POST", ["api", "login", "start"]) | ("GET", ["api", "login", "poll"]) | ("POST", ["api", "login", "pin"]) => None,
         ("POST", ["api", "people", _, "role"]) => Some(Role::Owner),
         ("POST", ["api", "muster"])

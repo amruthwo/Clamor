@@ -31,6 +31,11 @@ pub async fn serve(bind: String, tls_bind: String, shared: Shared) -> anyhow::Re
     let app = Router::new()
         .route("/", get(index))
         .route("/icon.svg", get(icon))
+        // Home-screen icons and the web app manifest (Add to Home Screen, on iPhones and others).
+        .route("/apple-touch-icon.png", get(|| async { png(include_bytes!("../../../assets/png/clamor-apple-touch-180.png")) }))
+        .route("/icon-192.png", get(|| async { png(include_bytes!("../../../assets/png/clamor-icon-192.png")) }))
+        .route("/icon-512.png", get(|| async { png(include_bytes!("../../../assets/png/clamor-icon-512.png")) }))
+        .route("/manifest.webmanifest", get(manifest))
         .route("/api/roster", get(roster))
         .route("/api/plan", get(plan_handler))
         .route("/api/catalog", get(catalog_handler))
@@ -43,6 +48,7 @@ pub async fn serve(bind: String, tls_bind: String, shared: Shared) -> anyhow::Re
         .route("/api/me/leave", post(leave))
         .route("/api/handovers", get(handovers))
         .route("/api/invite", post(invite))
+        .route("/api/connect", get(connect_info))
         .route("/api/nodes/{id}/policy", post(set_policy))
         .route("/api/nodes/{id}/name", post(set_device_name))
         .route("/api/pipeline", get(pipeline_status).post(pipeline_start).delete(pipeline_stop))
@@ -144,6 +150,29 @@ async fn index() -> Html<&'static str> {
 }
 
 /// The Clamor icon (header and browser tab).
+fn png(bytes: &'static [u8]) -> impl axum::response::IntoResponse {
+    ([(axum::http::header::CONTENT_TYPE, "image/png"), (axum::http::header::CACHE_CONTROL, "max-age=86400")], bytes)
+}
+
+/// The web app manifest: name, icons and an app-like window when added to a home screen.
+async fn manifest(State(shared): State<Shared>) -> impl axum::response::IntoResponse {
+    let name = shared.lock().unwrap().name.clone();
+    let body = json!({
+        "name": format!("Clamor · {name}"),
+        "short_name": "Clamor",
+        "start_url": "/",
+        "display": "standalone",
+        "background_color": "#111318",
+        "theme_color": "#111318",
+        "icons": [
+            { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" },
+            { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png" },
+            { "src": "/apple-touch-icon.png", "sizes": "180x180", "type": "image/png", "purpose": "maskable" },
+        ],
+    });
+    ([(axum::http::header::CONTENT_TYPE, "application/manifest+json")], body.to_string())
+}
+
 async fn icon() -> impl axum::response::IntoResponse {
     ([(axum::http::header::CONTENT_TYPE, "image/svg+xml"), (axum::http::header::CACHE_CONTROL, "max-age=86400")], include_str!("../../../assets/clamor-icon.svg"))
 }
@@ -491,6 +520,18 @@ pub fn join_link(swarm: &str, swarm_id: &str, addr: &str, code: &str) -> String 
     format!("clamor://join?swarm={}&id={}&addr={}&code={}", enc(swarm), enc(swarm_id), enc(addr), enc(code))
 }
 
+/// Where to open this swarm's dashboard from another device on the network (a phone's browser):
+/// the coordinator's address, the plain and encrypted links, and a QR code of the plain one.
+async fn connect_info(State(shared): State<Shared>) -> Json<Value> {
+    let sw = shared.lock().unwrap();
+    let host = sw.join_hint.rsplit_once(':').map(|(h, _)| h.to_string()).unwrap_or_else(|| sw.join_hint.clone());
+    let host = (!host.is_empty() && !host.starts_with('<') && host != "0.0.0.0" && host != "127.0.0.1").then_some(host);
+    let port = PORTAL_PORT.get().copied().unwrap_or(7421);
+    let plain = host.as_ref().map(|h| format!("http://{h}:{port}/"));
+    let secure = host.as_ref().zip(sw.portal_tls_port).map(|(h, p)| format!("https://{h}:{p}/"));
+    Json(json!({ "address": host, "url": plain, "secure_url": secure, "qr_svg": plain.as_deref().and_then(qr_svg), "swarm": sw.name }))
+}
+
 /// A QR code of `text`, as an SVG (black on white, with the quiet zone scanners need).
 fn qr_svg(text: &str) -> Option<String> {
     use qrcode::render::svg;
@@ -835,10 +876,18 @@ async fn logout(State(shared): State<Shared>, headers: axum::http::HeaderMap) ->
 }
 
 /// A browser asks to sign in: it gets a code to show, which someone signed in approves.
-async fn login_start(State(shared): State<Shared>, Extension(peer): Extension<std::net::SocketAddr>) -> Json<Value> {
+#[derive(Deserialize, Default)]
+struct StartReq {
+    /// The browser's previous request (a reload): withdrawn, so it does not linger on others' screens.
+    #[serde(default)]
+    replaces: Option<String>,
+}
+
+async fn login_start(State(shared): State<Shared>, Extension(peer): Extension<std::net::SocketAddr>, body: axum::body::Bytes) -> Json<Value> {
+    let req: StartReq = serde_json::from_slice(&body).unwrap_or_default();
     let mut sw = shared.lock().unwrap();
     let now = unix_now();
-    sw.auth.signins.retain(|s| s.created_unix + crate::people::SIGNIN_SECS > now);
+    sw.auth.signins.retain(|s| s.created_unix + crate::people::SIGNIN_SECS > now && Some(&s.id) != req.replaces.as_ref());
     sw.auth.signins.truncate(20);
     let s = crate::people::PendingSignIn { id: hex::encode(crate::auth::random_bytes::<16>()), code: crate::people::six_digits(), created_unix: now, approved_by: None, from: peer.ip().to_string(), declined: false };
     let out = json!({ "id": s.id, "code": s.code, "expires_in": crate::people::SIGNIN_SECS });
@@ -876,6 +925,9 @@ async fn login_poll(State(shared): State<Shared>, Extension(via): Extension<crat
 struct PinLogin {
     name: String,
     pin: String,
+    /// This browser's pending code request: withdrawn once the PIN signs it in.
+    #[serde(default)]
+    signin: Option<String>,
 }
 
 async fn login_pin(State(shared): State<Shared>, Extension(via): Extension<crate::access::Via>, Json(req): Json<PinLogin>) -> axum::response::Response {
@@ -900,6 +952,9 @@ async fn login_pin(State(shared): State<Shared>, Extension(via): Extension<crate
     }
     sw.auth.pins.succeeded(&person);
     let (dir, sid) = (sw.auth.config_dir.clone(), sw.auth.profile.swarm_id.clone());
+    if let Some(id) = &req.signin {
+        sw.auth.signins.retain(|s| &s.id != id);
+    }
     let token = sw.auth.sessions.create(&person, now, &dir, &sid);
     ([(axum::http::header::SET_COOKIE, cookie_header(&token, via))], Json(json!({ "ok": true }))).into_response()
 }

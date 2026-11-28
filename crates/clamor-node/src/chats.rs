@@ -140,11 +140,23 @@ pub fn model_messages(c: &Conversation) -> Vec<clamor_engine_ggml::ChatMessage> 
     for m in c.messages.iter().filter(|m| m.error.is_none()) {
         let content = match (&m.by, c.owner.is_none(), m.role.as_str()) {
             (Some(by), true, "user") => format!("{by}: {}", m.content),
+            (_, _, "assistant") => without_thinking(&m.content),
             _ => m.content.clone(),
         };
         out.push(clamor_engine_ggml::ChatMessage { role: m.role.clone(), content });
     }
     out
+}
+
+/// A reply as the model should see it later: its answer, without the thinking before it. A reply
+/// cut off while still thinking has no answer at all; given back as it was, the model took its
+/// own unfinished thoughts for the answer it had given.
+pub fn without_thinking(reply: &str) -> String {
+    match reply.rfind("</think>") {
+        Some(i) => reply[i + "</think>".len()..].trim().to_string(),
+        None if reply.trim_start().starts_with("<think>") => String::new(),
+        None => reply.to_string(),
+    }
 }
 
 /// Small models sometimes imitate the "Name: " format in a group chat: drop a leading name of
@@ -167,6 +179,20 @@ pub fn tidy_reply(c: &Conversation, reply: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// The model sees its earlier answers without their thinking, and a reply cut off while
+    /// still thinking as no answer (not as the thoughts).
+    #[test]
+    fn earlier_replies_lose_their_thinking() {
+        assert_eq!(without_thinking("<think>\nhmm, Rome.\n</think>\n\nRome."), "Rome.");
+        assert_eq!(without_thinking("<think>\nstill going and going"), "");
+        assert_eq!(without_thinking("Just an answer."), "Just an answer.");
+        let mut c = Conversation { id: "c".into(), title: "t".into(), owner: Some("p".into()), messages: vec![], updated: 0 };
+        c.messages.push(ChatMsg { role: "user".into(), content: "Capital of Italy?".into(), by: None, at: 1, tok_s: None, error: None, stopped: false });
+        c.messages.push(ChatMsg { role: "assistant".into(), content: "<think>\nlong thoughts".into(), by: None, at: 2, tok_s: None, error: None, stopped: false });
+        let m = model_messages(&c);
+        assert_eq!((m[1].role.as_str(), m[1].content.as_str()), ("assistant", ""));
+    }
+
     use super::*;
 
     fn msg(role: &str, content: &str, by: Option<&str>) -> ChatMsg {

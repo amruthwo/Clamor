@@ -1177,17 +1177,38 @@ function splitThink(text) {
   return { think: null, answer: t, thinking: false };
 }
 let thinkOpen = false;
-function thinkHtml(think, thinking, live) {
+// `key` names the panel so redrawing the chat keeps it open and scrolled where the reader left it.
+function thinkHtml(think, thinking, live, key, cut) {
   if (think === null) return '';
   const n = words(think);
-  const label = thinking ? `Thinking… ${plural(n, 'word')}` : `Thought it through · ${plural(n, 'word')}`;
-  return `<details class="think"${live && thinkOpen ? ' open' : ''}${live ? ' ontoggle="thinkOpen = this.open"' : ''}><summary>${ic('psychology', 's18')}${label}</summary><div class="think-body">${esc(think) || '…'}</div></details>`;
+  const label = thinking ? `Thinking… ${plural(n, 'word')}` : cut ? `Stopped while thinking · ${plural(n, 'word')}` : `Thought it through · ${plural(n, 'word')}`;
+  return `<details class="think" data-k="${key}"${live && thinkOpen ? ' open' : ''}${live ? ' ontoggle="thinkOpen = this.open"' : ''}><summary>${ic('psychology', 's18')}${label}</summary><div class="think-body">${esc(think) || '…'}</div></details>`;
 }
-function msgHtml(m) {
+// Redraw messages without closing or scrolling away the thinking panels the reader opened.
+// The live panel follows new thoughts while the reader is at its end.
+function keepThinking(redraw) {
+  const st = {};
+  document.querySelectorAll('#msgs-inner details.think[data-k]').forEach(d => {
+    const b = d.querySelector('.think-body');
+    st[d.dataset.k] = { open: d.open, top: b ? b.scrollTop : 0, end: !b || b.scrollHeight - b.scrollTop - b.clientHeight < 24 };
+  });
+  redraw();
+  document.querySelectorAll('#msgs-inner details.think[data-k]').forEach(d => {
+    const s = st[d.dataset.k];
+    if (!s) return;
+    d.open = s.open;
+    const b = d.querySelector('.think-body');
+    if (b) b.scrollTop = d.dataset.k === 'live' && s.end ? b.scrollHeight : s.top;
+  });
+}
+function msgHtml(m, i) {
   if (m.error) return `<div class="m bot err"><img class="bot-avatar" src="/icon.svg" alt=""><div class="body"><div class="who">Clamor</div>Couldn't answer: ${esc(m.error)}</div></div>`;
   if (m.role !== 'user') {
     const t = splitThink(m.content);
-    return `<div class="m bot"><img class="bot-avatar" src="/icon.svg" alt=""><div class="body"><div class="who">Clamor${m.stopped ? ' · stopped' : ''}</div>${thinkHtml(t.think, false, false)}<div class="md">${md(t.answer)}</div>${m.tok_s ? `<span class="meta">${m.tok_s.toFixed(1)} tok/s</span>` : ''}<div class="msg-actions"><button type="button" class="icon-btn st" title="Copy" data-t="${esc(t.answer || m.content)}" onclick="copyText(this.dataset.t)">${ic('content_copy')}</button></div></div></div>`;
+    // Still thinking when the reply ended: the model never got to its answer.
+    const cut = t.thinking;
+    const note = cut && !m.stopped ? `<p class="muted" style="margin:4px 0 0">The model ran out of room before it finished thinking, so there is no answer. Ask again, or restart the model with a longer context (Models).</p>` : '';
+    return `<div class="m bot"><img class="bot-avatar" src="/icon.svg" alt=""><div class="body"><div class="who">Clamor${m.stopped ? ' · stopped' : ''}</div>${thinkHtml(t.think, false, false, 'm' + i, cut)}${note}<div class="md">${md(t.answer)}</div>${m.tok_s ? `<span class="meta">${m.tok_s.toFixed(1)} tok/s</span>` : ''}<div class="msg-actions"><button type="button" class="icon-btn st" title="Copy" data-t="${esc(t.answer || m.content)}" onclick="copyText(this.dataset.t)">${ic('content_copy')}</button></div></div></div>`;
   }
   const mine = chatId !== 'group' || !m.by || m.by === me.name;
   const f = splitFiles(m.content);
@@ -1237,7 +1258,7 @@ function liveHtml(text) {
   const t = splitThink(text);
   const body = !text ? '<span class="typing"><i></i><i></i><i></i></span>'
     : whole ? `<span class="muted">${t.thinking ? 'Thinking… ' + plural(words(t.think), 'word') : `Writing… ${plural(words(t.answer || ''), 'word')} so far`}</span>`
-    : thinkHtml(t.think, t.thinking, true) + `<div class="md">${md(t.answer)}</div>`;
+    : thinkHtml(t.think, t.thinking, true, 'live') + `<div class="md">${md(t.answer)}</div>`;
   return `<div class="m bot" id="live"><img class="bot-avatar thinking" src="/icon.svg" alt=""><div class="body"><div class="who">Clamor</div>${body}</div></div>`;
 }
 // Follow new text only while the reader is at the bottom; reading further up stays put.
@@ -1246,7 +1267,7 @@ const toEnd = () => { const b = $('msgs'); b.scrollTop = b.scrollHeight; };
 function setLive(text) {
   const box = $('msgs'), atEnd = nearEnd();
   const el = $('live');
-  if (el) el.outerHTML = liveHtml(text); else $('msgs-inner').insertAdjacentHTML('beforeend', liveHtml(text));
+  keepThinking(() => { if (el) el.outerHTML = liveHtml(text); else $('msgs-inner').insertAdjacentHTML('beforeend', liveHtml(text)); });
   if (atEnd) box.scrollTop = box.scrollHeight;
 }
 function emptyHtml() {
@@ -1287,8 +1308,10 @@ async function loadThread(force) {
   if (!force && key === shownKey) return;
   const sameChat = shownKey.split('|')[0] === chatId, wasEnd = nearEnd(), keep = $('msgs').scrollTop;
   shownKey = key;
-  $('msgs-inner').innerHTML = (c.messages.length ? c.messages.map(msgHtml).join('') : (live !== null || panel ? '' : emptyHtml())) + panel;
-  if (live !== null) $('msgs-inner').insertAdjacentHTML('beforeend', liveHtml(live));
+  keepThinking(() => {
+    $('msgs-inner').innerHTML = (c.messages.length ? c.messages.map(msgHtml).join('') : (live !== null || panel ? '' : emptyHtml())) + panel;
+    if (live !== null) $('msgs-inner').insertAdjacentHTML('beforeend', liveHtml(live));
+  });
   if (!sameChat || wasEnd) toEnd(); else $('msgs').scrollTop = keep;
 }
 // A personal or private chat's menu: delete it (the group chat is everyone's and stays).
@@ -1347,7 +1370,15 @@ $('composer').onsubmit = async e => {
         const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
         if (!line.trim() || chatId !== asked) continue;
         const p = JSON.parse(line);
-        if (p.done) { const e = nearEnd(); $('live')?.remove(); $('msgs-inner').insertAdjacentHTML('beforeend', msgHtml(p.done)); if (e) toEnd(); }
+        if (p.done) {
+          const e = nearEnd(), wasOpen = !!$('live')?.querySelector('details.think')?.open;
+          $('live')?.remove();
+          // Its place in the conversation (the key a later redraw uses), and still open if it was.
+          const i = document.querySelectorAll('#msgs-inner > .m').length;
+          $('msgs-inner').insertAdjacentHTML('beforeend', msgHtml(p.done, i));
+          if (wasOpen) { const d = $('msgs-inner').lastElementChild.querySelector('details.think'); if (d) d.open = true; }
+          if (e) toEnd();
+        }
         else setLive(p.text);
       }
     }

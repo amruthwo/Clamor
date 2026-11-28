@@ -269,9 +269,8 @@ pub fn summarize(reports: &[NodeReport], coordinator: Option<&NodeId>) -> GroupS
         if r.link.is_none() && r.bench.is_some() && coordinator != Some(&r.info.id) {
             g.warnings.push(format!("{}: no link measurement, assuming {DEFAULT_RTT_MS} ms / {DEFAULT_LINK_MBPS} Mbit/s", r.info.id));
         }
-        if !r.info.accelerators.is_empty() && r.bench.as_ref().map(|b| b.accel_mem_bw_gbps.is_none()).unwrap_or(false) {
-            g.warnings.push(format!("{}: accelerator not benchmarked yet, planning on CPU/RAM only", r.info.id));
-        }
+        // A GPU Clamor does not measure or use yet is not a problem to warn about: the device's
+        // card in the dashboard names it ("not used yet").
     }
     g
 }
@@ -474,6 +473,18 @@ mod tests {
         let g = summarize(&[report("laptop"), report("phone")], Some(&NodeId("laptop".into())));
         assert_eq!(g.warnings.len(), 1, "{:?}", g.warnings);
         assert!(g.warnings[0].starts_with("phone: no link measurement"), "{:?}", g.warnings);
+    }
+
+    /// A GPU Clamor does not use yet is no warning (it was a permanent "accelerator not
+    /// benchmarked yet" on the user's Windows laptop, which nothing could clear).
+    #[test]
+    fn an_unused_gpu_is_not_a_warning() {
+        let bench = BenchReport { cpu_gflops_1t: 10.0, cpu_gflops_mt: 40.0, mem_bw_gbps: 40.0, disk_read_mbps: None, disk_write_mbps: None, accel_mem_bw_gbps: None, accel_tflops: None, took_ms: 1, measured_at_unix: 0, build: "release".into() };
+        let mut info = crate::probe::probe_node(NodeId("spectre".into()));
+        info.accelerators = vec![Accelerator { name: "NVIDIA GeForce GTX 1050 Ti".into(), backend: AccelBackend::Cuda, mem_bytes: 4 << 30, unified: false }];
+        let r = NodeReport { policy: Policy::default_for(info.class), info, bench: Some(bench), link: None };
+        let g = summarize(&[r], Some(&NodeId("spectre".into())));
+        assert!(g.warnings.is_empty(), "{:?}", g.warnings);
     }
 
     fn node(id: &str, mem_gib: f64, bw: f64, rtt: f64, mbps: f64, coord: bool) -> PlanNode {

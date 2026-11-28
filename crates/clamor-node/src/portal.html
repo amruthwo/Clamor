@@ -954,6 +954,7 @@ function renderDeviceCards() {
         <div class="metric"><span>Compute</span><b>${b ? b.cpu_gflops_mt.toFixed(0) + ' GFLOP/s' : '–'}</b></div>
         <div class="metric"><span>Network</span><b>${n.is_coordinator ? 'this device' : l ? l.rtt_ms_p50.toFixed(1) + ' ms' + (l.up_mbps ? ' · ' + mbit(Math.min(l.up_mbps, l.down_mbps)) : '') : '–'}</b></div>
         <div class="metric"><span>Clamor</span><b>${n.build ? esc(n.build.version) + (n.build.variant !== 'cpu' ? ' · ' + esc(n.build.variant) : '') : 'older'}</b></div>
+        ${(info.accelerators || []).length ? `<div class="metric" style="grid-column:1 / -1"><span>Graphics</span><b>${esc(info.accelerators.map(a => a.name + (a.unified ? '' : ' · ' + gib(a.mem_bytes) + ' GB')).join(', '))}</b><span class="body-s muted">Not used yet: Clamor runs models on the CPU for now.</span></div>` : ''}
       </div>
       <div class="foot">${n.is_coordinator ? 'Coordinates the swarm' : n.joined_unix ? 'Joined ' + ago(n.joined_unix) : ''}${n.person ? ' · ' + esc(n.person[1]) : ''}</div>
     </button>`;

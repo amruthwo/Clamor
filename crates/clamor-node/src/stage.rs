@@ -153,7 +153,7 @@ pub async fn start(cfg: &EngineConfig, a: &Assignment, progress: impl FnMut(u64,
         match found {
             None => println!("the plan names GPU {:?}, which this build does not have: using the CPU", a.device.as_deref().unwrap_or("")),
             // Integrated graphics share system RAM: the RAM check below applies.
-            Some(d) if d.kind == DeviceKind::IntegratedGpu || d.name.starts_with("Metal") => gpu = Some((d.index, d.description)),
+            Some(d) if crate::gpu::is_unified(&d) => gpu = Some((d.index, d.description)),
             Some(d) => {
                 let budget = clamor_muster::plan::ram_budget(a.policy.max_ram_fraction, d.memory_free, d.memory_total);
                 match a.need_bytes {
@@ -170,7 +170,7 @@ pub async fn start(cfg: &EngineConfig, a: &Assignment, progress: impl FnMut(u64,
     }
     let on_dedicated_gpu = gpu.is_some() && a.device.is_some() && {
         let want = a.device.clone().unwrap_or_default();
-        tokio::task::spawn_blocking(move || list_devices().into_iter().any(|d| d.name.eq_ignore_ascii_case(&want) && d.kind == DeviceKind::Gpu)).await?
+        tokio::task::spawn_blocking(move || list_devices().into_iter().any(|d| d.name.eq_ignore_ascii_case(&want) && !crate::gpu::is_unified(&d))).await?
     };
     // Check memory before downloading or loading anything: swapping would freeze the machine.
     // (A stage on a dedicated GPU was checked against the GPU's memory above.)

@@ -85,6 +85,14 @@ enum Cmd {
     },
     /// List the compute devices this build can use, and check each computes correctly.
     Devices,
+    /// (Internal) measure this device's GPU, in a process of its own: a driver crash ends only it.
+    #[command(hide = true)]
+    GpuProbe {
+        #[arg(long, default_value = "auto")]
+        device: String,
+        #[arg(long)]
+        skip: Vec<usize>,
+    },
     /// Update to the latest release from GitHub (only builds signed with the Clamor release key,
     /// matching this platform and GPU variant).
     Update {
@@ -394,6 +402,10 @@ async fn run(cmd: Cmd, priority: Option<Priority>) -> Result<()> {
                     }
                 }
             }
+            Ok(())
+        }
+        Cmd::GpuProbe { device, skip } => {
+            gpu::probe_main(&device, &skip);
             Ok(())
         }
         Cmd::Devices => {

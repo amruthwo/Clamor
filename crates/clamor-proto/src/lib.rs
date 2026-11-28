@@ -169,13 +169,31 @@ pub struct BenchReport {
     pub mem_bw_gbps: f64,
     pub disk_read_mbps: Option<f64>,
     pub disk_write_mbps: Option<f64>,
-    /// Filled in once accelerator benchmarks exist; the planner ignores accelerators until then.
+    /// The GPU's memory bandwidth and compute, measured through the engine (see `accel`).
     pub accel_mem_bw_gbps: Option<f64>,
     pub accel_tflops: Option<f64>,
     pub took_ms: u64,
     pub measured_at_unix: u64,
     /// "release" or "debug": debug numbers are far too low to plan with.
     pub build: String,
+    /// The GPU those numbers are for, as this node's engine sees it. None: no usable GPU in this
+    /// build (or `--device cpu`), or a node too old to measure one.
+    #[serde(default)]
+    pub accel: Option<AccelBench>,
+}
+
+/// A GPU a node measured and can run a stage on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AccelBench {
+    /// The engine's device name ("Vulkan0", "CUDA0", "Metal"): what a ShardAssign names.
+    pub device: String,
+    /// What people call it ("NVIDIA GeForce GTX 1050 Ti").
+    pub name: String,
+    pub mem_total_bytes: u64,
+    /// Free when measured.
+    pub mem_free_bytes: u64,
+    /// Shares system memory (integrated graphics, Apple silicon): its budget is the RAM budget.
+    pub unified: bool,
 }
 
 /// Network quality between a node and the coordinator.
@@ -511,6 +529,10 @@ pub enum Message {
         /// node refuses the stage if that would exceed what it may use.
         #[serde(default)]
         need_bytes: Option<u64>,
+        /// Run the stage on this GPU (an engine device name from the node's AccelBench). None:
+        /// the CPU. Older nodes ignore it and use the CPU.
+        #[serde(default)]
+        device: Option<String>,
     },
     /// Download progress of a stage's slice.
     ShardProgress {
@@ -758,6 +780,7 @@ mod tests {
             downstream_tls: Some("ff".repeat(32)),
             max_requests: Some(4),
             need_bytes: Some(1 << 30),
+            device: Some("Vulkan0".into()),
         };
         let mut buf = Vec::new();
         write_frame(&mut buf, &msg).unwrap();

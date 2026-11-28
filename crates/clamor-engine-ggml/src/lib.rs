@@ -23,7 +23,7 @@ pub use devices::{list_devices, DeviceInfo, DeviceKind};
 pub use executor::{ExecutorOptions, GgmlExecutor, PartExecutor, Sampling, SharedExecutor};
 pub use gguf::{GgufFile, GgufTensorInfo, SlicePlan};
 pub use llama::{plan_stage_slice, stage_tensors, stage_tensors_with, DEFAULT_PREFILL_CHUNK, LlamaHparams, LlamaInput, LlamaOutput, LlamaStage, Logits, StageOptions};
-pub use smoke::{matmul_check, matmul_gflops, MatmulReport};
+pub use smoke::{matmul_check, matmul_gflops, mem_bandwidth_gbps, MatmulReport};
 pub use tokenizer::{supports_pre, token_type, StreamDecoder, Tokenizer};
 
 /// Model architectures the engine runs (`general.architecture`).

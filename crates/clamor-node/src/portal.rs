@@ -404,10 +404,12 @@ async fn plan_handler(State(shared): State<Shared>, Query(q): Query<PlanQuery>) 
 /// Re-run the benchmarks and link measurements on every connected device, coordinator included.
 async fn muster(State(shared): State<Shared>) -> ApiResult {
     let mut requested = 0;
+    let gpu: Option<String>;
     let coordinator = {
         let mut sw = shared.lock().unwrap();
         let coord = sw.coordinator.clone();
         let quick_bench = sw.quick_bench;
+        gpu = (!quick_bench).then(|| sw.engine.device.clone());
         for (id, e) in sw.nodes.iter_mut() {
             if let Some(tx) = &e.tx {
                 if tx.send(Message::BenchRequest { quick: quick_bench }).is_ok() {
@@ -425,7 +427,10 @@ async fn muster(State(shared): State<Shared>) -> ApiResult {
     let shared2 = shared.clone();
     tokio::task::spawn_blocking(move || {
         let ram = probe::probe_node(coordinator.clone()).ram_available_bytes;
-        let report = bench::run(&bench::BenchOptions::standard(), ram);
+        let mut report = bench::run(&bench::BenchOptions::standard(), ram);
+        if let Some(d) = &gpu {
+            crate::gpu::measure_into(&mut report, d);
+        }
         let mut sw = shared2.lock().unwrap();
         if let Some(e) = sw.nodes.get_mut(&coordinator) {
             e.report.bench = Some(report);

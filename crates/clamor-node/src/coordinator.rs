@@ -307,13 +307,24 @@ pub async fn register_self(shared: Shared, id: NodeId, overrides: crate::neighbo
 
 /// Benchmark the coordinator's own device, then mark it ready.
 pub async fn bench_self(shared: Shared) {
-    let (me, ram) = {
+    let (me, ram, gpu) = {
         let sw = shared.lock().unwrap();
         let me = sw.coordinator.clone();
         let ram = sw.nodes.get(&me).map(|e| e.report.info.ram_available_bytes).unwrap_or(0);
-        (me, ram)
+        // The quick benchmark (tests) skips the GPU: starting GPU backends can take long.
+        (me, ram, (!sw.quick_bench).then(|| sw.engine.device.clone()))
     };
-    let Ok(report) = tokio::task::spawn_blocking(move || bench::run(&bench::BenchOptions::quick(), ram)).await else { return };
+    let Ok(report) = tokio::task::spawn_blocking(move || {
+        let mut r = bench::run(&bench::BenchOptions::quick(), ram);
+        if let Some(d) = gpu {
+            crate::gpu::measure_into(&mut r, &d);
+        }
+        r
+    })
+    .await
+    else {
+        return;
+    };
     if let Some(e) = shared.lock().unwrap().nodes.get_mut(&me) {
         e.report.bench = Some(report);
         e.state = NodeState::Ready;

@@ -195,32 +195,32 @@ pub struct PlanNode {
     pub is_coordinator: bool,
     pub link_measured: bool,
     pub uses_accelerator: bool,
+    /// The GPU (engine device name) this option runs on; None: the CPU.
+    #[serde(default)]
+    pub accel_device: Option<String>,
 }
 
 /// Turn muster reports into planner inputs. Devices that are paused, draining, or have not
 /// been benchmarked are left out. Accelerators are used only once their bandwidth is measured.
+///
+/// A device with a measured GPU appears twice: once on its GPU (sized by the GPU's own memory,
+/// or by RAM for integrated graphics) and once on its CPU. The planner uses at most one of the
+/// two, whichever makes the faster plan: a small fast GPU never makes a model that the CPU's
+/// larger memory could hold unplannable.
 pub fn plan_nodes(reports: &[NodeReport], coordinator: Option<&NodeId>) -> Vec<PlanNode> {
     reports
         .iter()
-        .filter_map(|r| {
-            let bench = r.bench.as_ref()?;
+        .flat_map(|r| {
+            let Some(bench) = r.bench.as_ref() else { return Vec::new() };
             if matches!(r.policy.participation, Participation::Paused | Participation::Draining) {
-                return None;
+                return Vec::new();
             }
-            let accel = r
-                .info
-                .accelerators
-                .iter()
-                .max_by_key(|a| a.mem_bytes)
-                .filter(|_| bench.accel_mem_bw_gbps.is_some());
-            let (base_mem, bw, gflops) = match accel {
-                Some(a) => {
-                    let ram = ram_budget(r.policy.max_ram_fraction, r.info.ram_available_bytes, r.info.ram_total_bytes);
-                    let mem = if a.unified { ram.min(a.mem_bytes) } else { (a.mem_bytes as f64 * r.policy.max_ram_fraction as f64) as u64 };
-                    (mem, bench.accel_mem_bw_gbps.unwrap_or(bench.mem_bw_gbps), bench.accel_tflops.map(|t| t * 1000.0).unwrap_or(bench.cpu_gflops_mt))
-                }
-                None => (ram_budget(r.policy.max_ram_fraction, r.info.ram_available_bytes, r.info.ram_total_bytes), bench.mem_bw_gbps, bench.cpu_gflops_mt),
-            };
+            let ram = ram_budget(r.policy.max_ram_fraction, r.info.ram_available_bytes, r.info.ram_total_bytes);
+            let mut options = vec![(ram, bench.mem_bw_gbps, bench.cpu_gflops_mt, None)];
+            if let (Some(a), Some(bw)) = (&bench.accel, bench.accel_mem_bw_gbps) {
+                let mem = if a.unified { ram } else { ram_budget(r.policy.max_ram_fraction, a.mem_free_bytes, a.mem_total_bytes) };
+                options.push((mem, bw, bench.accel_tflops.map(|t| t * 1000.0).unwrap_or(bench.cpu_gflops_mt), Some(a.device.clone())));
+            }
             let is_coord = coordinator.map(|c| c == &r.info.id).unwrap_or(false);
             let (rtt, mbps, measured) = if is_coord { (0.0, LOCAL_LINK_MBPS, true) } else { match &r.link {
                 Some(l) => {
@@ -233,17 +233,21 @@ pub fn plan_nodes(reports: &[NodeReport], coordinator: Option<&NodeId>) -> Vec<P
                 }
                 None => (DEFAULT_RTT_MS, DEFAULT_LINK_MBPS, false),
             } };
-            Some(PlanNode {
-                id: r.info.id.clone(),
-                mem_budget_bytes: planning_budget(base_mem),
-                mem_bw_gbps: bw,
-                gflops,
-                rtt_ms: if is_coord { 0.0 } else { rtt },
-                link_mbps: mbps,
-                is_coordinator: is_coord,
-                link_measured: measured || is_coord,
-                uses_accelerator: accel.is_some(),
-            })
+            options
+                .into_iter()
+                .map(|(base_mem, bw, gflops, accel_device)| PlanNode {
+                    id: r.info.id.clone(),
+                    mem_budget_bytes: planning_budget(base_mem),
+                    mem_bw_gbps: bw,
+                    gflops,
+                    rtt_ms: if is_coord { 0.0 } else { rtt },
+                    link_mbps: mbps,
+                    is_coordinator: is_coord,
+                    link_measured: measured || is_coord,
+                    uses_accelerator: accel_device.is_some(),
+                    accel_device,
+                })
+                .collect()
         })
         .collect()
 }
@@ -302,6 +306,9 @@ pub struct Stage {
     pub layer_end: u32,
     pub weight_bytes: f64,
     pub est_ms_per_token: f64,
+    /// The GPU this stage runs on; None: the CPU.
+    #[serde(default)]
+    pub device: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -381,6 +388,10 @@ pub fn plan_model_with(model: &ModelSpec, ctx: u32, nodes: &[PlanNode], topo: To
     let mut best: Option<Evaluated> = None;
     for mask in 1u32..(1u32 << cand.len()) {
         let subset: Vec<&PlanNode> = cand.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, n)| *n).collect();
+        // A device's GPU and CPU options are alternatives: never both in one plan.
+        if subset.iter().enumerate().any(|(i, n)| subset[..i].iter().any(|m| m.id == n.id)) {
+            continue;
+        }
         if let Some(ev) = evaluate(model, ctx, &subset, topo) {
             let better = match &best {
                 None => true,
@@ -431,6 +442,7 @@ pub fn plan_model_with(model: &ModelSpec, ctx: u32, nodes: &[PlanNode], topo: To
             layer_end: layer + layers,
             weight_bytes: weight,
             est_ms_per_token: (read + hop) * 1000.0,
+            device: n.accel_device.clone(),
         });
         layer += layers;
     }
@@ -482,7 +494,7 @@ mod tests {
     /// for a member whose link was not measured.
     #[test]
     fn the_coordinator_needs_no_link_measurement() {
-        let bench = BenchReport { cpu_gflops_1t: 10.0, cpu_gflops_mt: 40.0, mem_bw_gbps: 40.0, disk_read_mbps: None, disk_write_mbps: None, accel_mem_bw_gbps: None, accel_tflops: None, took_ms: 1, measured_at_unix: 0, build: "release".into() };
+        let bench = BenchReport { cpu_gflops_1t: 10.0, cpu_gflops_mt: 40.0, mem_bw_gbps: 40.0, disk_read_mbps: None, disk_write_mbps: None, accel_mem_bw_gbps: None, accel_tflops: None, took_ms: 1, measured_at_unix: 0, build: "release".into(), accel: None };
         let report = |id: &str| {
             let mut info = crate::probe::probe_node(NodeId(id.into()));
             info.accelerators.clear();
@@ -497,7 +509,7 @@ mod tests {
     /// benchmarked yet" on the user's Windows laptop, which nothing could clear).
     #[test]
     fn an_unused_gpu_is_not_a_warning() {
-        let bench = BenchReport { cpu_gflops_1t: 10.0, cpu_gflops_mt: 40.0, mem_bw_gbps: 40.0, disk_read_mbps: None, disk_write_mbps: None, accel_mem_bw_gbps: None, accel_tflops: None, took_ms: 1, measured_at_unix: 0, build: "release".into() };
+        let bench = BenchReport { cpu_gflops_1t: 10.0, cpu_gflops_mt: 40.0, mem_bw_gbps: 40.0, disk_read_mbps: None, disk_write_mbps: None, accel_mem_bw_gbps: None, accel_tflops: None, took_ms: 1, measured_at_unix: 0, build: "release".into(), accel: None };
         let mut info = crate::probe::probe_node(NodeId("spectre".into()));
         info.accelerators = vec![Accelerator { name: "NVIDIA GeForce GTX 1050 Ti".into(), backend: AccelBackend::Cuda, mem_bytes: 4 << 30, unified: false }];
         let r = NodeReport { policy: Policy::default_for(info.class), info, bench: Some(bench), link: None };
@@ -516,11 +528,56 @@ mod tests {
             is_coordinator: coord,
             link_measured: true,
             uses_accelerator: false,
+            accel_device: None,
         }
     }
 
     fn model(name: &str) -> ModelSpec {
         catalog(Quant::Q4).into_iter().find(|m| m.name.starts_with(name)).unwrap()
+    }
+
+    /// A device with a GPU is two alternatives: its GPU (fast, small memory) and its CPU (slower,
+    /// more memory). The planner uses one of them, whichever makes the faster plan; a model too
+    /// big for the GPU still runs, on the CPU.
+    #[test]
+    fn a_gpu_is_used_when_it_helps_and_never_with_its_own_cpu() {
+        let mut gpu = node("spectre", 3.5, 110.0, 0.0, 1000.0, true);
+        gpu.uses_accelerator = true;
+        gpu.accel_device = Some("Vulkan0".into());
+        let nodes = vec![gpu, node("spectre", 12.0, 30.0, 0.0, 1000.0, true)];
+        let p = plan_model(&model("3b"), 2048, &nodes);
+        assert!(p.feasible, "{:?}", p.notes);
+        assert_eq!((p.stages.len(), p.stages[0].device.as_deref()), (1, Some("Vulkan0")), "3B fits the GPU");
+        let p = plan_model(&model("14b"), 2048, &nodes);
+        assert!(p.feasible, "{:?}", p.notes);
+        assert_eq!((p.stages.len(), p.stages[0].device.as_deref()), (1, None), "14B is too big for 3.5 GB: the CPU alone");
+    }
+
+    /// plan_nodes offers a measured GPU as its own option, sized by the GPU's memory (dedicated)
+    /// or by RAM (integrated); a device without one is offered once.
+    #[test]
+    fn measured_gpus_become_planner_options() {
+        let accel = |unified| AccelBench { device: "Vulkan0".into(), name: "GPU".into(), mem_total_bytes: 4 << 30, mem_free_bytes: 4 << 30, unified };
+        let report = |id: &str, a: Option<AccelBench>| {
+            let mut info = crate::probe::probe_node(NodeId(id.into()));
+            info.ram_total_bytes = 16 << 30;
+            info.ram_available_bytes = 12 << 30;
+            let bench = BenchReport { cpu_gflops_1t: 10.0, cpu_gflops_mt: 40.0, mem_bw_gbps: 30.0, disk_read_mbps: None, disk_write_mbps: None, accel_mem_bw_gbps: a.as_ref().map(|_| 110.0), accel_tflops: a.as_ref().map(|_| 2.0), took_ms: 1, measured_at_unix: 0, build: "release".into(), accel: a };
+            let mut policy = Policy::default_for(info.class);
+            policy.participation = Participation::Full;
+            policy.max_ram_fraction = 0.9;
+            NodeReport { policy, info, bench: Some(bench), link: None }
+        };
+        let nodes = plan_nodes(&[report("plain", None), report("dgpu", Some(accel(false))), report("igpu", Some(accel(true)))], None);
+        let of = |id: &str| nodes.iter().filter(|n| n.id.0 == id).collect::<Vec<_>>();
+        assert_eq!(of("plain").len(), 1);
+        let d = of("dgpu");
+        assert_eq!(d.len(), 2);
+        let (g, c) = (d.iter().find(|n| n.accel_device.is_some()).unwrap(), d.iter().find(|n| n.accel_device.is_none()).unwrap());
+        assert_eq!(g.mem_bw_gbps, 110.0);
+        assert!(g.mem_budget_bytes < c.mem_budget_bytes && g.mem_budget_bytes < (4u64 << 30) as f64, "dedicated: the GPU's 4 GB, not RAM");
+        let i = of("igpu");
+        assert_eq!(i[0].mem_budget_bytes, i[1].mem_budget_bytes, "integrated: the same RAM budget");
     }
 
     #[test]

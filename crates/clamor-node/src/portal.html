@@ -935,6 +935,14 @@ function renderCoord() {
 let devSort = 'capable';
 const mbit = v => v >= 1000 ? (v / 1000).toFixed(v >= 10000 ? 0 : 1) + ' Gbit/s' : v.toFixed(0) + ' Mbit/s';
 const ago = t => { const s = Math.max(0, Date.now() / 1000 - t); return s < 3600 ? 'just now' : s < 86400 ? Math.round(s / 3600) + ' h ago' : Math.round(s / 86400) + ' days ago'; };
+// A device's graphics: measured (and offered to the planner), or why not.
+function gpuMetric(n) {
+  const b = n.report.bench, info = n.report.info, g = b && b.accel;
+  if (g) return `<div class="metric" style="grid-column:1 / -1"><span>Graphics</span><b>${esc(g.name)}${g.unified ? '' : ' · ' + gib(g.mem_total_bytes) + ' GB'} · ${b.accel_mem_bw_gbps.toFixed(0)} GB/s</b><span class="body-s muted">${b.accel_mem_bw_gbps > b.mem_bw_gbps ? 'Faster than its CPU: models run here when they fit.' : 'Slower than its CPU here, so models stay on the CPU.'}</span></div>`;
+  if (!(info.accelerators || []).length) return '';
+  const why = n.build && n.build.variant === 'cpu' ? 'Not used: this device runs a Clamor without GPU support.' : 'Not measured yet: re-run the muster.';
+  return `<div class="metric" style="grid-column:1 / -1"><span>Graphics</span><b>${esc(info.accelerators.map(a => a.name + (a.unified ? '' : ' · ' + gib(a.mem_bytes) + ' GB')).join(', '))}</b><span class="body-s muted">${why}</span></div>`;
+}
 function renderDeviceCards() {
   const bw = n => n.report.bench ? n.report.bench.mem_bw_gbps : 0;
   const sorts = {
@@ -957,7 +965,7 @@ function renderDeviceCards() {
         <div class="metric"><span>Compute</span><b>${b ? b.cpu_gflops_mt.toFixed(0) + ' GFLOP/s' : '–'}</b></div>
         <div class="metric"><span>Network</span><b>${n.is_coordinator ? 'this device' : l ? l.rtt_ms_p50.toFixed(1) + ' ms' + (l.up_mbps ? ' · ' + mbit(Math.min(l.up_mbps, l.down_mbps)) : '') : '–'}</b></div>
         <div class="metric"><span>Clamor</span><b>${n.build ? esc(n.build.version) + (n.build.variant !== 'cpu' ? ' · ' + esc(n.build.variant) : '') : 'older'}</b></div>
-        ${(info.accelerators || []).length ? `<div class="metric" style="grid-column:1 / -1"><span>Graphics</span><b>${esc(info.accelerators.map(a => a.name + (a.unified ? '' : ' · ' + gib(a.mem_bytes) + ' GB')).join(', '))}</b><span class="body-s muted">Not used yet: Clamor runs models on the CPU for now.</span></div>` : ''}
+        ${gpuMetric(n)}
       </div>
       <div class="foot">${n.is_coordinator ? 'Coordinates the swarm' : n.joined_unix ? 'Joined ' + ago(n.joined_unix) : ''}${n.person ? ' · ' + esc(n.person[1]) : ''}</div>
     </button>`;

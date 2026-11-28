@@ -489,6 +489,22 @@ fn show_main(app: &AppHandle) {
     }
 }
 
+/// Clamor draws its own title bar on Linux and Windows (its top bar, with the window buttons at
+/// the right) instead of an empty system one. CLAMOR_NATIVE_TITLEBAR=1 keeps the system's.
+fn own_title_bar() -> bool {
+    cfg!(any(target_os = "linux", target_os = "windows")) && std::env::var_os("CLAMOR_NATIVE_TITLEBAR").is_none_or(|v| v.is_empty() || v == "0")
+}
+
+/// "custom" when the page draws the title bar (see own_title_bar), else "native".
+#[tauri::command]
+fn window_frame() -> &'static str {
+    if own_title_bar() {
+        "custom"
+    } else {
+        "native"
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let shared: Shared = Default::default();
@@ -501,7 +517,7 @@ pub fn run() {
     let builder = builder
         .plugin(tauri_plugin_opener::init())
         .manage(shared.clone())
-        .invoke_handler(tauri::generate_handler![status, swarms, dashboard_url, start_swarm, join_swarm, restart, reset, autostart_enabled, set_autostart, update_check, update_install, leave_swarm, leave_request, handovers])
+        .invoke_handler(tauri::generate_handler![status, swarms, dashboard_url, start_swarm, join_swarm, restart, reset, autostart_enabled, set_autostart, update_check, update_install, leave_swarm, leave_request, handovers, window_frame])
         .setup(move |app| {
             #[cfg(mobile)]
             {
@@ -547,6 +563,11 @@ pub fn run() {
 /// The tray (open, models folder, quit), and starting hidden when started at login.
 #[cfg(desktop)]
 fn desktop_setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    if own_title_bar() {
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.set_decorations(false);
+        }
+    }
     let open = MenuItem::with_id(app, "open", "Open Clamor", true, None::<&str>)?;
     let models = MenuItem::with_id(app, "models", "Open models folder", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Clamor", true, None::<&str>)?;

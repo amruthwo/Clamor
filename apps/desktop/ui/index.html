@@ -97,6 +97,15 @@ pre.log { margin:8px 0 0; padding:12px 14px; border-radius:12px; background:var(
 
 /* Running */
 #running { flex:1; min-height:0; display:flex; flex-direction:column; position:relative; }
+/* Clamor's own title bar (Linux, Windows): window buttons over the top-right corner, and a strip
+   to drag the window by on the app's own screens (the dashboard asks to drag by message). */
+#winctl { position:fixed; top:0; right:0; z-index:50; display:flex; }
+#winctl button { width:46px; height:40px; border:0; background:transparent; color:var(--on-surface-variant); display:grid; place-items:center; cursor:pointer; }
+#winctl button:hover { background:var(--surface-container-high); color:var(--on-surface); }
+#winctl button.close:hover { background:#c42b1c; color:#fff; }
+#winctl svg { width:12px; height:12px; }
+.own-frame .update { padding-right:146px; }
+#dragbar { position:fixed; top:0; left:0; right:138px; height:40px; z-index:40; }
 iframe { flex:1; border:0; width:100%; background:var(--surface); }
 .waiting { flex:1; display:grid; place-items:center; text-align:center; padding:24px; }
 .update { display:flex; align-items:center; gap:8px; padding:calc(6px + env(safe-area-inset-top)) 8px 6px 16px; background:var(--secondary-container); color:var(--on-secondary-container); }
@@ -118,8 +127,8 @@ iframe { flex:1; border:0; width:100%; background:var(--surface); }
 <body>
 <div id="icons" hidden></div>
 
-<div class="update" id="upd" hidden>
-  <svg class="i"><use href="#i-update"/></svg><span id="upd-text"></span>
+<div class="update" id="upd" data-tauri-drag-region hidden>
+  <svg class="i"><use href="#i-update"/></svg><span id="upd-text" data-tauri-drag-region></span>
   <button class="btn text st" id="upd-later">Later</button>
   <button class="btn filled st" id="upd-open">Update…</button>
 </div>
@@ -138,9 +147,31 @@ iframe { flex:1; border:0; width:100%; background:var(--surface); }
   </div></div>
 </section>
 <div id="overlays"></div>
+<div id="dragbar" data-tauri-drag-region hidden></div>
+<div id="winctl" hidden>
+  <button type="button" title="Minimize" data-win="min"><svg viewBox="0 0 12 12"><path d="M1 6.5h10" stroke="currentColor" stroke-width="1.2"/></svg></button>
+  <button type="button" title="Maximize" data-win="max"><svg viewBox="0 0 12 12"><rect x="1.5" y="1.5" width="9" height="9" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></button>
+  <button type="button" class="close" title="Close" data-win="close"><svg viewBox="0 0 12 12"><path d="M1.5 1.5l9 9M10.5 1.5l-9 9" stroke="currentColor" stroke-width="1.2"/></svg></button>
+</div>
 
 <script>
 const { invoke } = window.__TAURI__.core;
+// Clamor's own title bar (Linux, Windows): see window_frame in src/lib.rs.
+let ownFrame = false;
+function winAction(a) {
+  const cmd = { drag: 'start_dragging', min: 'minimize', max: 'toggle_maximize', close: 'close' }[a];
+  if (cmd) invoke('plugin:window|' + cmd, { label: 'main' }).catch(e => console.warn('window:', e));
+}
+invoke('window_frame').then(f => {
+  ownFrame = f === 'custom';
+  document.body.classList.toggle('own-frame', ownFrame);
+  document.getElementById('winctl').hidden = !ownFrame;
+  syncDragbar();
+  document.querySelectorAll('#winctl [data-win]').forEach(b => b.onclick = () => winAction(b.dataset.win));
+}).catch(() => {});
+// The drag strip only over the app's own screens: over the dashboard it would take its clicks.
+function syncDragbar() { const d = document.getElementById('dragbar'); if (d) d.hidden = !ownFrame || !document.getElementById('dash').hidden; }
+new MutationObserver(syncDragbar).observe(document.getElementById('dash') || document.documentElement, { attributes: true, attributeFilter: ['hidden'] });
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const ic = n => `<svg class="i"><use href="#i-${n}"/></svg>`;
@@ -268,7 +299,7 @@ async function refresh() {
   const up = st.running && st.joined;
   if (up && !dashUrl) {
     dashUrl = await invoke('dashboard_url');
-    if (dashUrl) $('dash').src = dashUrl + (dashUrl.includes('?') ? '&' : '?') + 'app=1';
+    if (dashUrl) $('dash').src = dashUrl + (dashUrl.includes('?') ? '&' : '?') + 'app=1' + (ownFrame ? '&frame=custom' : '');
   }
   if (!st.running) dashUrl = null;
   $('dash').hidden = !up || !dashUrl;
@@ -346,6 +377,7 @@ function tellDash() {
 addEventListener('message', e => {
   if (e.source !== $('dash').contentWindow || !e.data || typeof e.data !== 'object') return;
   const { clamor, value } = e.data;
+  if (clamor === 'win' && ownFrame) { winAction(value); return; }
   if (clamor === 'hello') tellDash();
   else if (clamor === 'log') logSheet();
   else if (clamor === 'change-swarm') changeSwarm();

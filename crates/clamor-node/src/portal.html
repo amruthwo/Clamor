@@ -152,6 +152,9 @@ main { grid-area:main; min-height:0; position:relative; }
 @keyframes fadein { from { opacity:0; transform:translateY(8px); } to { opacity:1; transform:none; } }
 .topbar { display:flex; align-items:center; gap:4px; min-height:64px; padding:calc(8px + env(safe-area-inset-top)) 8px 8px 16px; background:var(--surface); flex:none; }
 .topbar.lead { padding-left:4px; }
+/* In the app with its own title bar: the window buttons sit over the top-right corner. */
+.own-frame .topbar { padding-right:146px; }
+.own-frame .chat-list-pane > .row:first-child { padding-top:12px !important; }
 .topbar > .title-l { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .scroll { flex:1; min-height:0; overflow-y:auto; overflow-x:hidden; padding:0 16px 24px; }
 .wrap { max-width:840px; margin:0 auto; display:grid; gap:16px; grid-template-columns:minmax(0,1fr); }
@@ -1064,6 +1067,14 @@ addEventListener('message', e => {
   if (me && roster) renderSettings();
 });
 if (inApp) parent.postMessage({ clamor: 'hello' }, '*');
+// The app draws no system title bar (Linux, Windows): the top bars move the window, and a
+// double-click maximizes it. Buttons, links and fields there work as usual.
+if (inApp && new URLSearchParams(location.search).get('frame') === 'custom') {
+  document.body.classList.add('own-frame');
+  const dragArea = e => e.target.closest('.topbar, .chat-list-pane > .row:first-child, nav') && !e.target.closest('button, a, input, select, textarea, summary, [role=button], [onclick], .desk-pills, .model-chip');
+  addEventListener('mousedown', e => { if (e.button === 0 && e.detail === 1 && dragArea(e)) parent.postMessage({ clamor: 'win', value: 'drag' }, '*'); });
+  addEventListener('dblclick', e => { if (dragArea(e)) parent.postMessage({ clamor: 'win', value: 'max' }, '*'); });
+}
 // Inside the app, links that open a new window go to the system's browser (the app's window
 // cannot open them itself).
 if (inApp) document.addEventListener('click', e => {

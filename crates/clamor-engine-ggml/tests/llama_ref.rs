@@ -138,6 +138,16 @@ fn hparams_from_gguf() {
     assert!(s.is_head() && s.is_tail());
 }
 
+/// CPU_DEVICE reaches the CPU without listing devices (which starts every GPU backend; Metal's
+/// start hung stages on a hosted Mac's virtual GPU), and computes the same as the listed CPU.
+#[test]
+fn the_direct_cpu_route_matches_the_reference() {
+    let Some(f) = fixture() else { return };
+    let mut s = stage(f, 0..N_LAYER, clamor_engine_ggml::CPU_DEVICE);
+    let err = max_err(&logits(s.forward(1, 0, LlamaInput::Tokens(&TOKENS)).unwrap()), &f.logits);
+    assert!(err < 1e-4, "logits err {err}");
+}
+
 #[test]
 fn full_model_matches_reference_per_layer() {
     let Some(f) = fixture() else { return };

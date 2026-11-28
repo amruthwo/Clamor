@@ -55,8 +55,12 @@ impl EngineConfig {
     }
 
     pub fn device_index(&self) -> Result<usize> {
-        let devs = list_devices();
         let d = self.device.trim();
+        // The CPU without starting any GPU backend (see CPU_DEVICE).
+        if d.eq_ignore_ascii_case("cpu") || d.eq_ignore_ascii_case("auto") {
+            return Ok(clamor_engine_ggml::CPU_DEVICE);
+        }
+        let devs = list_devices();
         let found = if d.eq_ignore_ascii_case("cpu") || d.eq_ignore_ascii_case("auto") {
             devs.iter().find(|x| x.kind == DeviceKind::Cpu)
         } else if let Ok(i) = d.parse::<usize>() {

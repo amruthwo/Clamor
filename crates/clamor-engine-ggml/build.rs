@@ -89,6 +89,17 @@ fn main() {
         }
     }
 
+    // Windows: ggml's Vulkan backend builds a helper (the shader generator) as its own CMake
+    // project deep inside the build folder, and Visual Studio's build tools fail on paths over
+    // 260 characters (FTK1011). CLAMOR_SHORT_BUILD_DIR (set in CI) moves CMake's work to a short
+    // folder, one per OUT_DIR so targets and profiles never share one.
+    println!("cargo:rerun-if-env-changed=CLAMOR_SHORT_BUILD_DIR");
+    if let Ok(short) = env::var("CLAMOR_SHORT_BUILD_DIR") {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        env::var("OUT_DIR").unwrap_or_default().hash(&mut h);
+        cfg.out_dir(PathBuf::from(short).join(format!("{:08x}", h.finish() as u32)));
+    }
     let dst = cfg.build();
     for sub in ["lib", "lib64"] {
         println!("cargo:rustc-link-search=native={}", dst.join(sub).display());

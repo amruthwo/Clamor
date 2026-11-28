@@ -59,6 +59,8 @@ jobs:
           Start-Process -Wait -FilePath .\vk.exe -ArgumentList "--root","C:\VulkanSDK","--accept-licenses","--default-answer","--confirm-command","install"
           "VULKAN_SDK=C:\VulkanSDK" | Out-File -Append $env:GITHUB_ENV
           "C:\VulkanSDK\Bin" | Out-File -Append $env:GITHUB_PATH
+          # Short CMake build folders for the engine (Windows' 260-character path limit).
+          "CLAMOR_SHORT_BUILD_DIR=C:\cb" | Out-File -Append $env:GITHUB_ENV
           $dll = Get-ChildItem -Recurse -Filter vulkan-1.dll C:\VulkanSDK, C:\Windows\System32 -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $dll) { throw "vulkan-1.dll not found in the SDK or System32" }
           "VULKAN_LOADER_DLL=$($dll.FullName)" | Out-File -Append $env:GITHUB_ENV

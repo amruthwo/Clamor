@@ -99,12 +99,16 @@ pub struct Generation {
     pub progress: tokio::sync::watch::Receiver<Progress>,
 }
 
+/// Context kept free for the reply when old messages are dropped to fit.
+pub const REPLY_ROOM: u32 = 2048;
+
 /// Build the prompt for a conversation: the whole conversation, the oldest messages dropped
 /// until it fits with room for a reply (and as a last resort the group's system note).
 pub fn chat_prompt(tok: &Tokenizer, conv: &crate::chats::Conversation, n_ctx: u32) -> Result<Vec<u32>, String> {
     let mut msgs = crate::chats::model_messages(conv);
     let mut keep_system = usize::from(msgs.first().is_some_and(|m| m.role == "system"));
-    let budget = n_ctx.saturating_sub(256.min(n_ctx / 2)) as usize;
+    // Keep room for the reply: thinking models write hundreds of words before they answer.
+    let budget = n_ctx.saturating_sub(REPLY_ROOM.min(n_ctx / 2)) as usize;
     let prompt = loop {
         match encode_chat(tok, &msgs) {
             Ok(p) if p.len() <= budget => break p,
@@ -141,7 +145,9 @@ pub fn spawn_reply(
     tokio::spawn(async move {
         let room = n_ctx - prompt.len() as u32;
         let (tx2, tok2, conv2) = (tx.clone(), tok.clone(), conv.clone());
-        let r = run_with(head, prompt, 1024.min(room), Some(stop), move |tokens| {
+        // All the room the context has left: a fixed cap (it was 1024) stopped thinking models
+        // before they had finished thinking, so they never answered.
+        let r = run_with(head, prompt, room, Some(stop), move |tokens| {
             let text = crate::chats::tidy_reply(&conv2, &tok2.decode(tokens, true));
             tx2.send_replace(Progress { text, tokens: tokens.len() as u32, done: None });
         })

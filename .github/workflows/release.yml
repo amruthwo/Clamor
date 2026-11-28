@@ -45,7 +45,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with: { targets: "${{ matrix.target }}" }
       - name: Vulkan SDK (Linux)
-        if: matrix.variant == 'vulkan'
+        if: matrix.variant == 'vulkan' && runner.os == 'Linux'
         run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources; sudo apt-get update && sudo apt-get install -y libvulkan-dev glslc spirv-headers
       - name: Vulkan SDK (Windows)
         if: runner.os == 'Windows' && contains(matrix.features, 'vulkan')
@@ -63,6 +63,18 @@ jobs:
           if (-not $dll) { throw "vulkan-1.dll not found in the SDK or System32" }
           "VULKAN_LOADER_DLL=$($dll.FullName)" | Out-File -Append $env:GITHUB_ENV
           Write-Host "Vulkan loader: $($dll.FullName)"
+          # ggml's Vulkan backend finds the SPIR-V headers as a CMake package: from the SDK if it
+          # has one, else built from Khronos' header-only repository (at the SDK's tag).
+          $cfg = Get-ChildItem -Recurse -Include SPIRV-HeadersConfig.cmake, spirv-headers-config.cmake C:\VulkanSDK -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($cfg) {
+            "SPIRV-Headers_DIR=$($cfg.DirectoryName)" | Out-File -Append $env:GITHUB_ENV
+            "CMAKE_PREFIX_PATH=C:\VulkanSDK" | Out-File -Append $env:GITHUB_ENV
+          } else {
+            git clone --depth 1 --branch "vulkan-sdk-$v" https://github.com/KhronosGroup/SPIRV-Headers.git C:\spirv-src
+            cmake -S C:\spirv-src -B C:\spirv-build -DSPIRV_HEADERS_ENABLE_TESTS=OFF -DSPIRV_HEADERS_ENABLE_INSTALL=ON
+            cmake --install C:\spirv-build --prefix C:\spirv-headers
+            "CMAKE_PREFIX_PATH=C:\spirv-headers" | Out-File -Append $env:GITHUB_ENV
+          }
       - name: Android NDK
         if: matrix.android
         id: ndk

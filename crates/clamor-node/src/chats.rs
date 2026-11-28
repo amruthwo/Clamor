@@ -135,7 +135,7 @@ impl Chats {
 pub fn model_messages(c: &Conversation) -> Vec<clamor_engine_ggml::ChatMessage> {
     let mut out = Vec::new();
     if c.owner.is_none() {
-        out.push(clamor_engine_ggml::ChatMessage { role: "system".into(), content: "You are Clamor, the assistant in a group chat. Each person's message starts with their name and a colon. Answer the latest message directly, without starting your reply with a name, a label or a colon.".into() });
+        out.push(clamor_engine_ggml::ChatMessage { role: "system".into(), content: "You are Clamor, the assistant in a group chat. Each person's message starts with their name and a colon. Answer the latest message directly, without starting your reply with a name, a label or a colon.".into(), ..Default::default() });
     }
     for m in c.messages.iter().filter(|m| m.error.is_none()) {
         let content = match (&m.by, c.owner.is_none(), m.role.as_str()) {
@@ -143,7 +143,7 @@ pub fn model_messages(c: &Conversation) -> Vec<clamor_engine_ggml::ChatMessage> 
             (_, _, "assistant") => without_thinking(&m.content),
             _ => m.content.clone(),
         };
-        out.push(clamor_engine_ggml::ChatMessage { role: m.role.clone(), content });
+        out.push(clamor_engine_ggml::ChatMessage { role: m.role.clone(), content, ..Default::default() });
     }
     out
 }

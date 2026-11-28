@@ -19,12 +19,43 @@ fn conversations() -> Vec<Vec<ChatMessage>> {
     ]
 }
 
+/// Tools offered to the model, and a whole round: the call, its result, the next turn.
+fn tool_conversations() -> Vec<(Vec<ChatMessage>, Value)> {
+    let tools = serde_json::json!([{
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "The current weather in a city. Café-safe: ünïcode.",
+            "parameters": { "type": "object", "properties": { "city": { "type": "string", "description": "City name" }, "unit": { "type": "string", "enum": ["c", "f"] } }, "required": ["city"] }
+        }
+    }]);
+    let m = ChatMessage::new;
+    let call = ChatMessage {
+        role: "assistant".into(),
+        content: String::new(),
+        tool_calls: Some(vec![serde_json::json!({ "type": "function", "id": "call_1", "function": { "name": "get_weather", "arguments": { "city": "Paris", "unit": "c" } } })]),
+        ..Default::default()
+    };
+    let result = ChatMessage { role: "tool".into(), content: "{\"temp\": 21}".into(), tool_call_id: Some("call_1".into()), name: Some("get_weather".into()), ..Default::default() };
+    vec![
+        (vec![m("user", "What's the weather in Paris?")], tools.clone()),
+        (vec![m("system", "Be brief."), m("user", "Weather in Paris?"), call, result, m("user", "And tomorrow?")], tools),
+    ]
+}
+
+/// Repositories whose templates take tools.
+const TOOL_REPOS: &[&str] = &["Qwen/Qwen2.5-0.5B-Instruct", "unsloth/Llama-3.2-1B-Instruct", "Qwen/Qwen3-0.6B"];
+
 fn reference(repo: &str) -> Option<Value> {
+    reference_for(repo, &serde_json::to_value(conversations()).unwrap(), "convs")
+}
+
+fn reference_for(repo: &str, convs_json: &Value, label: &str) -> Option<Value> {
     let dir = std::env::temp_dir().join(format!("clamor-chat-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let convs = dir.join("convs.json");
-    std::fs::write(&convs, serde_json::to_string(&conversations()).unwrap()).unwrap();
-    let out = dir.join(format!("{}.json", repo.replace('/', "_")));
+    let convs = dir.join(format!("{label}.json"));
+    std::fs::write(&convs, serde_json::to_string(convs_json).unwrap()).unwrap();
+    let out = dir.join(format!("{}-{label}.json", repo.replace('/', "_")));
     let tool = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/chat_ref.py");
     let ok = std::process::Command::new("python3")
         .args([tool, repo, convs.to_str().unwrap(), out.to_str().unwrap()])
@@ -55,6 +86,23 @@ fn templates_render_like_hugging_face() {
         for (i, (conv, want)) in conversations().iter().zip(r["rendered"].as_array().unwrap()).enumerate() {
             let got = render_chat(Some(template), conv, bos, eos).unwrap_or_else(|e| panic!("{repo} #{i}: {e}"));
             assert_eq!(got, want.as_str().unwrap(), "{repo}, conversation {i}");
+        }
+    }
+}
+
+/// Tool definitions, a tool call and its result render exactly as Hugging Face renders them
+/// (spacing of the JSON included: the model was trained on it).
+#[test]
+fn tool_prompts_render_like_hugging_face() {
+    let convs = tool_conversations();
+    let json: Vec<Value> = convs.iter().map(|(m, t)| serde_json::json!({ "messages": m, "tools": t })).collect();
+    for repo in TOOL_REPOS {
+        let Some(r) = reference_for(repo, &Value::from(json.clone()), "tools") else { continue };
+        let template = r["template"].as_str().unwrap();
+        let (bos, eos) = (r["bos_token"].as_str().unwrap(), r["eos_token"].as_str().unwrap());
+        for (i, ((msgs, tools), want)) in convs.iter().zip(r["rendered"].as_array().unwrap()).enumerate() {
+            let got = render_with_tools(Some(template), msgs, Some(tools), bos, eos).unwrap_or_else(|e| panic!("{repo} #{i}: {e}"));
+            assert_eq!(got, want.as_str().unwrap(), "{repo}, tool conversation {i}");
         }
     }
 }

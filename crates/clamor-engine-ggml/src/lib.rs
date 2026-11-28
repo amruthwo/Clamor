@@ -16,8 +16,9 @@ mod gguf;
 mod llama;
 mod smoke;
 mod tokenizer;
+pub mod tools;
 
-pub use chat::{encode_chat, render as render_chat, ChatMessage, CHATML};
+pub use chat::{encode_chat, encode_chat_with_tools, render as render_chat, render_with_tools, template_supports_tools, ChatMessage, CHATML};
 pub use cpu::default_threads;
 pub use devices::{list_devices, DeviceInfo, DeviceKind};
 

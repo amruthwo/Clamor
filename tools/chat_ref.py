@@ -26,7 +26,16 @@ def raise_exception(msg):
 env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
 env.globals["raise_exception"] = raise_exception
 env.globals["strftime_now"] = lambda f: datetime.now().strftime(f)
+# Hugging Face's own tojson (transformers.utils.chat_template_utils): json.dumps, non-ASCII kept.
+def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
+    return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
+env.filters["tojson"] = tojson
 t = env.from_string(template)
-rendered = [t.render(messages=c, add_generation_prompt=True, bos_token=bos, eos_token=eos) for c in json.load(open(convs_path, encoding="utf-8"))]
+# Each conversation is a list of messages, or {"messages": [...], "tools": [...]}.
+def render(c):
+    if isinstance(c, dict):
+        return t.render(messages=c["messages"], tools=c.get("tools"), add_generation_prompt=True, bos_token=bos, eos_token=eos)
+    return t.render(messages=c, add_generation_prompt=True, bos_token=bos, eos_token=eos)
+rendered = [render(c) for c in json.load(open(convs_path, encoding="utf-8"))]
 json.dump({"template": template, "bos_token": bos, "eos_token": eos, "rendered": rendered}, open(out_path, "w", encoding="utf-8"))
 print(f"{repo}: rendered {len(rendered)} conversations")

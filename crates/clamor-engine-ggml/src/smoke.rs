@@ -117,3 +117,21 @@ pub fn matmul_gflops(device: usize, dim: usize, iters: usize) -> Result<f64> {
     let secs = t.elapsed().as_secs_f64();
     Ok(2.0 * (dim as f64).powi(3) * iters as f64 / secs / 1e9)
 }
+
+/// Memory bandwidth on `device` the way generating text uses it: a matrix-vector product reads
+/// every weight once per token, so bytes read per second is what predicts decode speed. `mb` is
+/// the weight matrix's size (bigger than the GPU's caches); returns GB/s.
+pub fn mem_bandwidth_gbps(device: usize, mb: usize, iters: usize) -> Result<f64> {
+    let k = 4096usize;
+    let m = ((mb << 20) / (4 * k)).max(1);
+    let a = fill(m * k, 5);
+    let b = fill(k, 6);
+    let r = setup(device, m as i64, 1, k as i64, &a, &b)?;
+    drop((a, b));
+    compute(&r)?; // warm-up (and shader compilation)
+    let t = Instant::now();
+    for _ in 0..iters {
+        compute(&r)?;
+    }
+    Ok((m * k * 4) as f64 * iters as f64 / t.elapsed().as_secs_f64() / 1e9)
+}

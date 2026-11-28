@@ -151,6 +151,8 @@ async fn load_ends(engine: &EngineConfig, policy: Policy, e: &Ends) -> Result<(H
         need_bytes: None,
         upstream_tls: Some(up),
         downstream_tls: Some(down),
+        // Private ends run on the asker's CPU.
+        device: None,
         policy,
     };
     // Head: its upstream is this device's own tail. Tail: its downstream is this device's head.

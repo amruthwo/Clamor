@@ -49,6 +49,25 @@ is the same model, and only then lets the device go. The app shows the progress.
 has room, you are told which models would be lost and can leave anyway (you can download them
 again). If a copy fails, the device stays and nothing is lost.
 
+## Graphics cards (GPUs)
+
+When Clamor measures a device (**Coord. → Re-run the muster**, and when it joins), it also
+measures the device's GPU, if its Clamor has GPU support: how fast it reads its memory and how
+much video memory is free. The device's card in **Diagnostics** shows the result.
+
+The planner then treats that device as two options, its GPU or its CPU, and uses whichever makes
+the model faster. A model that fits in the GPU's memory runs there. A model too big for it runs
+on the CPU, where there is more memory. Integrated graphics (Apple silicon, AMD's Radeon in
+laptops and mini PCs) share the computer's memory, so they get the same room as the CPU and are
+used when they are faster. If a GPU cannot run the model after all, that device runs its part on
+the CPU instead.
+
+- Which builds have GPU support: the Linux apps and `vulkan` command-line builds (Vulkan: NVIDIA,
+  AMD and Intel graphics) and macOS (Metal). The Windows build is CPU-only for now.
+- `clamor-node --device cpu` keeps a device on its CPU (its GPU is not measured); `--device auto`
+  is the default.
+- Checked by hand: an Apple M1 under Asahi Linux (Vulkan). Other GPUs are not yet tested.
+
 ## What Clamor runs today
 
 Clamor's engine runs the **Llama**, **Qwen2** and **Qwen3** families (Llama 3.x, Qwen2.5, Qwen3,

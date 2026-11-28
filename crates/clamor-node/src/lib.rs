@@ -10,6 +10,7 @@ mod coordinator;
 mod dashproxy;
 mod discovery;
 mod generate;
+mod gpu;
 mod member;
 mod neighbour;
 mod people;
@@ -269,8 +270,9 @@ struct EngineArgs {
     /// Directory holding model files (.gguf). Pipelines name a file in it.
     #[arg(long, default_value = "models")]
     models: std::path::PathBuf,
-    /// Compute device for pipeline stages: cpu, a device name such as Vulkan0, or an index.
-    #[arg(long, default_value = "cpu")]
+    /// Compute device for pipeline stages: auto (the CPU, or this device's GPU when the swarm's
+    /// plan puts a stage there), cpu (never a GPU), a device name such as Vulkan0, or an index.
+    #[arg(long, default_value = "auto")]
     device: String,
     /// CPU threads per stage. Default: the performance cores (efficiency cores and
     /// hyperthreads slow inference down).

@@ -358,6 +358,8 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
     // again, rather than failing the start.
     let mut planner_nodes: Option<Vec<plan::PlanNode>> = None;
     let mut replans = 0;
+    // The GPU each planned stage runs on (by node); a node absent here runs on its CPU.
+    let mut devices: HashMap<NodeId, String> = HashMap::new();
     let (layout, max_requests, needs) = loop {
         let layout: Vec<(NodeId, u32, u32)> = match &req.stages {
             Some(specs) => specs.iter().map(|s| (NodeId(s.node.clone()), s.layers[0], s.layers[1])).collect(),
@@ -376,6 +378,7 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
                 if !p.feasible {
                     bail!("the planner found no layout that fits: {}", p.notes.join("; "));
                 }
+                devices = p.stages.iter().filter_map(|s| s.device.clone().map(|d| (s.node.clone(), d))).collect();
                 p.stages.iter().map(|s| (s.node.clone(), s.layer_start, s.layer_end)).collect()
             }
         };
@@ -393,7 +396,12 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
                 let e = sw.nodes.get(node).ok_or_else(|| anyhow!("unknown node {node}"))?;
                 // Memory this node's stage in the pipeline being replaced will give back.
                 let freed: u64 = sw.pipeline.as_ref().map(|p| p.stages.iter().filter(|s| &s.node == node).map(|s| s.need_bytes).sum()).unwrap_or(0);
-                let budget = crate::neighbour::ram_budget(&e.report.policy, e.report.info.ram_available_bytes + freed, e.report.info.ram_total_bytes);
+                // A stage on a dedicated GPU lives in the GPU's own memory.
+                let gpu = devices.get(node).and_then(|_| e.report.bench.as_ref()?.accel.clone()).filter(|a| !a.unified);
+                let budget = match gpu {
+                    Some(a) => plan::ram_budget(e.report.policy.max_ram_fraction, a.mem_free_bytes, a.mem_total_bytes),
+                    None => crate::neighbour::ram_budget(&e.report.policy, e.report.info.ram_available_bytes + freed, e.report.info.ram_total_bytes),
+                };
                 v.push((node.clone(), m, budget));
             }
             v
@@ -404,7 +412,8 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
                 let Some(nodes) = planner_nodes.as_mut().filter(|_| replans < 4) else { bail!(why) };
                 let (node, m, budget) = &plans[i];
                 let over = (m.need(1) + headroom(*budget)).saturating_sub(*budget) as f64;
-                let Some(n) = nodes.iter_mut().find(|n| &n.id == node) else { bail!(why) };
+                let device = devices.get(node).cloned();
+                let Some(n) = nodes.iter_mut().find(|n| &n.id == node && n.accel_device == device) else { bail!(why) };
                 println!("replanning: {why}");
                 n.mem_budget_bytes = (n.mem_budget_bytes - over - n.mem_budget_bytes * 0.05).max(0.0);
                 replans += 1;
@@ -478,6 +487,7 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
                 need_bytes: needs[i],
                 upstream_tls: Some(fp_of((i + n as usize - 1) % n as usize)),
                 downstream_tls: Some(fp_of((i + 1) % n as usize)),
+                device: devices.get(node).cloned(),
                 policy: sw.nodes.get(node).map(|e| e.report.policy).unwrap_or_else(|| Policy::default_for(DeviceClass::Desktop)),
             })
             .collect();
@@ -528,6 +538,7 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
                 model_id: a.model_id.clone(),
                 max_requests: a.max_requests,
                 need_bytes: a.need_bytes,
+                device: a.device.clone(),
                 upstream_tls: a.upstream_tls.clone(),
                 downstream_tls: a.downstream_tls.clone(),
             });

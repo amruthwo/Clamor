@@ -59,6 +59,8 @@ pub fn run(opts: &BenchOptions, ram_available_bytes: u64) -> BenchReport {
         took_ms: start.elapsed().as_millis() as u64,
         measured_at_unix: unix_now(),
         build: if cfg!(debug_assertions) { "debug".into() } else { "release".into() },
+        // The GPU is measured by clamor-node, through the engine that will run on it.
+        accel: None,
     }
 }
 

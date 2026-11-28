@@ -385,12 +385,18 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
                         let (_, ram) = sampler.sample();
                         let opts = if quick { bench::BenchOptions::quick() } else { bench::BenchOptions::standard() };
                         let btx = btx.clone();
+                        let device = engine.device.clone();
                         tokio::task::spawn_blocking(move || {
                             // Test hook: make the benchmark outlast the heartbeat timeout.
                             if let Some(s) = std::env::var("CLAMOR_TEST_BENCH_DELAY_SECS").ok().and_then(|s| s.parse().ok()) {
                                 std::thread::sleep(Duration::from_secs(s));
                             }
-                            let _ = btx.send(bench::run(&opts, ram));
+                            let mut r = bench::run(&opts, ram);
+                            // The GPU too (skipped by the quick benchmark tests use).
+                            if !quick {
+                                crate::gpu::measure_into(&mut r, &device);
+                            }
+                            let _ = btx.send(r);
                         });
                     }
                     Message::SetPolicy { policy: p } => {
@@ -402,13 +408,13 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
                     Message::Ping { seq, sent_unix_ms } => {
                         write_msg(&mut wr, &Message::Pong { seq, sent_unix_ms }).await?;
                     }
-                    Message::ShardAssign { model, epoch, session, stage_index, stage_count, layer_start, layer_end, listen_port, downstream, act_dtype, n_ctx, embed, sampling, source, model_id, max_requests, need_bytes, upstream_tls, downstream_tls } => {
+                    Message::ShardAssign { model, epoch, session, stage_index, stage_count, layer_start, layer_end, listen_port, downstream, act_dtype, n_ctx, embed, sampling, source, model_id, max_requests, need_bytes, upstream_tls, downstream_tls, device } => {
                         println!("assigned stage {stage_index}/{stage_count}: layers {layer_start}..{layer_end} of {model} (epoch {epoch})");
                         slot.stop(); // a new epoch supersedes whatever ran before
                         if let Some(src) = &source {
                             println!("  fetching the slice from {src}");
                         }
-                        let a = Assignment { model, epoch, session, stage_index, stage_count, layer_start, layer_end, listen_port, downstream, act_dtype, n_ctx, embed, sampling, source, model_id, max_requests, need_bytes, upstream_tls, downstream_tls, policy };
+                        let a = Assignment { model, epoch, session, stage_index, stage_count, layer_start, layer_end, listen_port, downstream, act_dtype, n_ctx, embed, sampling, source, model_id, max_requests, need_bytes, upstream_tls, downstream_tls, device, policy };
                         slot.epoch = Some(epoch);
                         slot.loading = Some(spawn_stage(engine.clone(), a, stx.clone()));
                     }

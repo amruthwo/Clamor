@@ -34,11 +34,21 @@ pub struct EngineConfig {
 }
 
 impl EngineConfig {
+    /// `--device auto` (the default): the CPU, or the GPU the swarm's plan names for a stage.
+    pub fn is_auto(&self) -> bool {
+        self.device.trim().eq_ignore_ascii_case("auto")
+    }
+
+    /// `--device cpu`: never a GPU (not even measured).
+    pub fn cpu_only(&self) -> bool {
+        self.device.trim().eq_ignore_ascii_case("cpu")
+    }
+
     /// Check `--device` at startup. `cpu` needs no check, and skipping it matters: enumerating
     /// devices initialises every GPU backend, and Metal compiles its shaders on first use
     /// (21 s on a CI Mac), which would delay the coordinator's portal for nothing.
     pub fn validate(&self) -> Result<()> {
-        if self.device.trim().eq_ignore_ascii_case("cpu") {
+        if self.cpu_only() || self.is_auto() {
             return Ok(());
         }
         self.device_index().map(|_| ())
@@ -47,7 +57,7 @@ impl EngineConfig {
     pub fn device_index(&self) -> Result<usize> {
         let devs = list_devices();
         let d = self.device.trim();
-        let found = if d.eq_ignore_ascii_case("cpu") {
+        let found = if d.eq_ignore_ascii_case("cpu") || d.eq_ignore_ascii_case("auto") {
             devs.iter().find(|x| x.kind == DeviceKind::Cpu)
         } else if let Ok(i) = d.parse::<usize>() {
             devs.iter().find(|x| x.index == i)
@@ -111,6 +121,8 @@ pub struct Assignment {
     /// Neighbours' TLS certificate fingerprints (hex).
     pub upstream_tls: Option<String>,
     pub downstream_tls: Option<String>,
+    /// The GPU the plan puts this stage on (an engine device name); None: the CPU.
+    pub device: Option<String>,
     /// This device's policy (RAM and CPU shares). Not sent: each node knows its own.
     pub policy: clamor_proto::Policy,
 }
@@ -129,8 +141,36 @@ pub struct Started {
 /// Load this stage's layers, bind its data port and join the ring. Returns once loaded; the
 /// links to the neighbours come up in the background as they start too.
 pub async fn start(cfg: &EngineConfig, a: &Assignment, progress: impl FnMut(u64, u64) + Send + 'static) -> Result<Started> {
+    // The GPU the plan chose, if this node leaves the choice to the plan (`--device auto`) and
+    // that GPU has room for the stage in its own memory; otherwise the CPU (and RAM) below.
+    let mut gpu: Option<(usize, String)> = None;
+    if let (true, Some(want)) = (cfg.is_auto(), a.device.clone()) {
+        let found = tokio::task::spawn_blocking(move || list_devices().into_iter().find(|d| d.name.eq_ignore_ascii_case(&want))).await?;
+        match found {
+            None => println!("the plan names GPU {:?}, which this build does not have: using the CPU", a.device.as_deref().unwrap_or("")),
+            // Integrated graphics share system RAM: the RAM check below applies.
+            Some(d) if d.kind == DeviceKind::IntegratedGpu || d.name.starts_with("Metal") => gpu = Some((d.index, d.description)),
+            Some(d) => {
+                let budget = clamor_muster::plan::ram_budget(a.policy.max_ram_fraction, d.memory_free, d.memory_total);
+                match a.need_bytes {
+                    Some(need) if need > budget => println!(
+                        "{} has {:.1} GB free for this stage, which needs {:.1} GB: using the CPU",
+                        d.description,
+                        budget as f64 / 1e9,
+                        need as f64 / 1e9
+                    ),
+                    _ => gpu = Some((d.index, d.description)),
+                }
+            }
+        }
+    }
+    let on_dedicated_gpu = gpu.is_some() && a.device.is_some() && {
+        let want = a.device.clone().unwrap_or_default();
+        tokio::task::spawn_blocking(move || list_devices().into_iter().any(|d| d.name.eq_ignore_ascii_case(&want) && d.kind == DeviceKind::Gpu)).await?
+    };
     // Check memory before downloading or loading anything: swapping would freeze the machine.
-    if let Some(need) = a.need_bytes {
+    // (A stage on a dedicated GPU was checked against the GPU's memory above.)
+    if let Some(need) = a.need_bytes.filter(|_| !on_dedicated_gpu) {
         let load = tokio::task::spawn_blocking(|| clamor_muster::probe::LoadSampler::new().sample_load()).await?;
         let budget = crate::neighbour::ram_budget(&a.policy, load.ram_available, load.ram_total);
         if need > budget {
@@ -181,7 +221,29 @@ pub async fn start(cfg: &EngineConfig, a: &Assignment, progress: impl FnMut(u64,
     // compiles its shaders on first use). Keep it on the blocking pool, next to the load.
     let low = a.policy.low_priority;
     opts.stage.low_priority = low;
+    let (need, policy) = (a.need_bytes, a.policy.clone());
     let exec = ComputeThread::spawn(low, move || -> Result<GgmlExecutor> {
+        // On the plan's GPU when it has room; if loading there fails (a driver that cannot run
+        // one of the model's operations, say), on the CPU instead of failing the model.
+        if let Some((index, name)) = &gpu {
+            let mut o = opts.clone();
+            o.stage.device = *index;
+            match GgmlExecutor::load(&p, layers.clone(), o) {
+                Ok(e) => {
+                    println!("running layers {}..{} on {name}", layers.start, layers.end);
+                    return Ok(e);
+                }
+                Err(e) => println!("could not run on {name} ({e}): using the CPU"),
+            }
+            // Checked against the GPU's memory only so far: the CPU needs room in RAM.
+            if let (true, Some(need)) = (on_dedicated_gpu, need) {
+                let load = clamor_muster::probe::LoadSampler::new().sample_load();
+                let budget = crate::neighbour::ram_budget(&policy, load.ram_available, load.ram_total);
+                if need > budget {
+                    bail!("the GPU could not run this stage, and the CPU has {:.1} GB for it but it needs {:.1} GB", budget as f64 / 1e9, need as f64 / 1e9);
+                }
+            }
+        }
         opts.stage.device = cfg2.device_index()?;
         Ok(GgmlExecutor::load(&p, layers, opts)?)
     })

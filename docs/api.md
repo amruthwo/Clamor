@@ -47,6 +47,9 @@ between apps and versions; their documentation names them.
 - `GET /v1/models` and `POST /v1/chat/completions`, with or without streaming;
   `max_tokens` / `max_completion_tokens`, `stop`, and usage (`stream_options.include_usage`).
 - Text messages from the `system`, `developer`, `user` and `assistant` roles.
+- `POST /v1/completions`: a raw prompt, no chat template; `suffix` fills in the middle with
+  models that support it (Qwen2.5-Coder, Qwen3), for code completion as you type. See
+  [Clamor Code](clamor-code.md) for coding tools.
 - **Tool calls** (functions): pass `tools`; when the model wants one, the reply has `tool_calls`
   and `finish_reason: "tool_calls"` (streamed too: the call arrives whole, near the end). Send the
   results back as `role: "tool"` messages with the call's `tool_call_id`, and the model carries

@@ -243,6 +243,13 @@ fn coordinator_and_two_members_generate_through_the_api() {
     let ids: Vec<u32> = generated["tokens"].as_array().unwrap().iter().map(|t| t.as_u64().unwrap() as u32).collect();
     assert_eq!(chat["message"]["content"].as_str(), Some(tok.decode(&ids, true).as_str()), "{chat}\n{generated}");
     assert_eq!(chat["done"], generated["done"]);
+    // /v1/completions: a raw prompt, no chat template (code completion uses it). Fill-in-the-middle
+    // needs a model with FIM tokens: this one has none, and says so.
+    let (st, r) = http(portal, "POST", "/v1/completions", Some(json!({ "prompt": "Hello", "max_tokens": 5 })));
+    assert_eq!(st, 200, "{r}");
+    assert_eq!((r["object"].as_str(), r["usage"]["completion_tokens"].as_u64(), r["choices"][0]["finish_reason"].as_str()), (Some("text_completion"), Some(5), Some("length")), "{r}");
+    let (st, r) = http(portal, "POST", "/v1/completions", Some(json!({ "prompt": "def f():", "suffix": "\nprint(f())", "max_tokens": 5 })));
+    assert_eq!((st, r["error"]["code"].as_str()), (400, Some("fim_unsupported")), "{r}");
     let (st, r) = http(portal, "POST", "/api/chat", Some(json!({ "messages": [] })));
     assert_eq!(st, 400, "empty conversation: {r}");
 

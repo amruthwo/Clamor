@@ -328,6 +328,171 @@ pub async fn chat_completions(State(shared): State<Shared>, body: axum::body::By
         .unwrap()
 }
 
+// ---------------------------------------------------------------- /v1/completions
+
+#[derive(Deserialize)]
+pub struct CompletionRequest {
+    #[serde(default)]
+    model: Option<String>,
+    /// Text the model continues (a string, or a list holding one).
+    prompt: Value,
+    /// Fill in the middle: text that comes after the gap (code completion).
+    #[serde(default)]
+    suffix: Option<String>,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+    #[serde(default)]
+    stop: Option<Stop>,
+    #[serde(default)]
+    n: Option<u32>,
+    #[serde(default)]
+    echo: bool,
+    #[serde(default)]
+    stream_options: Option<StreamOptions>,
+}
+
+/// The prompt as the model gets it. With a suffix: the model's fill-in-the-middle form, from
+/// its own special tokens (Qwen2.5-Coder and Qwen3: <|fim_prefix|>...; StarCoder-style:
+/// <fim_prefix>...; CodeLlama: <PRE> <SUF> <MID>), or None if the model has none.
+pub fn fim_prompt(tok: &clamor_engine_ggml::Tokenizer, prefix: &str, suffix: &str) -> Option<String> {
+    for (p, s, m) in [("<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>"), ("<fim_prefix>", "<fim_suffix>", "<fim_middle>"), ("<PRE>", "<SUF>", "<MID>")] {
+        if tok.token_id(p).is_some() && tok.token_id(s).is_some() && tok.token_id(m).is_some() {
+            return Some(if p == "<PRE>" { format!("{p} {prefix} {s}{suffix} {m}") } else { format!("{p}{prefix}{s}{suffix}{m}") });
+        }
+    }
+    None
+}
+
+/// OpenAI's (legacy) completions API: a raw prompt, no chat template. Code completion in editors
+/// (Continue's autocomplete, and others) uses it, with `suffix` for fill-in-the-middle or with
+/// the model's FIM tokens already in the prompt.
+pub async fn completions(State(shared): State<Shared>, body: axum::body::Bytes) -> Response {
+    let req: CompletionRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return error(StatusCode::BAD_REQUEST, &format!("invalid request: {e}"), "invalid_request"),
+    };
+    if req.n.unwrap_or(1) != 1 {
+        return error(StatusCode::BAD_REQUEST, "only n = 1 is supported", "unsupported");
+    }
+    let prompt_text = match &req.prompt {
+        Value::String(s) => s.clone(),
+        Value::Array(a) if a.len() == 1 && a[0].is_string() => a[0].as_str().unwrap_or_default().to_string(),
+        _ => return error(StatusCode::BAD_REQUEST, "prompt must be a string (or a list of one string)", "invalid_request"),
+    };
+    let (head, _epoch, n_ctx, tok) = match crate::portal::ready_pipeline(&shared) {
+        Ok(x) => x,
+        Err((s, m)) => return error(s, &format!("{m} (start a model in Clamor: Models)"), "model_not_ready"),
+    };
+    let Some(tok) = tok else { return error(StatusCode::NOT_IMPLEMENTED, "this model's tokenizer is not supported yet", "unsupported") };
+    let model = model_name(&shared).or(req.model.clone()).unwrap_or_default();
+    let text = match req.suffix.as_deref().filter(|s| !s.is_empty()) {
+        Some(suffix) => match fim_prompt(&tok, &prompt_text, suffix) {
+            Some(t) => t,
+            None => return error(StatusCode::BAD_REQUEST, &format!("the running model ({model}) cannot fill in the middle: use a coding model such as Qwen2.5-Coder"), "fim_unsupported"),
+        },
+        None => prompt_text.clone(),
+    };
+    // The caller's own text: its special tokens (FIM markers an editor wrote) count as such.
+    let mut prompt = tok.encode(&text, true);
+    if tok.add_bos {
+        if let Some(b) = tok.bos.filter(|b| prompt.first() != Some(b)) {
+            prompt.insert(0, b);
+        }
+    }
+    let room = n_ctx.saturating_sub(prompt.len() as u32);
+    if room == 0 || prompt.is_empty() {
+        return error(StatusCode::BAD_REQUEST, &format!("the prompt is {} tokens; the context holds {n_ctx}", prompt.len()), "context_length_exceeded");
+    }
+    let max_new = req.max_tokens.unwrap_or(256).clamp(1, room);
+    let stops: Vec<String> = match req.stop {
+        Some(Stop::One(s)) => vec![s],
+        Some(Stop::Many(v)) => v.into_iter().take(4).collect(),
+        None => Vec::new(),
+    };
+    let echo = if req.echo { prompt_text } else { String::new() };
+    let id = format!("cmpl-{}", hex::encode(crate::auth::random_bytes::<12>()));
+    let created = unix_now();
+    let prompt_tokens = prompt.len();
+    let stop = Arc::new(tokio::sync::Notify::new());
+    if !req.stream {
+        let (tok2, stops2, stop2) = (tok.clone(), stops.clone(), stop.clone());
+        let r = crate::generate::run_with(head, prompt, max_new, Some(stop.clone()), move |t| {
+            if !stops2.is_empty() && cut(&tok2.decode(t, true), &stops2).is_some() {
+                stop2.notify_one();
+            }
+        })
+        .await;
+        if let Some(e) = r.error {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, &e, "generation_failed");
+        }
+        let mut out = tok.decode(&r.tokens, true);
+        let hit = cut(&out, &stops);
+        if let Some(at) = hit {
+            out.truncate(at);
+        }
+        let finish = if r.done == "max_tokens" && hit.is_none() { "length" } else { "stop" };
+        return Json(json!({
+            "id": id, "object": "text_completion", "created": created, "model": model,
+            "choices": [{ "index": 0, "text": format!("{echo}{out}"), "logprobs": null, "finish_reason": finish }],
+            "usage": { "prompt_tokens": prompt_tokens, "completion_tokens": r.tokens.len(), "total_tokens": prompt_tokens + r.tokens.len() },
+        }))
+        .into_response();
+    }
+    let include_usage = req.stream_options.is_some_and(|o| o.include_usage);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<String, std::io::Error>>();
+    let chunk = {
+        let (id, model) = (id.clone(), model.clone());
+        move |text: &str, finish: Option<&str>| format!("data: {}\n\n", json!({ "id": id, "object": "text_completion", "created": created, "model": model, "choices": [{ "index": 0, "text": text, "logprobs": null, "finish_reason": finish }] }))
+    };
+    if !echo.is_empty() {
+        let _ = tx.send(Ok(chunk(&echo, None)));
+    }
+    tokio::spawn(async move {
+        let sent = Arc::new(std::sync::Mutex::new(0usize));
+        let (tok2, stops2, stop2, tx2, sent2, chunk2) = (tok.clone(), stops.clone(), stop.clone(), tx.clone(), sent.clone(), chunk.clone());
+        let r = crate::generate::run_with(head, prompt, max_new, Some(stop.clone()), move |t| {
+            let text = tok2.decode(t, true);
+            let end = match cut(&text, &stops2) {
+                Some(at) => {
+                    stop2.notify_one();
+                    at
+                }
+                None => safe_len(&text, &stops2),
+            };
+            let mut s = sent2.lock().unwrap();
+            if end > *s {
+                let _ = tx2.send(Ok(chunk2(&text[*s..end], None)));
+                *s = end;
+            }
+        })
+        .await;
+        if let Some(e) = r.error {
+            let _ = tx.send(Ok(format!("data: {}\n\n", json!({ "error": { "message": e, "type": "server_error", "code": "generation_failed" } }))));
+        } else {
+            let text = tok.decode(&r.tokens, true);
+            let hit = cut(&text, &stops);
+            let end = hit.unwrap_or(text.len());
+            let s = *sent.lock().unwrap();
+            if end > s {
+                let _ = tx.send(Ok(chunk(&text[s..end], None)));
+            }
+            let finish = if r.done == "max_tokens" && hit.is_none() { "length" } else { "stop" };
+            let _ = tx.send(Ok(chunk("", Some(finish))));
+            if include_usage {
+                let _ = tx.send(Ok(format!("data: {}\n\n", json!({ "id": id, "object": "text_completion", "created": created, "model": model, "choices": [], "usage": { "prompt_tokens": prompt_tokens, "completion_tokens": r.tokens.len(), "total_tokens": prompt_tokens + r.tokens.len() } }))));
+            }
+        }
+        let _ = tx.send(Ok("data: [DONE]\n\n".into()));
+    });
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-cache")
+        .body(Body::from_stream(tokio_stream::wrappers::UnboundedReceiverStream::new(rx)))
+        .unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

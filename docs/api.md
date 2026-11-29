@@ -50,7 +50,7 @@ between apps and versions; their documentation names them.
 - **How words are picked**, per request: `temperature`, `top_p`, `top_k`, `seed`,
   `presence_penalty` and `frequency_penalty`. Fields you leave out take the model family's
   recommended values; a request that sets none uses the swarm's (most likely word each time).
-  Needs every device in the swarm on Clamor 0.8.3 or later (older ones ignore them safely).
+  Needs every device in the swarm on Clamor 0.9.0 or later (older ones ignore them safely).
 - **Thinking on or off** for models that can (Qwen3): `"chat_template_kwargs": {"enable_thinking": false}`.
 - `POST /v1/completions`: a raw prompt, no chat template; `suffix` fills in the middle with
   models that support it (Qwen2.5-Coder, Qwen3), for code completion as you type. See

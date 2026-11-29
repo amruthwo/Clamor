@@ -238,6 +238,8 @@ table.data td.wrap { white-space:normal; min-width:180px; }
 details.think { margin:2px 0 8px; }
 details.think summary { cursor:pointer; color:var(--on-surface-variant); font-size:13px; display:inline-flex; align-items:center; gap:6px; list-style:none; padding:4px 10px; border-radius:16px; background:var(--surface-container-high); }
 details.think summary::-webkit-details-marker { display:none; }
+.think-btn[aria-pressed="false"] { opacity:.45; }
+.think-btn[aria-pressed="true"] { color:var(--primary); }
 .tool-uses { display:flex; flex-wrap:wrap; gap:6px; margin:6px 0 2px; }
 .tool-ask { display:grid; gap:12px; margin:4px 0 8px; max-width:560px; }
 .tool-args { margin:0; padding:10px 12px; border-radius:12px; background:var(--surface-container-high); font-size:13px; overflow:auto; max-height:200px; white-space:pre-wrap; word-break:break-word; }
@@ -415,6 +417,7 @@ pre.log { margin:0; padding:12px 14px; border-radius:12px; background:var(--surf
             <div class="box">
               <button type="button" class="icon-btn st" id="attach" title="Add a document"><svg class="i"><use href="#i-add_circle"/></svg></button>
               <input type="file" id="attach-input" multiple hidden>
+              <button type="button" class="icon-btn st think-btn" id="think-btn" hidden onclick="toggleThinking()" aria-pressed="true"><svg class="i"><use href="#i-psychology"/></svg></button>
               <textarea id="say" rows="1" placeholder="Message Clamor" aria-label="Message"></textarea>
               <button class="icon-btn filled st" id="send" title="Send"><svg class="i"><use href="#i-arrow_upward" id="send-icon"/></svg></button>
             </div>
@@ -444,6 +447,7 @@ pre.log { margin:0; padding:12px 14px; border-radius:12px; background:var(--surf
       <header class="topbar"><span class="title-l">Models</span></header>
       <div class="scroll"><div class="wrap">
         <div class="card hero" id="running"></div>
+        <div><div class="section-title">How the model answers you <span class="muted" style="text-transform:none;font-weight:400">· just you</span></div><div class="card" style="display:grid;gap:4px" id="answer-card"></div></div>
         <div>
           <div class="section-title">Find a model</div>
           <div style="display:grid;gap:12px">
@@ -895,12 +899,47 @@ function renderModels() {
   const files = {};
   for (const n of roster.nodes) for (const f of (n.models || [])) (files[f.id] ??= { id: f.id, name: f.name, size: f.size, on: [] }).on.push(n.id);
   modelFiles = files;
+  if (!$('answer-card').contains(document.activeElement)) renderAnswerCard();
   const list = Object.values(files).sort((a, b) => a.name.localeCompare(b.name));
   $('model-files').innerHTML = list.map(f => {
     const running = m && m.name === f.name;
     return `<div role="button" tabindex="0" class="item st" onclick='modelFileSheet(${js(f.id)})'>${ic('description', 'lead-icon')}<div class="text"><span class="h">${esc(modelName(f.name))}</span><span class="s">${gib(f.size)} GB · on ${esc(f.on.map(dn).join(', '))}</span></div><div class="trail">${running ? '<span class="badge pri">Running</span>' : admin ? `<button class="btn tonal sm st" onclick='event.stopPropagation();startModel(${js(f.name)})'>Start</button>` : ''}${ic('chevron_right')}</div></div>`;
   }).join('') || '<div class="empty">No model files yet.</div>';
 }
+// The person's own answer settings, next to the model they apply to.
+async function setPref(body, done) {
+  try { await api('/api/me/prefs', 'POST', body); Object.assign(me, body); done && done(); } catch (e) { snack(String(e.message || e)); }
+  renderAnswerCard(); renderThinkButton();
+}
+function renderAnswerCard() {
+  const box = $('answer-card'); if (!box || !me) return;
+  const m = o && o.model, style = me.answer_style || 'balanced';
+  const thinkNote = !m ? 'Thinking models (Qwen3) work out an answer before giving it: better for hard questions, slower.'
+    : m.can_skip_thinking ? 'Better for hard questions, slower. Off: it answers straight away.'
+    : m.thinks ? 'This model always thinks first: it can\'t be switched off.' : 'This model doesn\'t think first, so this has no effect.';
+  const onlineNote = 'May search the web while it answers you, and shows its sources. Searches go to DuckDuckGo from the coordinator; not in private chats.'
+    + (m && !m.uses_tools ? ' <b>This model can\'t search</b> (it doesn\'t use tools).' : '');
+  const old = m && m.request_settings === false ? `<div class="banner warn" style="margin-bottom:8px">${ic('update')}<div class="text">Answers and thinking apply once every device in the swarm runs Clamor 0.9.0 or later.</div></div>` : '';
+  const thinkOff = m && !m.can_skip_thinking;
+  box.innerHTML = `${old}<div class="title-s">Answers</div><div class="seg" id="ac-answers"><button type="button" class="st" data-v="precise" aria-pressed="${style === 'precise'}">Precise</button><button type="button" class="st" data-v="balanced" aria-pressed="${style === 'balanced'}">Balanced</button><button type="button" class="st" data-v="creative" aria-pressed="${style === 'creative'}">Creative</button></div>
+    <div class="body-s muted" style="margin:4px 0 8px">${ANSWER_HELP[style]}</div>
+    <div class="list" style="margin:0 -16px -16px"><label class="item st"${thinkOff ? ' style="opacity:.6"' : ''}>${ic('psychology', 'lead-icon')}<div class="text"><span class="h">Let the model think first</span><span class="s">${thinkNote}</span></div><span class="switch"><input type="checkbox" id="ac-thinking" ${(m && !m.can_skip_thinking) ? (m.thinks ? 'checked' : '') : (me.thinking !== false ? 'checked' : '')} ${thinkOff ? 'disabled' : ''}></span></label>
+    <label class="item st">${ic('travel_explore', 'lead-icon')}<div class="text"><span class="h">Online mode</span><span class="s">${onlineNote}</span></div><span class="switch"><input type="checkbox" id="ac-online" ${me.online ? 'checked' : ''}></span></label></div>`;
+  bindSegs(box);
+  $('ac-answers').addEventListener('change', () => setPref({ answer_style: segValue($('ac-answers')) }));
+  $('ac-thinking').addEventListener('change', e => setPref({ thinking: e.target.checked }));
+  $('ac-online').addEventListener('change', e => { const on = e.target.checked; setPref({ online: on }, () => snack(on ? 'Online mode on: the model may search the web' : 'Online mode off')); });
+}
+// The chat box's thinking shortcut: only when the running model can switch thinking off.
+function renderThinkButton() {
+  const b = $('think-btn'); if (!b || !me) return;
+  const m = o && o.model, show = !!(m && m.can_skip_thinking && m.request_settings !== false) && !isPrivate(chatId);
+  b.hidden = !show;
+  const on = me.thinking !== false;
+  b.setAttribute('aria-pressed', on);
+  b.title = on ? 'Thinking first (better for hard questions): tap to answer straight away' : 'Answering straight away: tap to let the model think first';
+}
+window.toggleThinking = () => { const on = me.thinking === false; setPref({ thinking: on }, () => snack(on ? 'The model thinks first' : 'The model answers straight away')); };
 // A model file on the swarm's devices: where it is, start it, delete it from one device or all.
 let modelFiles = {};
 window.modelFileSheet = id => {
@@ -1200,10 +1239,8 @@ window.prefsSheet = () => {
   const theme = applyTheme();
   overlay(`<h2>Your preferences</h2><div class="body">
     <div><div class="title-s" style="margin-bottom:8px">Replies</div><div class="seg" id="pf-style"><button type="button" class="st" data-v="stream" aria-pressed="${(me.reply_style || 'stream') === 'stream'}">As they're written</button><button type="button" class="st" data-v="whole" aria-pressed="${me.reply_style === 'whole'}">All at once</button></div><div class="body-s muted" style="margin-top:8px" id="pf-help">${STYLE_HELP[me.reply_style || 'stream']}</div></div>
-    <div><div class="title-s" style="margin-bottom:8px">Answers</div><div class="seg" id="pf-answers"><button type="button" class="st" data-v="precise" aria-pressed="${me.answer_style === 'precise'}">Precise</button><button type="button" class="st" data-v="balanced" aria-pressed="${(me.answer_style || 'balanced') === 'balanced'}">Balanced</button><button type="button" class="st" data-v="creative" aria-pressed="${me.answer_style === 'creative'}">Creative</button></div><div class="body-s muted" style="margin-top:8px" id="pf-answers-help">${ANSWER_HELP[me.answer_style || 'balanced']}</div></div>
-    <div class="list"><label class="item st">${ic('psychology', 'lead-icon')}<div class="text"><span class="h">Let the model think first</span><span class="s">Thinking models (Qwen3) work out an answer before giving it: better for hard questions, slower. Off: they answer straight away. (DeepSeek R1 models always think.)</span></div><span class="switch"><input type="checkbox" id="pf-thinking" ${me.thinking !== false ? 'checked' : ''}></span></label></div>
     <div><div class="title-s" style="margin-bottom:8px">Look</div><div class="seg" id="pf-theme"><button type="button" class="st" data-v="auto" aria-pressed="${theme === 'auto'}">${ic('brightness_auto', 's18')}Auto</button><button type="button" class="st" data-v="light" aria-pressed="${theme === 'light'}">${ic('light_mode', 's18')}Light</button><button type="button" class="st" data-v="dark" aria-pressed="${theme === 'dark'}">${ic('dark_mode', 's18')}Dark</button></div></div>
-    <div class="list"><label class="item st">${ic('travel_explore', 'lead-icon')}<div class="text"><span class="h">Online mode</span><span class="s">The model may search the web while it answers you, and shows its sources. Your searches go to DuckDuckGo from the coordinator. Not in private chats, and only with models that use tools (Qwen3, Qwen2.5, Llama 3).</span></div><span class="switch"><input type="checkbox" id="pf-online" ${me.online ? 'checked' : ''}></span></label></div>
+    <div class="list"><button class="item st" onclick="closeOverlay();go('models')">${ic('tune', 'lead-icon')}<div class="text"><span class="h">How the model answers you</span><span class="s">Answers, thinking and online mode: on the Models tab</span></div>${ic('chevron_right', 'trail')}</button></div>
     <div id="pf-tools"></div>
     <div class="list"><button class="item st" onclick="pinSheet()">${ic('pin', 'lead-icon')}<div class="text"><span class="h">${me.has_pin ? 'Change my PIN' : 'Set a PIN'}</span><span class="s">Sign in on any browser without someone approving a code</span></div>${ic('chevron_right', 'trail')}</button></div>
     <div class="acts"><button class="btn filled st" onclick="closeOverlay()">Done</button></div></div>`);
@@ -1211,18 +1248,6 @@ window.prefsSheet = () => {
   $('pf-style').addEventListener('change', async () => {
     const v = segValue($('pf-style')); $('pf-help').textContent = STYLE_HELP[v];
     try { await api('/api/me/prefs', 'POST', { reply_style: v }); me.reply_style = v; } catch (e) { snack(String(e.message || e)); }
-  });
-  $('pf-answers').addEventListener('change', async () => {
-    const v = segValue($('pf-answers')); $('pf-answers-help').textContent = ANSWER_HELP[v];
-    try { await api('/api/me/prefs', 'POST', { answer_style: v }); me.answer_style = v; } catch (e) { snack(String(e.message || e)); }
-  });
-  $('pf-thinking').addEventListener('change', async e => {
-    const on = e.target.checked;
-    try { await api('/api/me/prefs', 'POST', { thinking: on }); me.thinking = on; } catch (err) { e.target.checked = !on; snack(String(err.message || err)); }
-  });
-  $('pf-online').addEventListener('change', async e => {
-    const on = e.target.checked;
-    try { await api('/api/me/prefs', 'POST', { online: on }); me.online = on; snack(on ? 'Online mode on: the model may search the web' : 'Online mode off'); } catch (err) { e.target.checked = !on; snack(String(err.message || err)); }
   });
   // The swarm's tool servers: each person picks which their chats may use.
   api('/api/mcp').then(r => {
@@ -1562,6 +1587,7 @@ async function loadThread(force) {
   let c;
   try { c = await api(chatUrl(chatId)); } catch { chatId = 'group'; return; }
   let panel = '';
+  renderThinkButton();
   if (isPrivate(chatId)) {
     privateStatus = await api('/api/private/status');
     panel = privatePanel(privateStatus);
@@ -1774,6 +1800,7 @@ async function refresh() {
       wantPlan ? api('/api/plan?' + q).catch(() => null) : null]);
     handovers = (await api('/api/handovers').catch(() => ({ handovers: [] }))).handovers || [];
     o = ov; roster = ro; people = ppl.people; pending = pend.pending; joins = jn.joins;
+    renderThinkButton();
     if (pl) { plan = pl; lastPlan = Date.now(); }
     nodes = Object.fromEntries(roster.nodes.map(n => [n.id, n]));
     // A new device joined since the last look: a small celebration.

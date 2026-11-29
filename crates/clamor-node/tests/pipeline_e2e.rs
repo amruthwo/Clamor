@@ -275,6 +275,9 @@ fn coordinator_and_two_members_generate_through_the_api() {
     let (_, o) = http(portal, "GET", "/api/overview", None);
     assert_eq!((o["model"]["state"].as_str(), o["health"]["online"].as_u64(), o["health"]["status"].as_str()), (Some("ready"), Some(3), Some("good")), "{o}");
     assert_eq!(o["speeds"].as_array().map(|s| s.len()), Some(1), "{o}");
+    // What the person's answer settings can do with the running model (the Models tab card): the
+    // test model has no chat template, so no thinking switch, no tools; every device takes settings.
+    assert_eq!((o["model"]["can_skip_thinking"].as_bool(), o["model"]["thinks"].as_bool(), o["model"]["uses_tools"].as_bool(), o["model"]["request_settings"].as_bool()), (Some(false), Some(false), Some(false), Some(true)), "{o}");
     // Where things are: each device's part of the model, and what the swarm loses without one.
     let (_, map) = http(portal, "GET", "/api/swarm/map", None);
     let stages = map["model"]["stages"].as_array().unwrap();

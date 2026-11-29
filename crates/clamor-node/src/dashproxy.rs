@@ -236,7 +236,7 @@ async fn private_send(State(p): P, axum::extract::Path(id): axum::extract::Path<
             return Err((StatusCode::CONFLICT, "the model is still answering the last message".into()));
         }
         let chats = p.chats.as_mut().unwrap();
-        chats.append(&id, crate::chats::ChatMsg { role: "user".into(), content, by: None, at: clamor_proto::unix_now(), tok_s: None, error: None, stopped: false });
+        chats.append(&id, crate::chats::ChatMsg { role: "user".into(), content, by: None, at: clamor_proto::unix_now(), tok_s: None, error: None, stopped: false, ..Default::default() });
         let conv = chats.get(&id).cloned().expect("exists");
         let ring = match (&p.state, &p.head, &p.tokenizer) {
             (crate::private::State::Ready, Some(h), Some(t)) => Ok((h.clone(), t.clone(), p.n_ctx)),

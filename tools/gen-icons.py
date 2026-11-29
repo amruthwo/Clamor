@@ -26,7 +26,7 @@ volunteer_activism chevron_right close add person_add person_remove do_not_distu
 tune qr_code_2 mobile_arrow_down swap_horiz update monitoring info key badge login logout move_up lan
 article timer how_to_reg pin image photo_camera arrow_back error warning check_circle refresh schedule
 terminal more_vert delete edit dark_mode light_mode brightness_auto power_settings_new folder_open
-open_in_new keyboard_arrow_down hourglass_top cloud_off bolt
+open_in_new keyboard_arrow_down hourglass_top cloud_off bolt travel_explore
 """.split()
 
 CRAB = """<g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">

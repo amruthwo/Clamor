@@ -825,7 +825,7 @@ async fn me(State(shared): State<Shared>, Extension(caller): Extension<Caller>) 
     let pending = if caller.how != "session" || true { sw.auth.signins.iter().filter(|s| s.approved_by.is_none() && !s.declined && s.created_unix + crate::people::SIGNIN_SECS > unix_now()).count() } else { 0 };
     let has_pin = sw.auth.profile.person(&caller.person).is_some_and(|p| p.pin.is_some());
     let reply_style = sw.auth.profile.person(&caller.person).and_then(|p| p.reply_style.clone()).unwrap_or_else(|| "stream".into());
-    Json(json!({ "id": caller.person, "name": caller.name, "role": caller.role, "how": caller.how, "device": caller.device, "has_pin": has_pin, "pending_signins": pending, "swarm": sw.name, "reply_style": reply_style,
+    Json(json!({ "id": caller.person, "name": caller.name, "role": caller.role, "how": caller.how, "device": caller.device, "has_pin": has_pin, "pending_signins": pending, "swarm": sw.name, "reply_style": reply_style, "online": sw.auth.profile.person(&caller.person).is_some_and(|p| p.online),
         // Where tools on the network reach the OpenAI-compatible API (with an API key).
         "api_url": format!("http://{}:{}/v1", sw.join_hint.split(':').next().filter(|h| !h.is_empty()).unwrap_or("<coordinator>"), PORTAL_PORT.get().copied().unwrap_or(7421)) }))
 }
@@ -1167,7 +1167,7 @@ async fn get_chat(State(shared): State<Shared>, Extension(caller): Extension<Cal
     let mut v = serde_json::to_value(open_chat(&sw, &id, &caller)?).unwrap();
     // A reply being written right now (e.g. the page was reloaded, or someone else asked).
     if let Some(g) = sw.generating.get(&id) {
-        v["live"] = json!({ "text": g.progress.borrow().text, "asker": g.asker });
+        v["live"] = json!({ "text": g.progress.borrow().text, "status": g.progress.borrow().status, "asker": g.asker });
     }
     Ok(Json(v))
 }
@@ -1194,7 +1194,7 @@ struct SendReq {
 /// object per line (see `generate::progress_body`). The reply is written (and saved) even if
 /// the asker goes away; POST .../stop ends it early.
 async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Caller>, Path(id): Path<String>, Json(req): Json<SendReq>) -> Result<axum::response::Response, (StatusCode, String)> {
-    use crate::generate::{chat_prompt, failed, progress_body, spawn_reply, Generation, Progress};
+    use crate::generate::{chat_prompt, failed, progress_body, spawn_reply, spawn_reply_online, Generation, Progress};
     let content = req.content.trim().to_string();
     if content.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "say something".into()));
@@ -1205,7 +1205,7 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
         if sw.generating.contains_key(&id) {
             return Err((StatusCode::CONFLICT, "the model is still answering the last message".into()));
         }
-        sw.chats.append(&id, crate::chats::ChatMsg { role: "user".into(), content, by: Some(caller.name.clone()), at: unix_now(), tok_s: None, error: None, stopped: false });
+        sw.chats.append(&id, crate::chats::ChatMsg { role: "user".into(), content, by: Some(caller.name.clone()), at: unix_now(), tok_s: None, error: None, stopped: false, ..Default::default() });
         sw.chats.get(&id).cloned().expect("exists")
     };
     let (tx, rx) = tokio::sync::watch::channel(Progress::default());
@@ -1222,9 +1222,14 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
             let _ = tx.send(Progress { done: Some(msg), ..Default::default() });
         }
         Ok((head, tok, n_ctx, prompt)) => {
-            shared.lock().unwrap().generating.insert(id.clone(), Generation { asker: caller.person.clone(), stop: stop.clone(), progress: rx.clone() });
+            let online = {
+                let mut sw = shared.lock().unwrap();
+                sw.generating.insert(id.clone(), Generation { asker: caller.person.clone(), stop: stop.clone(), progress: rx.clone() });
+                // Online mode: the asker's choice, with a model that can call tools.
+                sw.auth.profile.person(&caller.person).is_some_and(|p| p.online) && clamor_engine_ggml::template_supports_tools(&tok)
+            };
             let (shared2, id2) = (shared.clone(), id.clone());
-            spawn_reply(head, tok, n_ctx, prompt, conv, stop, tx, move |msg| {
+            let finish = move |msg: &crate::chats::ChatMsg| {
                 let mut sw = shared2.lock().unwrap();
                 if let Some(s) = msg.tok_s {
                     sw.speeds.push_back((msg.at, s));
@@ -1234,7 +1239,12 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
                 }
                 sw.chats.append(&id2, msg.clone());
                 sw.generating.remove(&id2);
-            });
+            };
+            if online {
+                spawn_reply_online(head, tok, n_ctx, conv, stop, tx, finish);
+            } else {
+                spawn_reply(head, tok, n_ctx, prompt, conv, stop, tx, finish);
+            }
         }
     }
     Ok(progress_body(rx))
@@ -1254,18 +1264,27 @@ async fn stop_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
 
 #[derive(Deserialize)]
 struct PrefsReq {
-    reply_style: String,
+    #[serde(default)]
+    reply_style: Option<String>,
+    /// Online mode (web search while answering).
+    #[serde(default)]
+    online: Option<bool>,
 }
 
-/// The caller's own preferences.
+/// The caller's own preferences (each one only when given).
 async fn set_prefs(State(shared): State<Shared>, Extension(caller): Extension<Caller>, Json(req): Json<PrefsReq>) -> ApiResult {
-    if !matches!(req.reply_style.as_str(), "stream" | "whole") {
+    if req.reply_style.as_deref().is_some_and(|s| !matches!(s, "stream" | "whole")) {
         return Err((StatusCode::BAD_REQUEST, "reply_style is stream or whole".into()));
     }
     let mut sw = shared.lock().unwrap();
     let auth = &mut sw.auth;
     let p = auth.profile.people.iter_mut().find(|p| p.id == caller.person).ok_or((StatusCode::NOT_FOUND, "no such person".to_string()))?;
-    p.reply_style = Some(req.reply_style);
+    if let Some(s) = req.reply_style {
+        p.reply_style = Some(s);
+    }
+    if let Some(o) = req.online {
+        p.online = o;
+    }
     auth.save();
     Ok(Json(json!({ "ok": true })))
 }

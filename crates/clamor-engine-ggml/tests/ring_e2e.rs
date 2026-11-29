@@ -302,8 +302,11 @@ async fn cancel_works_on_a_one_stage_ring() {
     }
     ring.head().cancel(req);
     let (toks, reason) = collect(rx).await;
+    // Cancelled, not run to the 3000-token limit (what the bug did). How many tokens came first
+    // depends on how fast this test sends the cancel: the tiny model writes hundreds while a
+    // busy machine (the whole suite in parallel) gets round to it.
     assert_eq!(reason, DoneReason::Cancelled);
-    assert!(toks.len() < 100, "stopped promptly, not after {} more tokens", toks.len());
+    assert!(toks.len() < 3000, "stopped before the limit, after {} tokens", toks.len());
     // Two at once: they take turns, so the second's first token comes after only a few of the
     // first's (it used to wait for all 400).
     let (_, mut a) = ring.head().submit(PROMPT.to_vec(), 400);

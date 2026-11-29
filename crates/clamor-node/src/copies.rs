@@ -1,7 +1,8 @@
 //! Copies of a model: when a model fits one device, the other devices with room run a copy of
 //! it too, and each request goes to the copy that will answer it soonest (`pick`). Copies come
 //! and go with the devices: this keeps adding one at a time while there is room, and drops a copy
-//! that failed (its device left, say) without failing the model.
+//! that failed (its device left, say) without failing the model. The same round stops the
+//! stages of any failed model (`pipeline::stop_failed`).
 use crate::coordinator::{Shared, Swarm};
 use crate::pipeline::{self, Pipeline, PipelineRequest, StageSpec};
 use clamor_proto::{ActDType, NodeId, NodeState, Participation, SamplingParams};
@@ -61,6 +62,7 @@ pub async fn manage(shared: Shared) {
 /// Drop failed copies (while another copy runs) and models no longer running; then choose the
 /// next copy to start, if any: one at a time, on the fastest device with room.
 fn tidy_and_choose(sw: &mut Swarm) -> Option<(u32, NodeId, PipelineRequest)> {
+    pipeline::stop_failed(sw);
     let groups: Vec<u32> = sw.copy_groups.keys().copied().collect();
     for g in &groups {
         let healthy = sw.pipelines.iter().any(|p| p.group == *g && p.failure().is_none());

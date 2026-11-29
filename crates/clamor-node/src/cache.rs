@@ -78,9 +78,37 @@ pub fn used(cache_dir: &Path, slice: &Path, swarm: Option<&str>) {
     save(cache_dir, &idx);
 }
 
-/// Delete least recently used slices until the cache is at most `max_bytes`, never `keep`.
-/// Returns the bytes freed.
+/// Delete a slice (a bigger one holds its layers now). A file still open by a running stage
+/// cannot be deleted on Windows: it stays, and goes later.
+pub fn forget(cache_dir: &Path, slice: &Path) -> bool {
+    let _g = LOCK.lock().unwrap();
+    let Some(r) = rel(cache_dir, slice) else { return false };
+    if std::fs::remove_file(slice).is_err() {
+        return false;
+    }
+    let mut idx = load(cache_dir);
+    idx.remove(&r);
+    save(cache_dir, &idx);
+    true
+}
+
+/// The cache's limit on this device: `max_bytes`, and never more than a quarter of the disk it
+/// could use (free space plus what the cache holds), so a phone's storage is not filled.
+pub fn effective_cap(cache_dir: &Path, max_bytes: u64) -> u64 {
+    cap_for(max_bytes, clamor_muster::probe::free_space(cache_dir), size(cache_dir))
+}
+
+fn cap_for(max_bytes: u64, free: Option<u64>, cached: u64) -> u64 {
+    match free {
+        Some(free) => max_bytes.min((free + cached) / 4),
+        None => max_bytes,
+    }
+}
+
+/// Delete least recently used slices until the cache is at most `max_bytes` (and a quarter of the
+/// disk, see `effective_cap`), never `keep`. Returns the bytes freed.
 pub fn enforce_cap(cache_dir: &Path, max_bytes: u64, keep: &Path) -> u64 {
+    let max_bytes = effective_cap(cache_dir, max_bytes);
     let _g = LOCK.lock().unwrap();
     let mut idx = load(cache_dir);
     let keep = rel(cache_dir, keep);
@@ -147,6 +175,24 @@ pub fn purge_model(cache_dir: &Path, model_id: &str) -> (usize, u64) {
     (n, bytes)
 }
 
+/// Delete every stored slice except `keep` (the ones running stages loaded). Returns (files,
+/// bytes) deleted.
+pub fn clear(cache_dir: &Path, keep: &[PathBuf]) -> (usize, u64) {
+    let _g = LOCK.lock().unwrap();
+    let keep: Vec<String> = keep.iter().filter_map(|k| rel(cache_dir, k)).collect();
+    let mut idx = load(cache_dir);
+    let (mut n, mut bytes) = (0, 0);
+    for (r, size, _) in files(cache_dir) {
+        if !keep.contains(&r) && std::fs::remove_file(cache_dir.join(&r)).is_ok() {
+            idx.remove(&r);
+            n += 1;
+            bytes += size;
+        }
+    }
+    save(cache_dir, &idx);
+    (n, bytes)
+}
+
 /// Total size of the cache in bytes.
 pub fn size(cache_dir: &Path) -> u64 {
     files(cache_dir).iter().map(|f| f.1).sum()
@@ -155,6 +201,17 @@ pub fn size(cache_dir: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// At most the set limit, and at most a quarter of the space the cache could use: a phone
+    /// with 40 GB free keeps 10 GB of parts, a PC with a big disk the full 32 GB.
+    #[test]
+    fn the_limit_fits_the_device() {
+        const GB: u64 = 1_000_000_000;
+        assert_eq!(cap_for(32 * GB, Some(40 * GB), 0), 10 * GB);
+        assert_eq!(cap_for(32 * GB, Some(30 * GB), 10 * GB), 10 * GB, "what is cached counts as usable");
+        assert_eq!(cap_for(32 * GB, Some(900 * GB), 5 * GB), 32 * GB);
+        assert_eq!(cap_for(32 * GB, None, 0), 32 * GB, "unknown free space: the set limit");
+    }
 
     fn slice(dir: &Path, name: &str, bytes: usize) -> PathBuf {
         let p = dir.join("abcd").join(name);

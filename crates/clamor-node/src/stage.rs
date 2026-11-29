@@ -140,6 +140,8 @@ pub struct Started {
     /// Ends when the stage stops; `Err` says why.
     pub task: JoinHandle<Result<()>>,
     pub load_ms: u64,
+    /// The file its layers were loaded from (kept when the device clears its stored parts).
+    pub path: std::path::PathBuf,
     /// Whether its ring links are up, and why the last try to reach the next stage failed.
     pub stats: std::sync::Arc<clamor_transport::stage::StageStats>,
 }
@@ -194,17 +196,36 @@ pub async fn start(cfg: &EngineConfig, a: &Assignment, progress: impl FnMut(u64,
         // No local copy: fetch just this stage's slice (or reuse it from the cache).
         (Some(src), Some(id)) => {
             validate_model_name(&a.model)?;
-            let dest = crate::share::cached_slice_path(&cfg.cache_dir, id, &a.model, a.layer_start..a.layer_end, a.embed);
-            let (src, id, name, layers, embed, key, d) = (src.clone(), id.clone(), a.model.clone(), a.layer_start..a.layer_end, a.embed, cfg.share_key.clone(), dest.clone());
-            tokio::task::spawn_blocking(move || crate::share::fetch_slice(&src, &name, &id, layers, embed, key.as_ref(), &d, progress))
-                .await?
-                .with_context(|| format!("fetching layers {}..{} of {} from {}", a.layer_start, a.layer_end, a.model, a.source.as_deref().unwrap_or("")))?;
-            crate::cache::used(&cfg.cache_dir, &dest, cfg.swarm_id.as_deref());
-            crate::cache::enforce_cap(&cfg.cache_dir, cfg.cache_max, &dest);
-            dest
+            let layers = a.layer_start..a.layer_end;
+            // A stored slice holding these layers (from another layout) will do: no download.
+            if let Some(have) = crate::share::covering_slice(&cfg.cache_dir, id, &a.model, layers.clone(), a.embed) {
+                println!("  using layers {}..{} from {}", layers.start, layers.end, have.display());
+                crate::cache::used(&cfg.cache_dir, &have, cfg.swarm_id.as_deref());
+                have
+            } else {
+                let dest = crate::share::cached_slice_path(&cfg.cache_dir, id, &a.model, layers.clone(), a.embed);
+                // Stops the download when this stage is released (the model stopped or failed):
+                // the download runs on its own thread, which aborting this task does not end.
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let _stop_on_drop = StopOnDrop(stop.clone());
+                let (src, id2, name, l, embed, key, d) = (src.clone(), id.clone(), a.model.clone(), layers.clone(), a.embed, cfg.share_key.clone(), dest.clone());
+                tokio::task::spawn_blocking(move || crate::share::fetch_slice(&src, &name, &id2, l, embed, key.as_ref(), &d, &stop, progress))
+                    .await?
+                    .with_context(|| format!("fetching layers {}..{} of {} from {}", a.layer_start, a.layer_end, a.model, a.source.as_deref().unwrap_or("")))?;
+                crate::cache::used(&cfg.cache_dir, &dest, cfg.swarm_id.as_deref());
+                // Smaller slices this one contains are not needed any more.
+                for old in crate::share::covered_slices(&cfg.cache_dir, id, &a.model, layers, a.embed) {
+                    if crate::cache::forget(&cfg.cache_dir, &old) {
+                        println!("  removed {} (this slice holds its layers)", old.display());
+                    }
+                }
+                crate::cache::enforce_cap(&cfg.cache_dir, cfg.cache_max, &dest);
+                dest
+            }
         }
         _ => resolve_model(&cfg.models_dir, &a.model)?,
     };
+    let loaded_from = path.clone();
     let mut opts = ExecutorOptions {
         stage: StageOptions {
             device: 0,
@@ -286,11 +307,19 @@ pub async fn start(cfg: &EngineConfig, a: &Assignment, progress: impl FnMut(u64,
         tls: link_tls(cfg, a)?,
     };
     let h = run_stage(stage_cfg, listener, exec.clone());
-    Ok(Started { head: h.head, exec, abort: h.task.abort_handle(), task: h.task, load_ms, stats: h.stats })
+    Ok(Started { head: h.head, exec, abort: h.task.abort_handle(), task: h.task, load_ms, stats: h.stats, path: loaded_from })
 }
 
 /// How long a loaded stage keeps trying to reach the next one.
 pub const RING_CONNECT_PATIENCE: Duration = Duration::from_secs(12 * 3600);
+
+/// Sets the flag when dropped: a stopped stage's download ends too.
+struct StopOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 /// A stage's engine on its own thread, named `clamor-compute`. Loading and every forward pass
 /// run there, so only this thread (and ggml's workers, which it creates) runs at low priority;

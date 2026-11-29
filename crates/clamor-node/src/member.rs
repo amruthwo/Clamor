@@ -16,7 +16,7 @@ use tokio::time::{interval, sleep, timeout};
 
 /// Progress of this node's pipeline stage, reported back into the session loop.
 enum StageEvent {
-    Loaded { model: String, epoch: u32, stage_index: u32, load_ms: u64, abort: AbortHandle, exec: stage::ComputeThread },
+    Loaded { model: String, epoch: u32, stage_index: u32, load_ms: u64, abort: AbortHandle, exec: stage::ComputeThread, path: std::path::PathBuf },
     /// Its ring links are up.
     Linked { model: String, epoch: u32, stage_index: u32, load_ms: u64 },
     Failed { model: String, epoch: u32, stage_index: u32, error: String, stopped: bool },
@@ -34,6 +34,8 @@ struct Slot {
     exec: Option<stage::ComputeThread>,
     /// Private rings this stage helps run (their middle), by ring id.
     rings: std::collections::HashMap<u32, AbortHandle>,
+    /// The file the running stage loaded (not deleted when the stored parts are cleared).
+    path: Option<std::path::PathBuf>,
 }
 /// Tell the phone app what this device is doing (CLAMOR_BUSY_FILE, set by the Android app):
 /// "<starting 0/1> <running 0/1>", over every model it helps with. It keeps Wi-Fi at full speed
@@ -71,7 +73,7 @@ fn spawn_stage(engine: EngineConfig, a: Assignment, tx: UnboundedSender<StageEve
         };
         match stage::start(&engine, &a, progress).await {
             Ok(s) => {
-                let _ = tx.send(StageEvent::Loaded { model: model.clone(), epoch, stage_index, load_ms: s.load_ms, abort: s.abort.clone(), exec: s.exec.clone() });
+                let _ = tx.send(StageEvent::Loaded { model: model.clone(), epoch, stage_index, load_ms: s.load_ms, abort: s.abort.clone(), exec: s.exec.clone(), path: s.path.clone() });
                 let (ltx, stats, load_ms) = (tx.clone(), s.stats.clone(), s.load_ms);
                 let lmodel = model.clone();
                 let linked = tokio::spawn(async move {
@@ -310,7 +312,8 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
     }
     let mut hb = interval(Duration::from_secs(heartbeat_secs.max(1) as u64));
     // Notice models added to or removed from --models.
-    let mut rescan = interval(Duration::from_secs(30));
+    let mut rescan = interval(crate::coordinator::RESCAN);
+    let mut cache_bytes: Option<u64> = None;
     rescan.tick().await;
     let mut sampler = probe::LoadSampler::new();
     // Until the coordinator sends this device's stored policy (right after Welcome).
@@ -332,6 +335,8 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
     loop {
         tokio::select! {
             _ = rescan.tick() => {
+                let cd = engine.cache_dir.clone();
+                cache_bytes = tokio::task::spawn_blocking(move || crate::cache::size(&cd)).await.ok();
                 let now = scan(engine.models_dir.clone()).await;
                 if now != models {
                     models = now;
@@ -347,12 +352,13 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
                         write_msg(&mut wr, &Message::ShardProgress { epoch, stage_index, done_bytes: done, total_bytes: total }).await?;
                     }
                 }
-                StageEvent::Loaded { model, epoch, stage_index, load_ms, abort, exec } => {
+                StageEvent::Loaded { model, epoch, stage_index, load_ms, abort, exec, path } => {
                     if let Some(slot) = slots.get_mut(&epoch) {
                         println!("stage {stage_index} of {model} ready (epoch {epoch}, loaded in {load_ms} ms)");
                         slot.loading = None;
                         slot.running = Some(abort);
                         slot.exec = Some(exec);
+                        slot.path = Some(path);
                         tell_device(&slots);
                         write_msg(&mut wr, &Message::ShardReady { model, epoch, stage_index, load_ms, linked: false }).await?;
                     } else {
@@ -400,7 +406,7 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
                         continue;
                     }
                 }
-                write_msg(&mut wr, &Message::Heartbeat { cpu_load: cpu, ram_available_bytes: ram, power, running_tasks: 0, update_available, paused: now, note: settings_note.clone() }).await?;
+                write_msg(&mut wr, &Message::Heartbeat { cpu_load: cpu, ram_available_bytes: ram, power, running_tasks: 0, update_available, paused: now, note: settings_note.clone(), cache_bytes }).await?;
             }
             Some(m) = ctl_rx.recv() => {
                 write_msg(&mut wr, &m).await?;
@@ -539,6 +545,14 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
                             p.stop();
                             p.state = crate::private::State::Failed(message);
                         }
+                    }
+                    Message::ClearCache => {
+                        let keep: Vec<std::path::PathBuf> = slots.values().filter_map(|s| s.path.clone()).collect();
+                        let cd = engine.cache_dir.clone();
+                        let (n, bytes) = tokio::task::spawn_blocking(move || crate::cache::clear(&cd, &keep)).await.unwrap_or_default();
+                        println!("cleared {n} stored model part(s), {:.1} GB", bytes as f64 / 1e9);
+                        let cd = engine.cache_dir.clone();
+                        cache_bytes = tokio::task::spawn_blocking(move || crate::cache::size(&cd)).await.ok();
                     }
                     Message::ShardRelease { model, epoch } => {
                         // Exactly that model (dropping a slot stops it): others may run here too.

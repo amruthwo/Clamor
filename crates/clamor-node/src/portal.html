@@ -448,7 +448,7 @@ pre.log { margin:0; padding:12px 14px; border-radius:12px; background:var(--surf
       <div class="scroll"><div class="wrap">
         <div class="card hero" id="running"></div>
         <div><div class="section-title">How the model answers you <span class="muted" style="text-transform:none;font-weight:400">· just you</span></div><div class="card" style="display:grid;gap:4px" id="answer-card"></div></div>
-        <div><div class="section-title">On the swarm's devices</div><div class="list" id="model-files"></div>
+        <div><div class="row" style="align-items:center"><div class="section-title" style="flex:1">On the swarm's devices</div><button type="button" class="btn text sm st" id="open-models" hidden onclick="appAction('open-models')"><svg class="i s18"><use href="#i-folder_open"/></svg>Open models folder</button></div><div class="list" id="model-files"></div>
           <p class="body-s muted" style="padding:8px 16px 0;margin:0">One copy is enough: the other devices fetch the layers they run. Put a .gguf file in the models folder of any device (desktop app: tray menu, <b>Open models folder</b>).</p></div>
         <div>
           <div class="section-title">Find a model</div>
@@ -706,11 +706,19 @@ window.deviceSheet = id => {
       <div class="list">${deviceSettingsHtml(n, 'ds')}</div>
       <div class="list">
         ${pausable ? `<button class="item st" onclick='closeOverlay();togglePause(${js(n.id)})'>${ic(paused ? 'play_circle' : 'pause_circle', 'lead-icon')}<div class="text"><span class="h">${paused ? 'Resume' : 'Pause'}</span><span class="s">${paused ? 'Let it help again' : 'The swarm carries on without it'}</span></div></button>` : ''}
+        ${n.cache_bytes ? `<div class="item">${ic('download', 'lead-icon')}<div class="text"><span class="h">Model parts stored here: ${gib(n.cache_bytes)} GB</span><span class="s">Layers it downloaded to run its part; kept so the next start is quick (at most 32 GB, and never more than a quarter of its disk)</span></div>${canEdit(n) ? `<button class="btn text sm st" onclick='clearParts(${js(n.id)})'>Clear</button>` : ''}</div>` : ''}
         <div class="item">${ic('info', 'lead-icon')}<div class="text"><span class="h">Clamor ${n.build ? esc(n.build.version) : '(older)'}${n.build && n.build.variant !== 'cpu' ? ' · ' + esc(n.build.variant) : ''}</span><span class="s">${n.update_available ? esc(n.update_available) + ' is available' : 'Up to date'}</span></div></div>
         ${removable ? `<button class="item st danger" onclick='removeDevice(${js(n.id)}, ${away})'>${ic(away ? 'delete' : 'do_not_disturb_on', 'lead-icon')}<div class="text"><span class="h">${away ? 'Forget this device' : 'Remove from swarm'}</span><span class="s" style="color:inherit;opacity:.8">${away ? 'It is offline: it leaves the list. Coming back needs a new invitation' : 'It finishes its work, then leaves. Coming back needs a new invitation'}</span></div></button>` : ''}
       </div>
     </div>`);
   bindDeviceSettings(n, 'ds');
+};
+window.clearParts = async id => {
+  try {
+    const r = await api('/api/nodes/' + encodeURIComponent(id) + '/cache/clear', 'POST');
+    snack(r.sent ? 'Clearing: the device deletes its stored parts' : `Deleted ${r.files} stored part${r.files === 1 ? '' : 's'} (${gib(r.bytes)} GB)`);
+    closeOverlay(); refresh();
+  } catch (e) { snack(String(e.message || e)); }
 };
 window.renameSheet = id => {
   const n = nodes[id]; if (!n) return;
@@ -909,6 +917,7 @@ function renderModels() {
   const files = {};
   for (const n of roster.nodes) for (const f of (n.models || [])) (files[f.id] ??= { id: f.id, name: f.name, size: f.size, on: [] }).on.push(n.id);
   modelFiles = files;
+  const om = $('open-models'); if (om) om.hidden = !inApp || appState.mobile !== false;
   if (!$('answer-card').contains(document.activeElement)) renderAnswerCard();
   const list = Object.values(files).sort((a, b) => a.name.localeCompare(b.name));
   $('model-files').innerHTML = list.map(f => {
@@ -1230,6 +1239,8 @@ function renderSettings() {
   $('version').textContent = 'Clamor ' + ((inApp && appState.version) || coord?.build?.version || '');
   // Inside the Clamor app: its own settings (the app answers over postMessage).
   $('app-wrap').hidden = !inApp;
+  // The app on a computer can open this device's models folder (phones keep it private).
+  const om = $('open-models'); if (om) om.hidden = !inApp || appState.mobile !== false;
   if (inApp) {
     $('app-list').innerHTML = `<button class="item st" onclick="appAction('log')">${ic('terminal', 'lead-icon')}<div class="text"><span class="h">Log</span><span class="s">What Clamor on this device is doing</span></div>${ic('chevron_right', 'trail')}</button>
       ${appState.autostart !== undefined && !appState.mobile ? `<label class="item st">${ic('power_settings_new', 'lead-icon')}<div class="text"><span class="h">Start Clamor when I log in</span><span class="s">In the background, in the tray</span></div><span class="switch"><input type="checkbox" id="app-auto" ${appState.autostart ? 'checked' : ''}></span></label>` : ''}

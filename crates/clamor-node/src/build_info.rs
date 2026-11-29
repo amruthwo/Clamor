@@ -8,7 +8,8 @@ pub use clamor_proto::BuildInfo;
 /// "ringwait": reports when its ring links are up (ShardReady.linked), so a slow neighbour does not
 /// fail the pipeline.
 /// "multislot": runs stages of several models at once (ShardAssign.keep_others).
-pub const FEATURES: &[&str] = &["handover", "params", "ringwait", "multislot"];
+/// "cacheclear": deletes its downloaded model parts when asked (Message::ClearCache).
+pub const FEATURES: &[&str] = &["handover", "params", "ringwait", "multislot", "cacheclear"];
 
 pub fn current() -> BuildInfo {
     BuildInfo {

@@ -420,6 +420,16 @@ async fn reset(shared: State<'_, Shared>) -> Result<(), String> {
 }
 
 /// Is there a newer version of this app (for how it is installed here)?
+/// Open this device's models folder (the dashboard's Models tab; the tray has it too). Files
+/// added or removed there show up in the swarm within seconds.
+#[tauri::command]
+fn open_models_folder(app: AppHandle) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let dir = models_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    app.opener().open_path(dir.display().to_string(), None::<&str>).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn update_check() -> Result<Value, String> {
     let mut v = tauri::async_runtime::spawn_blocking(|| updater::check(env!("CARGO_PKG_VERSION"))).await.map_err(|e| e.to_string())??;
@@ -545,7 +555,7 @@ pub fn run() {
     let builder = builder
         .plugin(tauri_plugin_opener::init())
         .manage(shared.clone())
-        .invoke_handler(tauri::generate_handler![status, swarms, dashboard_url, start_swarm, join_swarm, restart, reset, autostart_enabled, set_autostart, update_check, update_install, leave_swarm, leave_request, handovers, window_frame])
+        .invoke_handler(tauri::generate_handler![status, swarms, dashboard_url, start_swarm, join_swarm, restart, reset, autostart_enabled, set_autostart, update_check, update_install, open_models_folder, leave_swarm, leave_request, handovers, window_frame])
         .setup(move |app| {
             #[cfg(mobile)]
             {

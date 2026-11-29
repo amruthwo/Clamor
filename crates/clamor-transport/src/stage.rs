@@ -203,17 +203,22 @@ struct Head<E> {
     pending: VecDeque<Pending>,
     max_active: usize,
     stats: Arc<StageStats>,
+    /// Solo mode (one stage): the next decode steps, taken one at a time by the head's loop, so
+    /// commands are heard between tokens.
+    solo_next: VecDeque<(u64, u32, Vec<u32>)>,
 }
 
 impl<E: StageExecutor> Head<E> {
     /// Run the head's layers for `tokens` and push the result downstream. In solo mode the
-    /// output is a token, which loops back into the next decode step without any network.
+    /// output is a token; its decode step is queued (solo_next) rather than run here, so the
+    /// head's loop hears commands between tokens. Running them all here kept Stop (and other
+    /// requests) waiting until the whole reply was written.
     async fn forward(&mut self, req: u64, pos: u32, tokens: Vec<u32>) -> Result<()> {
         if let Some(st) = self.reqs.get_mut(&req) {
             st.progress = Instant::now();
         }
         let mut next = Some((pos, tokens));
-        while let Some((pos, toks)) = next.take() {
+        if let Some((pos, toks)) = next.take() {
             let t0 = Instant::now();
             let res = tokio::task::block_in_place(|| self.exec.forward(req, pos, StageInput::Tokens(&toks)));
             self.stats.compute_ns.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
@@ -235,6 +240,9 @@ impl<E: StageExecutor> Head<E> {
                 StageOutput::Token { id, eos } => {
                     let token_pos = pos + toks.len() as u32;
                     next = self.on_token(req, token_pos, id, eos);
+                    if let Some((p, t)) = next.take() {
+                        self.solo_next.push_back((req, p, t));
+                    }
                 }
             }
         }
@@ -310,11 +318,20 @@ async fn recv_opt(l: &mut Option<Link>) -> Option<Frame> {
 
 async fn head_loop<E: StageExecutor>(cfg: StageConfig, exec: E, mut up: Option<Link>, down: Option<Link>, mut cmd_rx: mpsc::UnboundedReceiver<HeadCmd>, stats: Arc<StageStats>) -> Result<()> {
     let max_active = (cfg.window as usize).max(1);
-    let mut head = Head { cfg, exec, down, reqs: HashMap::new(), pending: VecDeque::new(), max_active, stats };
+    let mut head = Head { cfg, exec, down, reqs: HashMap::new(), pending: VecDeque::new(), max_active, stats, solo_next: VecDeque::new() };
     let mut watchdog = tokio::time::interval(Duration::from_secs(1).min(head.cfg.stall_timeout));
     let result: Result<()> = async {
         loop {
             tokio::select! {
+                // Solo mode: one decode step, then back to listening (requests take turns).
+                _ = std::future::ready(()), if !head.solo_next.is_empty() => {
+                    if let Some((req, pos, toks)) = head.solo_next.pop_front() {
+                        if head.reqs.contains_key(&req) {
+                            head.forward(req, pos, toks).await?;
+                        }
+                    }
+                    head.drain_pending().await?;
+                }
                 _ = watchdog.tick() => {
                     let limit = head.cfg.stall_timeout;
                     let stalled: Vec<u64> = head.reqs.iter().filter(|(_, st)| st.progress.elapsed() > limit).map(|(r, _)| *r).collect();

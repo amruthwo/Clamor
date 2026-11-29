@@ -3,7 +3,9 @@
 pub use clamor_proto::BuildInfo;
 
 /// Messages this build understands beyond its protocol version (see `BuildInfo::features`).
-pub const FEATURES: &[&str] = &["handover"];
+/// What this build understands, for the coordinator to decide what to send: "handover" (copying a
+/// leaving device's models), "params" (a request's own settings travelling the ring).
+pub const FEATURES: &[&str] = &["handover", "params"];
 
 pub fn current() -> BuildInfo {
     BuildInfo {

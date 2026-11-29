@@ -99,8 +99,9 @@ agents) and completions (`/v1/completions`, with `suffix` for fill-in-the-middle
 
 - **Speed:** each step of an agent sends the whole conversation again, and Clamor reads all of it
   each time, which takes a while on CPUs. Reusing what was already read is planned.
-- **Settings per request** (`temperature` and the like) are not applied yet: the model answers with
-  the swarm's settings (most coding tools ask for low temperature anyway).
+- **Settings per request:** `temperature`, `top_p`, `top_k`, `seed` and the presence and frequency
+  penalties are honoured (on swarms where every device runs Clamor 0.8.3 or later). Most coding
+  tools ask for a low temperature, which suits code.
 - **Not yet:** codebase search through embeddings (Clamor runs no embedding models yet), and
   Qwen3-Coder (a mixture-of-experts model the engine cannot run yet).
 - **Tried here:** the chat API (with tool calls) through OpenAI's own Python library, and

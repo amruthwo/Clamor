@@ -31,6 +31,9 @@ pub enum Kind {
     Cancel = 4,
     Credit = 5,
     Close = 6,
+    /// A request's settings (how the tail picks words), sent ahead of its first data. Only on
+    /// rings whose every stage understands it (older stages reject unknown kinds).
+    Params = 7,
 }
 
 impl Kind {
@@ -42,6 +45,7 @@ impl Kind {
             4 => Kind::Cancel,
             5 => Kind::Credit,
             6 => Kind::Close,
+            7 => Kind::Params,
             _ => return None,
         })
     }
@@ -112,6 +116,14 @@ impl Frame {
 
     pub fn ctrl(kind: Kind, epoch: u32, request: u64, aux: u32) -> Frame {
         Frame { header: Header { epoch, request, aux, ..Self::base(kind) }, payload: Bytes::new() }
+    }
+
+    /// A request's settings: opaque bytes for the tail's executor (`StageExecutor::set_params`).
+    pub fn params(epoch: u32, request: u64, payload: Bytes) -> Frame {
+        let mut f = Self::ctrl(Kind::Params, epoch, request, 0);
+        f.header.payload_len = payload.len() as u32;
+        f.payload = payload;
+        f
     }
 
     pub fn token(epoch: u32, request: u64, pos: u32, id: u32, eos: bool) -> Frame {

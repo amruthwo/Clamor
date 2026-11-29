@@ -1130,10 +1130,17 @@ function renderSettings() {
 let draggingSettings = false;
 addEventListener('pointerdown', e => { if (e.target.closest?.('#this-device')) draggingSettings = true; });
 addEventListener('pointerup', () => setTimeout(() => draggingSettings = false, 300));
+const ANSWER_HELP = {
+  precise: 'Sticks closely to the most likely words: steady, repeatable answers (good for facts and code).',
+  balanced: "The model makers' recommended settings: natural answers, and thinking models don't go round in circles.",
+  creative: 'Freer word choice: more varied, playful answers (stories, ideas), with more slips.',
+};
 window.prefsSheet = () => {
   const theme = applyTheme();
   overlay(`<h2>Your preferences</h2><div class="body">
     <div><div class="title-s" style="margin-bottom:8px">Replies</div><div class="seg" id="pf-style"><button type="button" class="st" data-v="stream" aria-pressed="${(me.reply_style || 'stream') === 'stream'}">As they're written</button><button type="button" class="st" data-v="whole" aria-pressed="${me.reply_style === 'whole'}">All at once</button></div><div class="body-s muted" style="margin-top:8px" id="pf-help">${STYLE_HELP[me.reply_style || 'stream']}</div></div>
+    <div><div class="title-s" style="margin-bottom:8px">Answers</div><div class="seg" id="pf-answers"><button type="button" class="st" data-v="precise" aria-pressed="${me.answer_style === 'precise'}">Precise</button><button type="button" class="st" data-v="balanced" aria-pressed="${(me.answer_style || 'balanced') === 'balanced'}">Balanced</button><button type="button" class="st" data-v="creative" aria-pressed="${me.answer_style === 'creative'}">Creative</button></div><div class="body-s muted" style="margin-top:8px" id="pf-answers-help">${ANSWER_HELP[me.answer_style || 'balanced']}</div></div>
+    <div class="list"><label class="item st">${ic('psychology', 'lead-icon')}<div class="text"><span class="h">Let the model think first</span><span class="s">Thinking models (Qwen3) work out an answer before giving it: better for hard questions, slower. Off: they answer straight away. (DeepSeek R1 models always think.)</span></div><span class="switch"><input type="checkbox" id="pf-thinking" ${me.thinking !== false ? 'checked' : ''}></span></label></div>
     <div><div class="title-s" style="margin-bottom:8px">Look</div><div class="seg" id="pf-theme"><button type="button" class="st" data-v="auto" aria-pressed="${theme === 'auto'}">${ic('brightness_auto', 's18')}Auto</button><button type="button" class="st" data-v="light" aria-pressed="${theme === 'light'}">${ic('light_mode', 's18')}Light</button><button type="button" class="st" data-v="dark" aria-pressed="${theme === 'dark'}">${ic('dark_mode', 's18')}Dark</button></div></div>
     <div class="list"><label class="item st">${ic('travel_explore', 'lead-icon')}<div class="text"><span class="h">Online mode</span><span class="s">The model may search the web while it answers you, and shows its sources. Your searches go to DuckDuckGo from the coordinator. Not in private chats, and only with models that use tools (Qwen3, Qwen2.5, Llama 3).</span></div><span class="switch"><input type="checkbox" id="pf-online" ${me.online ? 'checked' : ''}></span></label></div>
     <div class="list"><button class="item st" onclick="pinSheet()">${ic('pin', 'lead-icon')}<div class="text"><span class="h">${me.has_pin ? 'Change my PIN' : 'Set a PIN'}</span><span class="s">Sign in on any browser without someone approving a code</span></div>${ic('chevron_right', 'trail')}</button></div>
@@ -1142,6 +1149,14 @@ window.prefsSheet = () => {
   $('pf-style').addEventListener('change', async () => {
     const v = segValue($('pf-style')); $('pf-help').textContent = STYLE_HELP[v];
     try { await api('/api/me/prefs', 'POST', { reply_style: v }); me.reply_style = v; } catch (e) { snack(String(e.message || e)); }
+  });
+  $('pf-answers').addEventListener('change', async () => {
+    const v = segValue($('pf-answers')); $('pf-answers-help').textContent = ANSWER_HELP[v];
+    try { await api('/api/me/prefs', 'POST', { answer_style: v }); me.answer_style = v; } catch (e) { snack(String(e.message || e)); }
+  });
+  $('pf-thinking').addEventListener('change', async e => {
+    const on = e.target.checked;
+    try { await api('/api/me/prefs', 'POST', { thinking: on }); me.thinking = on; } catch (err) { e.target.checked = !on; snack(String(err.message || err)); }
   });
   $('pf-online').addEventListener('change', async e => {
     const on = e.target.checked;

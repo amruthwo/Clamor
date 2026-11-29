@@ -76,6 +76,9 @@ pub trait StageExecutor: Send + 'static {
     fn forward(&mut self, request: u64, pos: u32, input: StageInput<'_>) -> Result<StageOutput>;
     /// Free per-request state (KV cache). Must tolerate unknown ids.
     fn release(&mut self, request: u64);
+    /// A request's settings, sent by the head ahead of its first data (opaque to the ring; the
+    /// tail's executor reads them: how it picks words). Stages that do not sample ignore them.
+    fn set_params(&mut self, _request: u64, _params: &[u8]) {}
 }
 
 #[derive(Default)]
@@ -103,7 +106,7 @@ pub enum Event {
 }
 
 enum HeadCmd {
-    Submit { req: u64, prompt: Vec<u32>, max_new: u32, out: mpsc::UnboundedSender<Event> },
+    Submit { req: u64, prompt: Vec<u32>, max_new: u32, params: Option<bytes::Bytes>, out: mpsc::UnboundedSender<Event> },
     Cancel(u64),
 }
 
@@ -116,9 +119,15 @@ pub struct HeadHandle {
 impl HeadHandle {
     /// Start generating. Events stream on the returned channel and end with `Event::Done`.
     pub fn submit(&self, prompt: Vec<u32>, max_new: u32) -> (u64, mpsc::UnboundedReceiver<Event>) {
+        self.submit_with(prompt, max_new, None)
+    }
+
+    /// `submit`, with settings for the tail (see `StageExecutor::set_params`). Only for rings
+    /// whose stages all understand them.
+    pub fn submit_with(&self, prompt: Vec<u32>, max_new: u32, params: Option<bytes::Bytes>) -> (u64, mpsc::UnboundedReceiver<Event>) {
         let req = self.next_req.fetch_add(1, Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
-        if let Err(e) = self.cmd.send(HeadCmd::Submit { req, prompt, max_new, out: tx }) {
+        if let Err(e) = self.cmd.send(HeadCmd::Submit { req, prompt, max_new, params, out: tx }) {
             if let HeadCmd::Submit { out, .. } = e.0 {
                 let _ = out.send(Event::Done(DoneReason::Failed("pipeline stopped".into())));
             }
@@ -188,6 +197,7 @@ struct Pending {
     req: u64,
     prompt: Vec<u32>,
     max_new: u32,
+    params: Option<bytes::Bytes>,
     out: mpsc::UnboundedSender<Event>,
 }
 
@@ -294,6 +304,14 @@ impl<E: StageExecutor> Head<E> {
         while self.reqs.len() < self.max_active {
             let Some(p) = self.pending.pop_front() else { break };
             self.reqs.insert(p.req, ReqState { generated: 0, max_new: p.max_new, out: p.out, progress: Instant::now() });
+            // Settings first: this stage keeps them (it may be the tail too), and they go down
+            // the ring ahead of the request's first data (frames on a link stay in order).
+            if let Some(params) = p.params {
+                self.exec.set_params(p.req, &params);
+                if let Some(d) = &self.down {
+                    d.send_ctrl(Frame::params(self.cfg.epoch, p.req, params));
+                }
+            }
             self.forward(p.req, 0, p.prompt).await?;
         }
         Ok(())
@@ -342,13 +360,13 @@ async fn head_loop<E: StageExecutor>(cfg: StageConfig, exec: E, mut up: Option<L
                 }
                 cmd = cmd_rx.recv() => match cmd {
                     None => return Ok(()),
-                    Some(HeadCmd::Submit { req, prompt, max_new, out }) => {
+                    Some(HeadCmd::Submit { req, prompt, max_new, params, out }) => {
                         if prompt.is_empty() {
                             let _ = out.send(Event::Done(DoneReason::Failed("empty prompt".into())));
                         } else if max_new == 0 {
                             let _ = out.send(Event::Done(DoneReason::MaxTokens));
                         } else {
-                            head.pending.push_back(Pending { req, prompt, max_new, out });
+                            head.pending.push_back(Pending { req, prompt, max_new, params, out });
                             head.drain_pending().await?;
                         }
                     }
@@ -445,6 +463,13 @@ async fn worker_loop<E: StageExecutor>(cfg: StageConfig, mut exec: E, role: Role
                 release(&mut exec, &mut released, req);
                 if role == Role::Mid {
                     down.send_ctrl(Frame::ctrl(Kind::Cancel, cfg.epoch, req, 0));
+                }
+            }
+            // A request's settings: kept here (the tail uses them) and passed on.
+            Kind::Params => {
+                exec.set_params(req, &f.payload);
+                if role == Role::Mid {
+                    down.send_ctrl(Frame::params(cfg.epoch, req, f.payload.clone()));
                 }
             }
             _ => {}

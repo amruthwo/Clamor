@@ -47,11 +47,16 @@ between apps and versions; their documentation names them.
 - `GET /v1/models` and `POST /v1/chat/completions`, with or without streaming;
   `max_tokens` / `max_completion_tokens`, `stop`, and usage (`stream_options.include_usage`).
 - Text messages from the `system`, `developer`, `user` and `assistant` roles.
+- **Tool calls** (functions): pass `tools`; when the model wants one, the reply has `tool_calls`
+  and `finish_reason: "tool_calls"` (streamed too: the call arrives whole, near the end). Send the
+  results back as `role: "tool"` messages with the call's `tool_call_id`, and the model carries
+  on. `tool_choice: "none"` offers no tools. The model's own chat template describes the tools to
+  it, so this works with models trained for tools: Qwen3, Qwen2.5 (and Coder), Llama 3.1/3.2/3.3.
+  Others answer `400 tools_unsupported`. Small models call well but may not finish the job:
+  Llama 3.2 1B, for example, tends to call the tool again instead of using its result; 3B and up
+  do better.
 
 Not yet:
-
-- **Tool calls** (functions): `tools` is ignored and the model answers in text. Coding agents
-  that rely on tools work only in their plain chat or edit modes.
 - **Sampling per request** (`temperature`, `top_p`, ...): the running model's settings apply.
 - Images, embeddings, and `n` greater than 1.
 

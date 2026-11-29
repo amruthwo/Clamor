@@ -67,7 +67,19 @@ impl GgmlExecutor {
             Some(e) => e,
             None => {
                 let g = GgufFile::open(path)?;
-                ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"].iter().filter_map(|k| g.get_u32(k)).collect()
+                let mut ids: Vec<u32> = ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"].iter().filter_map(|k| g.get_u32(k)).collect();
+                // Ends of a turn the file may not declare: Llama 3.1+ ends a tool call with
+                // <|eom_id|> (which its GGUF does not name), so without it the model wrote the
+                // call again and again until the reply ran out. Recognised by their text, as
+                // llama.cpp does.
+                if let Some(tokens) = g.get_arr_str("tokenizer.ggml.tokens") {
+                    for (i, t) in tokens.iter().enumerate() {
+                        if matches!(t.as_str(), "<|eom_id|>" | "<|eot_id|>" | "<|im_end|>" | "<|end|>" | "<end_of_turn>") && !ids.contains(&(i as u32)) {
+                            ids.push(i as u32);
+                        }
+                    }
+                }
+                ids
             }
         };
         let stage = LlamaStage::load(path, layers, opts.stage)?;

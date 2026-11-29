@@ -5,15 +5,20 @@
 //!
 //! Supported: `GET /v1/models`, `POST /v1/chat/completions` (streaming or not; `max_tokens`,
 //! `stop`, `stream_options.include_usage`). The swarm runs one model, so every request goes to
-//! it whatever `model` says; sampling (temperature and so on) is the running model's. Tool
-//! calls are not supported yet: `tools` is ignored and the model answers in text.
+//! it whatever `model` says; sampling (temperature and so on) is the running model's.
+//!
+//! Tool calls: `tools` (functions) are described to the model by its own chat template; its
+//! calls come back as `tool_calls` with `finish_reason: "tool_calls"`, streamed or not, and the
+//! results go back as `role: "tool"` messages. `tool_choice: "none"` offers no tools. A model
+//! whose template has no tool support answers 400 rather than ignoring the tools.
 use crate::coordinator::Shared;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use clamor_engine_ggml::{encode_chat, ChatMessage};
+use clamor_engine_ggml::tools::{self as tool_parse, ToolCall};
+use clamor_engine_ggml::{encode_chat_with_tools, template_supports_tools, ChatMessage};
 use clamor_proto::unix_now;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -59,6 +64,10 @@ pub struct ChatRequest {
     n: Option<u32>,
     #[serde(default)]
     stream_options: Option<StreamOptions>,
+    #[serde(default)]
+    tools: Option<Vec<Value>>,
+    #[serde(default)]
+    tool_choice: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -79,6 +88,55 @@ struct Message {
     role: String,
     #[serde(default)]
     content: Option<Value>,
+    /// An assistant message's calls (OpenAI's shape: arguments as a JSON string).
+    #[serde(default)]
+    tool_calls: Option<Vec<Value>>,
+    /// A tool result: which call it answers, and the tool.
+    #[serde(default)]
+    tool_call_id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// A message as the model's template takes it. OpenAI sends call arguments as a JSON string;
+/// templates print them as an object (Hugging Face's shape).
+fn chat_message(m: &Message, names: &std::collections::HashMap<String, String>) -> ChatMessage {
+    let tool_calls = m.tool_calls.as_ref().map(|calls| {
+        calls
+            .iter()
+            .map(|c| {
+                let mut c = c.clone();
+                if let Some(f) = c.get_mut("function") {
+                    if let Some(Value::String(a)) = f.get("arguments") {
+                        let parsed = serde_json::from_str::<Value>(a).unwrap_or_else(|_| Value::String(a.clone()));
+                        f["arguments"] = parsed;
+                    }
+                }
+                c
+            })
+            .collect()
+    });
+    // A tool result's name: given, or the name of the call it answers.
+    let name = m.name.clone().or_else(|| m.tool_call_id.as_ref().and_then(|id| names.get(id).cloned()));
+    ChatMessage { role: role_of(&m.role).into(), content: text_of(&m.content), tool_calls, tool_call_id: m.tool_call_id.clone(), name: if m.role == "tool" { name } else { None } }
+}
+
+/// Calls as OpenAI returns them: ids, and arguments as a JSON string.
+fn openai_calls(calls: &[ToolCall]) -> Value {
+    Value::from(
+        calls
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                json!({
+                    "index": i,
+                    "id": format!("call_{}", hex::encode(crate::auth::random_bytes::<12>())),
+                    "type": "function",
+                    "function": { "name": c.name, "arguments": c.arguments.to_string() },
+                })
+            })
+            .collect::<Vec<_>>(),
+    )
 }
 
 /// A message's text: a string, or the text parts of a list of parts.
@@ -90,12 +148,13 @@ fn text_of(v: &Option<Value>) -> String {
     }
 }
 
-/// OpenAI's roles in the model's chat template: "developer" is a system prompt; tool results
-/// read as user messages (tool calls are not supported yet).
+/// OpenAI's roles in the model's chat template: "developer" is a system prompt; "tool" (and
+/// the older "function") is a tool's result.
 fn role_of(r: &str) -> &'static str {
     match r {
         "system" | "developer" => "system",
         "assistant" => "assistant",
+        "tool" | "function" => "tool",
         _ => "user",
     }
 }
@@ -134,8 +193,22 @@ pub async fn chat_completions(State(shared): State<Shared>, body: axum::body::By
     };
     let Some(tok) = tok else { return error(StatusCode::NOT_IMPLEMENTED, "this model's tokenizer is not supported yet", "unsupported") };
     let model = model_name(&shared).or(req.model.clone()).unwrap_or_default();
-    let msgs: Vec<ChatMessage> = req.messages.iter().map(|m| ChatMessage { role: role_of(&m.role).into(), content: text_of(&m.content) }).collect();
-    let prompt = match encode_chat(&tok, &msgs) {
+    // Tools, unless the caller said "none".
+    let tools: Option<Value> = req.tools.clone().filter(|t| !t.is_empty() && req.tool_choice.as_ref().and_then(Value::as_str) != Some("none")).map(Value::from);
+    let uses_tools = tools.is_some() || req.messages.iter().any(|m| m.role == "tool" || m.tool_calls.is_some());
+    if uses_tools && !template_supports_tools(&tok) {
+        return error(StatusCode::BAD_REQUEST, &format!("the running model ({model}) does not support tool calls: start one that does, such as Qwen3 or Llama 3.2"), "tools_unsupported");
+    }
+    let mut call_names = std::collections::HashMap::new();
+    for m in &req.messages {
+        for c in m.tool_calls.iter().flatten() {
+            if let (Some(id), Some(name)) = (c.get("id").and_then(Value::as_str), c.pointer("/function/name").and_then(Value::as_str)) {
+                call_names.insert(id.to_string(), name.to_string());
+            }
+        }
+    }
+    let msgs: Vec<ChatMessage> = req.messages.iter().map(|m| chat_message(m, &call_names)).collect();
+    let prompt = match encode_chat_with_tools(&tok, &msgs, tools.as_ref()) {
         Ok(p) => p,
         Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string(), "invalid_request"),
     };
@@ -170,10 +243,19 @@ pub async fn chat_completions(State(shared): State<Shared>, body: axum::body::By
         if let Some(at) = hit {
             text.truncate(at);
         }
-        let finish = if r.done == "max_tokens" && hit.is_none() { "length" } else { "stop" };
+        let mut finish = if r.done == "max_tokens" && hit.is_none() { "length" } else { "stop" };
+        let mut message = json!({ "role": "assistant", "content": text });
+        if tools.is_some() {
+            let parsed = tool_parse::parse(&text);
+            if !parsed.calls.is_empty() {
+                let content = if parsed.content.is_empty() { Value::Null } else { Value::String(parsed.content) };
+                message = json!({ "role": "assistant", "content": content, "tool_calls": openai_calls(&parsed.calls) });
+                finish = "tool_calls";
+            }
+        }
         return Json(json!({
             "id": id, "object": "chat.completion", "created": created, "model": model,
-            "choices": [{ "index": 0, "message": { "role": "assistant", "content": text }, "finish_reason": finish }],
+            "choices": [{ "index": 0, "message": message, "finish_reason": finish }],
             "usage": { "prompt_tokens": prompt_tokens, "completion_tokens": r.tokens.len(), "total_tokens": prompt_tokens + r.tokens.len() },
         }))
         .into_response();
@@ -190,15 +272,20 @@ pub async fn chat_completions(State(shared): State<Shared>, body: axum::body::By
     tokio::spawn(async move {
         let sent = Arc::new(std::sync::Mutex::new(0usize));
         let (tok2, stops2, stop2, tx2, sent2, chunk2) = (tok.clone(), stops.clone(), stop.clone(), tx.clone(), sent.clone(), chunk.clone());
+        let with_tools = tools.is_some();
         let r = crate::generate::run_with(head, prompt, max_new, Some(stop.clone()), move |t| {
             let text = tok2.decode(t, true);
-            let end = match cut(&text, &stops2) {
+            let mut end = match cut(&text, &stops2) {
                 Some(at) => {
                     stop2.notify_one();
                     at
                 }
                 None => safe_len(&text, &stops2),
             };
+            // A tool call is sent whole at the end, never as text.
+            if with_tools {
+                end = end.min(tool_parse::text_len_before_calls(&text));
+            }
             let mut s = sent2.lock().unwrap();
             if end > *s {
                 let _ = tx2.send(Ok(chunk2(json!({ "content": &text[*s..end] }), None)));
@@ -209,15 +296,24 @@ pub async fn chat_completions(State(shared): State<Shared>, body: axum::body::By
         if let Some(e) = r.error {
             let _ = tx.send(Ok(format!("data: {}\n\n", json!({ "error": { "message": e, "type": "server_error", "code": "generation_failed" } }))));
         } else {
-            // What was held back (it did not become a stop string).
-            let text = tok.decode(&r.tokens, true);
+            // What was held back (it did not become a stop string, or was a tool call).
+            let mut text = tok.decode(&r.tokens, true);
             let hit = cut(&text, &stops);
-            let end = hit.unwrap_or(text.len());
-            let s = *sent.lock().unwrap();
-            if end > s {
-                let _ = tx.send(Ok(chunk(json!({ "content": &text[s..end] }), None)));
+            if let Some(at) = hit {
+                text.truncate(at);
             }
-            let finish = if r.done == "max_tokens" && hit.is_none() { "length" } else { "stop" };
+            let s = *sent.lock().unwrap();
+            let parsed = if tools.is_some() { tool_parse::parse(&text) } else { Default::default() };
+            // With calls, the text is the reply minus the calls (what was sent is its start).
+            let rest = if parsed.calls.is_empty() { &text[s.min(text.len())..] } else { parsed.content.get(s..).unwrap_or("") };
+            if !rest.is_empty() {
+                let _ = tx.send(Ok(chunk(json!({ "content": rest }), None)));
+            }
+            let mut finish = if r.done == "max_tokens" && hit.is_none() { "length" } else { "stop" };
+            if !parsed.calls.is_empty() {
+                let _ = tx.send(Ok(chunk(json!({ "tool_calls": openai_calls(&parsed.calls) }), None)));
+                finish = "tool_calls";
+            }
             let _ = tx.send(Ok(chunk(json!({}), Some(finish))));
             if include_usage {
                 let _ = tx.send(Ok(format!("data: {}\n\n", json!({ "id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [], "usage": { "prompt_tokens": prompt_tokens, "completion_tokens": r.tokens.len(), "total_tokens": prompt_tokens + r.tokens.len() } }))));
@@ -248,11 +344,27 @@ mod tests {
         assert_eq!(safe_len("ab\u{FFFD}", &[]), 2, "an unfinished character waits");
     }
 
+    /// OpenAI's call arguments (a JSON string) become an object for the template; a tool result
+    /// gets the name of the call it answers.
+    #[test]
+    fn tool_messages_take_the_templates_shape() {
+        let call: Message = serde_json::from_value(json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "get_weather", "arguments": "{\"city\": \"Paris\"}" } }] })).unwrap();
+        let names = std::collections::HashMap::from([("c1".to_string(), "get_weather".to_string())]);
+        let m = chat_message(&call, &names);
+        assert_eq!(m.tool_calls.unwrap()[0]["function"]["arguments"], json!({ "city": "Paris" }));
+        let result: Message = serde_json::from_value(json!({ "role": "tool", "tool_call_id": "c1", "content": "21 C" })).unwrap();
+        let m = chat_message(&result, &names);
+        assert_eq!((m.role.as_str(), m.name.as_deref(), m.content.as_str()), ("tool", Some("get_weather"), "21 C"));
+        let calls = openai_calls(&[ToolCall { name: "f".into(), arguments: json!({ "a": 1 }) }]);
+        assert_eq!(calls[0]["function"]["arguments"], "{\"a\":1}", "arguments go back as a JSON string");
+        assert!(calls[0]["id"].as_str().unwrap().starts_with("call_"));
+    }
+
     #[test]
     fn message_content_and_roles() {
         assert_eq!(text_of(&Some(json!("hi"))), "hi");
         assert_eq!(text_of(&Some(json!([{ "type": "text", "text": "a" }, { "type": "image_url", "image_url": {} }, { "type": "text", "text": "b" }]))), "a\nb");
         assert_eq!(text_of(&None), "");
-        assert_eq!((role_of("developer"), role_of("tool"), role_of("assistant")), ("system", "user", "assistant"));
+        assert_eq!((role_of("developer"), role_of("tool"), role_of("assistant"), role_of("user")), ("system", "tool", "assistant", "user"));
     }
 }

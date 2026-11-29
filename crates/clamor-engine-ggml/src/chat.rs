@@ -13,16 +13,25 @@ use crate::{Error, Result};
 use minijinja::{Environment, ErrorKind, Value};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChatMessage {
-    /// `system`, `user` or `assistant`.
+    /// `system`, `user`, `assistant` or `tool` (a tool's result).
     pub role: String,
     pub content: String,
+    /// The tools an assistant message called, in Hugging Face's shape:
+    /// `{"type": "function", "id": ..., "function": {"name": ..., "arguments": {...}}}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<serde_json::Value>>,
+    /// A tool result's call id, and the tool's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 impl ChatMessage {
     pub fn new(role: &str, content: &str) -> Self {
-        Self { role: role.into(), content: content.into() }
+        Self { role: role.into(), content: content.into(), ..Default::default() }
     }
 }
 
@@ -77,8 +86,74 @@ fn strftime_at(fmt: String, secs: i64) -> String {
     out
 }
 
+/// `tojson` as Hugging Face's templates get it: Python's `json.dumps` (", " and ": " separators,
+/// keys in order, non-ASCII kept, nothing HTML-escaped; `indent` optional). Templates print tool
+/// definitions with it, and the model was trained on exactly that spacing.
+fn py_json(v: &Value, indent: Option<usize>, level: usize, out: &mut String) {
+    use minijinja::value::ValueKind;
+    let pad = |out: &mut String, level: usize| {
+        if let Some(n) = indent {
+            out.push('\n');
+            out.push_str(&" ".repeat(n * level));
+        }
+    };
+    match v.kind() {
+        ValueKind::Undefined | ValueKind::None => out.push_str("null"),
+        ValueKind::Bool => out.push_str(if v.is_true() { "true" } else { "false" }),
+        ValueKind::Number => match (i64::try_from(v.clone()), f64::try_from(v.clone())) {
+            (Ok(i), _) => out.push_str(&i.to_string()),
+            (_, Ok(f)) if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e16 => out.push_str(&format!("{f:.1}")),
+            (_, Ok(f)) => out.push_str(&f.to_string()),
+            _ => out.push_str(&v.to_string()),
+        },
+        ValueKind::String => out.push_str(&serde_json::to_string(v.as_str().unwrap_or_default()).unwrap_or_default()),
+        ValueKind::Seq | ValueKind::Iterable => {
+            let items: Vec<Value> = v.try_iter().map(|i| i.collect()).unwrap_or_default();
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(if indent.is_some() { "," } else { ", " });
+                }
+                pad(out, level + 1);
+                py_json(item, indent, level + 1, out);
+            }
+            if !items.is_empty() {
+                pad(out, level);
+            }
+            out.push(']');
+        }
+        ValueKind::Map => {
+            let keys: Vec<Value> = v.try_iter().map(|i| i.collect()).unwrap_or_default();
+            out.push('{');
+            for (i, k) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(if indent.is_some() { "," } else { ", " });
+                }
+                pad(out, level + 1);
+                let key = k.as_str().map(str::to_string).unwrap_or_else(|| k.to_string());
+                out.push_str(&serde_json::to_string(&key).unwrap_or_default());
+                out.push_str(": ");
+                py_json(&v.get_item(k).unwrap_or_default(), indent, level + 1, out);
+            }
+            if !keys.is_empty() {
+                pad(out, level);
+            }
+            out.push('}');
+        }
+        _ => out.push_str(&serde_json::to_string(&v.to_string()).unwrap_or_default()),
+    }
+}
+
+fn tojson(v: Value, kwargs: minijinja::value::Kwargs) -> std::result::Result<Value, minijinja::Error> {
+    let indent: Option<usize> = kwargs.get("indent")?;
+    let mut out = String::new();
+    py_json(&v, indent, 0, &mut out);
+    Ok(Value::from_safe_string(out))
+}
+
 fn environment() -> Environment<'static> {
     let mut env = Environment::new();
+    env.add_filter("tojson", tojson);
     env.set_syntax(minijinja::syntax::SyntaxConfig::builder().trim_blocks(true).lstrip_blocks(true).build().expect("valid syntax config"));
     env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
     env.add_function("raise_exception", |msg: String| -> std::result::Result<Value, minijinja::Error> { Err(minijinja::Error::new(ErrorKind::InvalidOperation, msg)) });
@@ -88,9 +163,16 @@ fn environment() -> Environment<'static> {
 
 /// Render `template` (or ChatML) for `messages`, ending with the assistant's turn opening.
 pub fn render(template: Option<&str>, messages: &[ChatMessage], bos: &str, eos: &str) -> Result<String> {
+    render_with_tools(template, messages, None, bos, eos)
+}
+
+/// `render`, offering the model `tools` (OpenAI's shape: `[{"type": "function", "function":
+/// {"name", "description", "parameters"}}]`) the way its own template describes them.
+pub fn render_with_tools(template: Option<&str>, messages: &[ChatMessage], tools: Option<&serde_json::Value>, bos: &str, eos: &str) -> Result<String> {
     let env = environment();
     let ctx = minijinja::context! {
         messages => Value::from(minijinja::value::Serde(messages)),
+        tools => tools.map(|t| Value::from(minijinja::value::Serde(t))),
         add_generation_prompt => true,
         bos_token => bos,
         eos_token => eos,
@@ -100,18 +182,35 @@ pub fn render(template: Option<&str>, messages: &[ChatMessage], bos: &str, eos: 
 
 /// The prompt's token ids, ready to send to the head stage.
 pub fn encode_chat(tok: &Tokenizer, messages: &[ChatMessage]) -> Result<Vec<u32>> {
+    encode_chat_with_tools(tok, messages, None)
+}
+
+/// Whether the model's chat template can describe tools to it (Qwen2.5/3, Llama 3.1+ and
+/// others do; a template without them would drop the tools silently).
+pub fn template_supports_tools(tok: &Tokenizer) -> bool {
+    tok.chat_template.as_deref().is_some_and(|t| t.contains("tools"))
+}
+
+/// `encode_chat`, offering the model `tools`.
+pub fn encode_chat_with_tools(tok: &Tokenizer, messages: &[ChatMessage], tools: Option<&serde_json::Value>) -> Result<Vec<u32>> {
     let name = |id: Option<u32>| id.map(|i| tok.decode(&[i], false)).unwrap_or_default();
     let (bos, eos) = (name(tok.bos), name(tok.eos));
     let template = tok.chat_template.as_deref();
-    let forged = |m: &ChatMessage| tok.encode(&m.content, true) != tok.encode(&m.content, false);
+    let forged_text = |s: &str| tok.encode(s, true) != tok.encode(s, false);
+    // Tool definitions and call arguments are printed by the template as they are: text in them
+    // that looks like a control token is refused (messages' own text is made safe below).
+    if tools.is_some_and(|t| forged_text(&t.to_string())) || messages.iter().any(|m| m.tool_calls.as_ref().is_some_and(|c| forged_text(&serde_json::Value::from(c.clone()).to_string()))) {
+        return Err(Error::Ggml("a tool definition or tool call contains a control token".into()));
+    }
+    let forged = |m: &ChatMessage| forged_text(&m.content);
     if !messages.iter().any(forged) {
-        return Ok(tok.encode(&render(template, messages, &bos, &eos)?, true));
+        return Ok(tok.encode(&render_with_tools(template, messages, tools, &bos, &eos)?, true));
     }
     // Render with sentinels in place of the message texts, then tokenize the template parts
     // with control tokens and the message texts without.
     let sentinel = |i: usize| format!("\u{E000}clamor-message-{i}\u{E001}");
-    let masked: Vec<ChatMessage> = messages.iter().enumerate().map(|(i, m)| ChatMessage { role: m.role.clone(), content: sentinel(i) }).collect();
-    let mut rest = render(template, &masked, &bos, &eos)?;
+    let masked: Vec<ChatMessage> = messages.iter().enumerate().map(|(i, m)| ChatMessage { content: sentinel(i), ..m.clone() }).collect();
+    let mut rest = render_with_tools(template, &masked, tools, &bos, &eos)?;
     let mut out = Vec::new();
     for (i, m) in messages.iter().enumerate() {
         let s = sentinel(i);

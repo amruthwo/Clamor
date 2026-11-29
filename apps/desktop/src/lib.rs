@@ -422,7 +422,9 @@ async fn reset(shared: State<'_, Shared>) -> Result<(), String> {
 /// Is there a newer version of this app (for how it is installed here)?
 #[tauri::command]
 async fn update_check() -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(|| updater::check(env!("CARGO_PKG_VERSION"))).await.map_err(|e| e.to_string())?
+    let mut v = tauri::async_runtime::spawn_blocking(|| updater::check(env!("CARGO_PKG_VERSION"))).await.map_err(|e| e.to_string())??;
+    v["current"] = env!("CARGO_PKG_VERSION").into();
+    Ok(v)
 }
 
 /// Download, verify and install the newer version (only ever on the person's request).

@@ -448,6 +448,8 @@ pre.log { margin:0; padding:12px 14px; border-radius:12px; background:var(--surf
       <div class="scroll"><div class="wrap">
         <div class="card hero" id="running"></div>
         <div><div class="section-title">How the model answers you <span class="muted" style="text-transform:none;font-weight:400">· just you</span></div><div class="card" style="display:grid;gap:4px" id="answer-card"></div></div>
+        <div><div class="section-title">On the swarm's devices</div><div class="list" id="model-files"></div>
+          <p class="body-s muted" style="padding:8px 16px 0;margin:0">One copy is enough: the other devices fetch the layers they run. Put a .gguf file in the models folder of any device (desktop app: tray menu, <b>Open models folder</b>).</p></div>
         <div>
           <div class="section-title">Find a model</div>
           <div style="display:grid;gap:12px">
@@ -465,8 +467,6 @@ pre.log { margin:0; padding:12px 14px; border-radius:12px; background:var(--surf
             <p class="body-s muted" style="margin:0;padding:0 16px">Speeds are predicted from this swarm's measurements, at 8k context. A download goes to the coordinator and is checked against Clamor's catalog; the other devices fetch only the parts they run.</p>
           </div>
         </div>
-        <div><div class="section-title">On the swarm's devices</div><div class="list" id="model-files"></div>
-          <p class="body-s muted" style="padding:8px 16px 0;margin:0">One copy is enough: the other devices fetch the layers they run. Put a .gguf file in the models folder of any device (desktop app: tray menu, <b>Open models folder</b>).</p></div>
         <details class="card" style="display:block">
           <summary class="title-s" style="cursor:pointer">Plan by model size</summary>
           <div style="display:grid;gap:12px;margin-top:12px">
@@ -527,7 +527,7 @@ pre.log { margin:0; padding:12px 14px; border-radius:12px; background:var(--surf
         <div id="app-wrap" hidden><div class="section-title">This app</div><div class="list" id="app-list"></div></div>
         <div><div class="section-title">Clamor</div><div class="list">
           <a class="item st" href="https://github.com/amruthwo/Clamor/tree/main/docs" target="_blank" rel="noopener" style="text-decoration:none"><svg class="i lead-icon"><use href="#i-article"/></svg><div class="text"><span class="h">Guides</span><span class="s">Joining, devices, private chats, updating</span></div><svg class="i trail"><use href="#i-open_in_new"/></svg></a>
-          <div class="item"><svg class="i lead-icon"><use href="#i-info"/></svg><div class="text"><span class="h" id="version">Clamor</span><span class="s">Free software, GPL-3.0</span></div></div>
+          <button class="item st" onclick="checkForUpdates()"><svg class="i lead-icon"><use href="#i-info"/></svg><div class="text"><span class="h" id="version">Clamor</span><span class="s" id="version-sub">Free software, GPL-3.0 · tap to check for updates</span></div><svg class="i trail"><use href="#i-update"/></svg></button>
         </div></div>
       </div></div>
     </section>
@@ -1218,7 +1218,8 @@ function renderSettings() {
     bindDeviceSettings(here, 'td');
   }
   const coord = roster.nodes.find(n => n.is_coordinator);
-  $('version').textContent = 'Clamor ' + (coord?.build?.version || '');
+  // In the app: this device's Clamor (the app updates it); in a browser: the coordinator's.
+  $('version').textContent = 'Clamor ' + ((inApp && appState.version) || coord?.build?.version || '');
   // Inside the Clamor app: its own settings (the app answers over postMessage).
   $('app-wrap').hidden = !inApp;
   if (inApp) {
@@ -1303,8 +1304,30 @@ window.deleteKey = async (id, name) => {
 window.signOut = async () => { await fetch('/api/logout', { method:'POST' }); location.reload(); };
 // The Clamor app (this page in its window): actions only it can do.
 window.appAction = (action, value) => parent.postMessage({ clamor: action, value }, '*');
+// Settings → the version: check for a newer Clamor now. The app checks for itself and opens
+// its "Update" sheet when there is one; a browser asks the coordinator.
+let checkingUpdate = false;
+window.checkForUpdates = async () => {
+  if (checkingUpdate) return;
+  checkingUpdate = true; $('version-sub').textContent = 'Checking…';
+  const done = text => { checkingUpdate = false; $('version-sub').textContent = 'Free software, GPL-3.0 · tap to check for updates'; if (text) snack(text); };
+  if (inApp) { pendingUpdateCheck = done; appAction('check-update'); setTimeout(() => { if (pendingUpdateCheck === done) { pendingUpdateCheck = null; done('No answer from the app: try again'); } }, 30000); return; }
+  try {
+    const r = await api('/api/update/check', 'POST');
+    done(r.available ? `Clamor ${r.latest} is available: update in the Clamor app on each device (the coordinator first)` : r.latest ? `Clamor ${r.current} is the newest` : 'No releases found');
+  } catch (e) { done(String(e.message || e)); }
+};
+let pendingUpdateCheck = null;
 addEventListener('message', e => {
-  if (e.source !== parent || !e.data || typeof e.data !== 'object' || !e.data.clamorApp) return;
+  if (e.source !== parent || !e.data || typeof e.data !== 'object') return;
+  // The app's answer to a manual check.
+  const u = e.data.clamorUpdate;
+  if (u && pendingUpdateCheck) {
+    const done = pendingUpdateCheck; pendingUpdateCheck = null;
+    done(u.state === 'available' ? '' : u.state === 'none' ? `Clamor ${u.current} is the newest` : `Could not check: ${u.message || 'no connection'}`);
+    return;
+  }
+  if (!e.data.clamorApp) return;
   appState = e.data.clamorApp;
   if (me && roster) renderSettings();
 });

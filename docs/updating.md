@@ -8,6 +8,11 @@ once a day. When there is one, a strip at the top of the window says so:
 Nothing is downloaded or installed until you press it; **Later** hides the strip until the
 next version.
 
+**Check now:** tap the version at the bottom of **Settings** ("Clamor 0.9.1 · tap to check for
+updates"). If there is a newer version, its Update sheet opens straight away (even one you put off
+with Later); otherwise Clamor says yours is the newest. In a browser, the tap asks the coordinator,
+which can't install anything for you: update in the Clamor app on each device.
+
 The app picks the file that matches how it is installed on that device, so you never choose a
 download yourself:
 

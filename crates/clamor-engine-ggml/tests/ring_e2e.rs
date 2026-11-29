@@ -119,6 +119,13 @@ impl StageExecutor for AnyExec {
             AnyExec::Part(e) => e.release(request),
         }
     }
+    fn set_params(&mut self, request: u64, params: &[u8]) {
+        match self {
+            AnyExec::Plain(e) => e.set_params(request, params),
+            AnyExec::Shared(e) => e.set_params(request, params),
+            AnyExec::Part(e) => e.set_params(request, params),
+        }
+    }
 }
 
 async fn spawn_ring(execs: Vec<GgmlExecutor>, window: u32) -> Ring {
@@ -357,6 +364,30 @@ async fn eos_stops_generation() {
     ring.assert_all_released().await;
 }
 
+/// A request's own settings travel the ring to the tail: sampled exactly as a ring set up with
+/// them would sample; a request without settings on the same ring stays with the ring's own
+/// (greedy); a presence penalty keeps tokens from repeating.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn requests_carry_their_own_settings() {
+    let Some(f) = fixture() else { return };
+    let bounds = [0u32, 1, 3, 4];
+    let ring = spawn_ring(executors(f, &bounds, &opts(DType::F16, 64)), 4).await;
+    let hot = Sampling { temperature: 1.5, seed: 11, ..Default::default() };
+    let (req, rx) = ring.head().submit_with(PROMPT.to_vec(), N_GEN as u32, Some(hot.to_params()));
+    let (toks, _) = collect(rx).await;
+    let mut o = opts(DType::F16, 64);
+    o.sampling = hot;
+    assert_eq!(toks, direct(&mut executors(f, &bounds, &o), req, &PROMPT, N_GEN), "as a ring set up with these settings");
+    assert_ne!(toks, f.greedy);
+    let (_, rx) = ring.head().submit(PROMPT.to_vec(), N_GEN as u32);
+    assert_eq!(collect(rx).await.0, f.greedy, "no settings: the ring's own (greedy)");
+    let (_, rx) = ring.head().submit_with(PROMPT.to_vec(), 24, Some(Sampling { presence_penalty: 1000.0, ..Default::default() }.to_params()));
+    let toks = collect(rx).await.0;
+    let distinct: std::collections::HashSet<_> = toks.iter().collect();
+    assert_eq!(distinct.len(), toks.len(), "a strong presence penalty: no token twice: {toks:?}");
+    ring.assert_all_released().await;
+}
+
 #[test]
 fn sampling_is_seeded_and_top_k_1_is_greedy() {
     let Some(f) = fixture() else { return };
@@ -366,12 +397,12 @@ fn sampling_is_seeded_and_top_k_1_is_greedy() {
         o.sampling = s;
         direct(&mut executors(f, &bounds, &o), 5, &PROMPT, N_GEN)
     };
-    let hot = Sampling { temperature: 1.5, top_k: 0, seed: 11 };
+    let hot = Sampling { temperature: 1.5, top_k: 0, seed: 11, ..Default::default() };
     let a = with(hot);
     assert_eq!(a, with(hot), "same seed, same tokens");
     assert_ne!(a, f.greedy, "temperature 1.5 should wander from greedy on a random model");
     assert_ne!(a, with(Sampling { seed: 12, ..hot }), "different seed, different tokens");
-    assert_eq!(with(Sampling { temperature: 1.5, top_k: 1, seed: 3 }), f.greedy, "top-k 1 is greedy");
+    assert_eq!(with(Sampling { temperature: 1.5, top_k: 1, seed: 3, ..Default::default() }), f.greedy, "top-k 1 is greedy");
 }
 
 #[test]

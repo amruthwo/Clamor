@@ -217,7 +217,7 @@ pub async fn start(cfg: &EngineConfig, a: &Assignment, progress: impl FnMut(u64,
             ActDType::F16 => DType::F16,
             ActDType::I8 => DType::I8,
         },
-        sampling: Sampling { temperature: a.sampling.temperature, top_k: a.sampling.top_k, seed: a.sampling.seed },
+        sampling: Sampling { temperature: a.sampling.temperature, top_k: a.sampling.top_k, seed: a.sampling.seed, ..Default::default() },
         eos: None,
     };
     let (layers, p) = (a.layer_start..a.layer_end, path.display().to_string());
@@ -293,6 +293,7 @@ enum Job {
     Forward { request: u64, pos: u32, input: OwnedInput, reply: std::sync::mpsc::SyncSender<Result<StageOutput>> },
     Part { request: u64, pos: u32, acts: Acts, layers: std::ops::Range<u32>, reply: std::sync::mpsc::SyncSender<Result<Acts>> },
     Release(u64),
+    Params(u64, Vec<u8>),
 }
 
 /// An engine that can also run part of its layers for another ring.
@@ -346,6 +347,7 @@ impl ComputeThread {
                             let _ = reply.send(exec.forward_part(request, pos, &acts, layers));
                         }
                         Job::Release(r) => exec.release(r),
+                        Job::Params(r, p) => exec.set_params(r, &p),
                     }
                 }
             })?;
@@ -367,6 +369,9 @@ impl StageExecutor for ComputeThread {
 
     fn release(&mut self, request: u64) {
         let _ = self.jobs.send(Job::Release(request));
+    }
+    fn set_params(&mut self, request: u64, params: &[u8]) {
+        let _ = self.jobs.send(Job::Params(request, params.to_vec()));
     }
 }
 

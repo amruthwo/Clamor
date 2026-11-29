@@ -47,6 +47,11 @@ between apps and versions; their documentation names them.
 - `GET /v1/models` and `POST /v1/chat/completions`, with or without streaming;
   `max_tokens` / `max_completion_tokens`, `stop`, and usage (`stream_options.include_usage`).
 - Text messages from the `system`, `developer`, `user` and `assistant` roles.
+- **How words are picked**, per request: `temperature`, `top_p`, `top_k`, `seed`,
+  `presence_penalty` and `frequency_penalty`. Fields you leave out take the model family's
+  recommended values; a request that sets none uses the swarm's (most likely word each time).
+  Needs every device in the swarm on Clamor 0.8.3 or later (older ones ignore them safely).
+- **Thinking on or off** for models that can (Qwen3): `"chat_template_kwargs": {"enable_thinking": false}`.
 - `POST /v1/completions`: a raw prompt, no chat template; `suffix` fills in the middle with
   models that support it (Qwen2.5-Coder, Qwen3), for code completion as you type. See
   [Clamor Code](clamor-code.md) for coding tools.
@@ -60,7 +65,6 @@ between apps and versions; their documentation names them.
   do better.
 
 Not yet:
-- **Sampling per request** (`temperature`, `top_p`, ...): the running model's settings apply.
 - Images, embeddings, and `n` greater than 1.
 
 ## Good to know

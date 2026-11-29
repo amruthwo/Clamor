@@ -35,6 +35,12 @@ pub struct Person {
     /// Tool servers (MCP) this person's chats may use, by id (none by default).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<String>,
+    /// How replies to this person pick words: "precise", "balanced" (the default) or "creative".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_style: Option<String>,
+    /// Thinking off (models that can skip it, such as Qwen3); None or true: on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<bool>,
     /// Online mode: the model may search the web while answering this person (off by default).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub online: bool,

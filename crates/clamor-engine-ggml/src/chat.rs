@@ -169,13 +169,37 @@ pub fn render(template: Option<&str>, messages: &[ChatMessage], bos: &str, eos: 
 /// `render`, offering the model `tools` (OpenAI's shape: `[{"type": "function", "function":
 /// {"name", "description", "parameters"}}]`) the way its own template describes them.
 pub fn render_with_tools(template: Option<&str>, messages: &[ChatMessage], tools: Option<&serde_json::Value>, bos: &str, eos: &str) -> Result<String> {
+    render_opts(template, messages, &ChatOptions { tools: tools.cloned(), enable_thinking: None }, bos, eos)
+}
+
+/// What a prompt offers besides its messages.
+#[derive(Clone, Debug, Default)]
+pub struct ChatOptions {
+    /// Tools the model may call (OpenAI's shape).
+    pub tools: Option<serde_json::Value>,
+    /// `enable_thinking` for templates that switch thinking on and off (Qwen3: false skips it).
+    /// None leaves it to the template (thinking, for those that can).
+    pub enable_thinking: Option<bool>,
+}
+
+/// Whether the model's template can switch thinking off (Qwen3 can; R1 distills always think).
+pub fn template_can_skip_thinking(tok: &Tokenizer) -> bool {
+    tok.chat_template.as_deref().is_some_and(|t| t.contains("enable_thinking"))
+}
+
+pub fn render_opts(template: Option<&str>, messages: &[ChatMessage], opts: &ChatOptions, bos: &str, eos: &str) -> Result<String> {
     let env = environment();
-    let ctx = minijinja::context! {
+    let base = minijinja::context! {
         messages => Value::from(minijinja::value::Serde(messages)),
-        tools => tools.map(|t| Value::from(minijinja::value::Serde(t))),
+        tools => opts.tools.as_ref().map(|t| Value::from(minijinja::value::Serde(t))),
         add_generation_prompt => true,
         bos_token => bos,
         eos_token => eos,
+    };
+    // Only when set: templates test whether it is defined, as Hugging Face leaves it otherwise.
+    let ctx = match opts.enable_thinking {
+        Some(on) => minijinja::context! { enable_thinking => on, ..base },
+        None => base,
     };
     env.render_str(template.unwrap_or(CHATML), ctx).map_err(|e| Error::Ggml(format!("chat template: {e:#}")))
 }
@@ -193,6 +217,12 @@ pub fn template_supports_tools(tok: &Tokenizer) -> bool {
 
 /// `encode_chat`, offering the model `tools`.
 pub fn encode_chat_with_tools(tok: &Tokenizer, messages: &[ChatMessage], tools: Option<&serde_json::Value>) -> Result<Vec<u32>> {
+    encode_chat_opts(tok, messages, &ChatOptions { tools: tools.cloned(), enable_thinking: None })
+}
+
+/// `encode_chat` with options (tools, thinking on or off).
+pub fn encode_chat_opts(tok: &Tokenizer, messages: &[ChatMessage], opts: &ChatOptions) -> Result<Vec<u32>> {
+    let tools = opts.tools.as_ref();
     let name = |id: Option<u32>| id.map(|i| tok.decode(&[i], false)).unwrap_or_default();
     let (bos, eos) = (name(tok.bos), name(tok.eos));
     let template = tok.chat_template.as_deref();
@@ -204,13 +234,13 @@ pub fn encode_chat_with_tools(tok: &Tokenizer, messages: &[ChatMessage], tools: 
     }
     let forged = |m: &ChatMessage| forged_text(&m.content);
     if !messages.iter().any(forged) {
-        return Ok(tok.encode(&render_with_tools(template, messages, tools, &bos, &eos)?, true));
+        return Ok(tok.encode(&render_opts(template, messages, opts, &bos, &eos)?, true));
     }
     // Render with sentinels in place of the message texts, then tokenize the template parts
     // with control tokens and the message texts without.
     let sentinel = |i: usize| format!("\u{E000}clamor-message-{i}\u{E001}");
     let masked: Vec<ChatMessage> = messages.iter().enumerate().map(|(i, m)| ChatMessage { content: sentinel(i), ..m.clone() }).collect();
-    let mut rest = render_with_tools(template, &masked, tools, &bos, &eos)?;
+    let mut rest = render_opts(template, &masked, opts, &bos, &eos)?;
     let mut out = Vec::new();
     for (i, m) in messages.iter().enumerate() {
         let s = sentinel(i);
@@ -228,6 +258,16 @@ pub fn encode_chat_with_tools(tok: &Tokenizer, messages: &[ChatMessage], tools: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// enable_thinking reaches templates only when set (Qwen3's switch); unset, it is undefined
+    /// as in Hugging Face's rendering.
+    #[test]
+    fn thinking_can_be_switched_off() {
+        let t = "{% if enable_thinking is defined and enable_thinking is false %}<think>\n\n</think>\n\n{% endif %}{% if enable_thinking is defined %}defined{% else %}undefined{% endif %}";
+        let m = [ChatMessage::new("user", "Hi")];
+        assert_eq!(render_opts(Some(t), &m, &ChatOptions { enable_thinking: Some(false), ..Default::default() }, "", "").unwrap(), "<think>\n\n</think>\n\ndefined");
+        assert_eq!(render_opts(Some(t), &m, &ChatOptions::default(), "", "").unwrap(), "undefined");
+    }
 
     #[test]
     fn chatml_fallback() {

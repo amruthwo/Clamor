@@ -1,7 +1,7 @@
 //! Writing a model's reply to a conversation, shared by the coordinator's dashboard (group and
 //! personal chats) and a device's own dashboard (private chats, whose ends run on the device).
 use clamor_engine_ggml::tools as tool_parse;
-use clamor_engine_ggml::{encode_chat_with_tools, ChatMessage, Tokenizer};
+use clamor_engine_ggml::{encode_chat_opts, ChatMessage, ChatOptions, Sampling, Tokenizer};
 use clamor_transport::stage::{DoneReason, Event, HeadHandle};
 use serde::Serialize;
 use std::sync::Arc;
@@ -31,14 +31,16 @@ pub struct Run {
 
 /// Submit a prompt to the head and collect the reply.
 pub async fn run(head: HeadHandle, prompt: Vec<u32>, max_new: u32) -> Run {
-    run_with(head, prompt, max_new, None, |_| {}).await
+    run_with(head, prompt, max_new, None, None, |_| {}).await
 }
 
 /// `run`, calling `on_token` with the tokens so far after each one, and stopping early (the
 /// head cancels the request; what was written is kept) when `stop` is notified.
-pub async fn run_with(head: HeadHandle, prompt: Vec<u32>, max_new: u32, stop: Option<Arc<tokio::sync::Notify>>, mut on_token: impl FnMut(&[u32])) -> Run {
+/// `sampling`: this request's own settings (only for pipelines whose devices all take them:
+/// `Pipeline::request_settings`); None uses the pipeline's.
+pub async fn run_with(head: HeadHandle, prompt: Vec<u32>, max_new: u32, stop: Option<Arc<tokio::sync::Notify>>, sampling: Option<clamor_engine_ggml::Sampling>, mut on_token: impl FnMut(&[u32])) -> Run {
     let t0 = Instant::now();
-    let (req, mut rx) = head.submit(prompt, max_new);
+    let (req, mut rx) = head.submit_with(prompt, max_new, sampling.map(|s| s.to_params()));
     let mut guard = CancelOnDrop { head: head.clone(), req, done: false };
     let mut tokens = Vec::new();
     let mut first_ms = None;
@@ -119,17 +121,51 @@ pub const REPLY_ROOM: u32 = 2048;
 /// Build the prompt for a conversation: the whole conversation, the oldest messages dropped
 /// until it fits with room for a reply (and as a last resort the group's system note).
 pub fn chat_prompt(tok: &Tokenizer, conv: &crate::chats::Conversation, n_ctx: u32) -> Result<Vec<u32>, String> {
-    fit_prompt(tok, crate::chats::model_messages(conv), None, n_ctx)
+    chat_prompt_opts(tok, conv, n_ctx, None)
 }
 
-/// `msgs` as a prompt (offering `tools`), the oldest messages dropped until it fits with room
-/// for a reply.
-pub fn fit_prompt(tok: &Tokenizer, mut msgs: Vec<ChatMessage>, tools: Option<&serde_json::Value>, n_ctx: u32) -> Result<Vec<u32>, String> {
+/// `chat_prompt`, with thinking switched on or off (models whose template can).
+pub fn chat_prompt_opts(tok: &Tokenizer, conv: &crate::chats::Conversation, n_ctx: u32, thinking: Option<bool>) -> Result<Vec<u32>, String> {
+    fit_prompt(tok, crate::chats::model_messages(conv), &ChatOptions { tools: None, enable_thinking: thinking }, n_ctx)
+}
+
+/// How a person's chats pick words: the model family's recommended settings ("balanced"), or
+/// steadier ("precise") or freer ("creative"). Thinking models get a presence penalty and
+/// never pure greedy picking, which makes them think in circles (Qwen's own advice).
+pub fn chat_sampling(model: &str, style: &str, thinking: bool) -> Sampling {
+    let m = model.to_ascii_lowercase();
+    let thinks = (m.contains("qwen3") && thinking) || m.contains("deepseek-r1") || m.contains("qwq");
+    let mut s = if m.contains("qwen3") {
+        if thinking {
+            Sampling { temperature: 0.6, top_p: 0.95, top_k: 20, presence_penalty: 1.0, ..Default::default() }
+        } else {
+            Sampling { temperature: 0.7, top_p: 0.8, top_k: 20, presence_penalty: 1.0, ..Default::default() }
+        }
+    } else if thinks {
+        Sampling { temperature: 0.6, top_p: 0.95, presence_penalty: 0.5, ..Default::default() }
+    } else {
+        Sampling { temperature: 0.7, top_p: 0.9, ..Default::default() }
+    };
+    match style {
+        "precise" => s.temperature = if thinks { 0.3 } else { 0.0 },
+        "creative" => {
+            s.temperature = 1.0;
+            s.top_p = 0.95;
+        }
+        _ => {}
+    }
+    s.seed = u64::from_le_bytes(crate::auth::random_bytes::<8>());
+    s
+}
+
+/// `msgs` as a prompt (with `opts`: tools, thinking), the oldest messages dropped until it fits
+/// with room for a reply.
+pub fn fit_prompt(tok: &Tokenizer, mut msgs: Vec<ChatMessage>, opts: &ChatOptions, n_ctx: u32) -> Result<Vec<u32>, String> {
     let mut keep_system = usize::from(msgs.first().is_some_and(|m| m.role == "system"));
     // Keep room for the reply: thinking models write hundreds of words before they answer.
     let budget = n_ctx.saturating_sub(REPLY_ROOM.min(n_ctx / 2)) as usize;
     let prompt = loop {
-        match encode_chat_with_tools(tok, &msgs, tools) {
+        match encode_chat_opts(tok, &msgs, opts) {
             Ok(p) if p.len() <= budget => break p,
             Ok(_) if msgs.len() > keep_system + 1 => {
                 msgs.remove(keep_system);
@@ -158,6 +194,7 @@ pub fn spawn_reply(
     prompt: Vec<u32>,
     conv: crate::chats::Conversation,
     stop: Arc<tokio::sync::Notify>,
+    sampling: Option<Sampling>,
     tx: tokio::sync::watch::Sender<Progress>,
     finish: impl FnOnce(&crate::chats::ChatMsg) + Send + 'static,
 ) {
@@ -166,7 +203,7 @@ pub fn spawn_reply(
         let (tx2, tok2, conv2) = (tx.clone(), tok.clone(), conv.clone());
         // All the room the context has left: a fixed cap (it was 1024) stopped thinking models
         // before they had finished thinking, so they never answered.
-        let r = run_with(head, prompt, room, Some(stop), move |tokens| {
+        let r = run_with(head, prompt, room, Some(stop), sampling, move |tokens| {
             let text = crate::chats::tidy_reply(&conv2, &tok2.decode(tokens, true));
             tx2.send_replace(Progress { text, tokens: tokens.len() as u32, ..Default::default() });
         })
@@ -231,6 +268,8 @@ pub fn spawn_reply_online(
     conv: crate::chats::Conversation,
     stop: Arc<tokio::sync::Notify>,
     rt: ReplyTools,
+    sampling: Option<Sampling>,
+    thinking: Option<bool>,
     tx: tokio::sync::watch::Sender<Progress>,
     finish: impl FnOnce(&crate::chats::ChatMsg) + Send + 'static,
 ) {
@@ -260,7 +299,7 @@ pub fn spawn_reply_online(
         let mut rounds = 0;
         let mut total_tokens = 0u32;
         let msg = loop {
-            let prompt = match fit_prompt(&tok, msgs.clone(), Some(&tools), n_ctx) {
+            let prompt = match fit_prompt(&tok, msgs.clone(), &ChatOptions { tools: Some(tools.clone()), enable_thinking: thinking }, n_ctx) {
                 Ok(p) => p,
                 Err(e) => break failed(e),
             };
@@ -268,7 +307,7 @@ pub fn spawn_reply_online(
             let (tx2, tok2, conv2, srcs) = (tx.clone(), tok.clone(), conv.clone(), sources.clone());
             let prompt_again = prompt.clone();
             let (tx3, tok3, conv3, srcs3) = (tx.clone(), tok.clone(), conv.clone(), sources.clone());
-            let mut r = run_with(head.clone(), prompt, room, Some(stop.clone()), move |tokens| {
+            let mut r = run_with(head.clone(), prompt, room, Some(stop.clone()), sampling, move |tokens| {
                 let text = tok2.decode(tokens, true);
                 // A tool call is never shown as text.
                 let visible = &text[..tool_parse::text_len_before_calls(&text)];
@@ -288,7 +327,7 @@ pub fn spawn_reply_online(
                 if room > 16 {
                     let before = format!("{text}{close}");
                     let b2 = before.clone();
-                    let more = run_with(head.clone(), again, room, Some(stop.clone()), move |tokens| {
+                    let more = run_with(head.clone(), again, room, Some(stop.clone()), sampling, move |tokens| {
                         let t = format!("{b2}{}", tok3.decode(tokens, true));
                         let visible = &t[..tool_parse::text_len_before_calls(&t)];
                         tx3.send_replace(Progress { text: crate::chats::tidy_reply(&conv3, visible), tokens: tokens.len() as u32, sources: srcs3.clone(), ..Default::default() });

@@ -907,6 +907,8 @@ async fn me(State(shared): State<Shared>, Extension(caller): Extension<Caller>) 
     let reply_style = sw.auth.profile.person(&caller.person).and_then(|p| p.reply_style.clone()).unwrap_or_else(|| "stream".into());
     Json(json!({ "id": caller.person, "name": caller.name, "role": caller.role, "how": caller.how, "device": caller.device, "has_pin": has_pin, "pending_signins": pending, "swarm": sw.name, "reply_style": reply_style, "online": sw.auth.profile.person(&caller.person).is_some_and(|p| p.online),
         "mcp": sw.auth.profile.person(&caller.person).map(|p| p.mcp.clone()).unwrap_or_default(),
+        "answer_style": sw.auth.profile.person(&caller.person).and_then(|p| p.answer_style.clone()).unwrap_or_else(|| "balanced".into()),
+        "thinking": sw.auth.profile.person(&caller.person).and_then(|p| p.thinking).unwrap_or(true),
         // Where tools on the network reach the OpenAI-compatible API (with an API key).
         "api_url": format!("http://{}:{}/v1", sw.join_hint.split(':').next().filter(|h| !h.is_empty()).unwrap_or("<coordinator>"), PORTAL_PORT.get().copied().unwrap_or(7421)) }))
 }
@@ -1275,7 +1277,7 @@ struct SendReq {
 /// object per line (see `generate::progress_body`). The reply is written (and saved) even if
 /// the asker goes away; POST .../stop ends it early.
 async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Caller>, Path(id): Path<String>, Json(req): Json<SendReq>) -> Result<axum::response::Response, (StatusCode, String)> {
-    use crate::generate::{chat_prompt, failed, progress_body, spawn_reply, spawn_reply_online, Generation, Progress};
+    use crate::generate::{chat_prompt_opts, chat_sampling, failed, progress_body, spawn_reply, spawn_reply_online, Generation, Progress};
     let content = req.content.trim().to_string();
     if content.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "say something".into()));
@@ -1293,7 +1295,7 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
     let stop = Arc::new(tokio::sync::Notify::new());
     let setup = ready_pipeline(&shared).map_err(|(_, e)| e).and_then(|(head, _, n_ctx, tok)| {
         let tok = tok.ok_or_else(|| "this model's tokenizer is not supported yet".to_string())?;
-        let prompt = chat_prompt(&tok, &conv, n_ctx)?;
+        let prompt = chat_prompt_opts(&tok, &conv, n_ctx, thinking_for(&shared, &caller.person, &tok))?;
         Ok((head, tok, n_ctx, prompt))
     });
     match setup {
@@ -1303,6 +1305,14 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
             let _ = tx.send(Progress { done: Some(msg), ..Default::default() });
         }
         Ok((head, tok, n_ctx, prompt)) => {
+            // This person's settings: thinking on or off, and how words are picked (only when every
+            // device in the ring takes a request's own settings).
+            let thinking = thinking_for(&shared, &caller.person, &tok);
+            let sampling = {
+                let sw = shared.lock().unwrap();
+                let style = sw.auth.profile.person(&caller.person).and_then(|p| p.answer_style.clone()).unwrap_or_else(|| "balanced".into());
+                sw.pipeline.as_ref().filter(|p| p.request_settings).map(|p| chat_sampling(&p.model, &style, thinking != Some(false)))
+            };
             let approval: crate::generate::Approval = Default::default();
             let (online, servers, manager) = {
                 let mut sw = shared.lock().unwrap();
@@ -1336,9 +1346,9 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
                 sw.generating.remove(&id2);
             };
             if online {
-                spawn_reply_online(head, tok, n_ctx, conv, stop, rt, tx, finish);
+                spawn_reply_online(head, tok, n_ctx, conv, stop, rt, sampling, thinking, tx, finish);
             } else {
-                spawn_reply(head, tok, n_ctx, prompt, conv, stop, tx, finish);
+                spawn_reply(head, tok, n_ctx, prompt, conv, stop, sampling, tx, finish);
             }
         }
     }
@@ -1374,6 +1384,13 @@ async fn clear_group(State(shared): State<Shared>, Extension(caller): Extension<
     Ok(Json(json!({ "ok": true })))
 }
 
+/// A person's thinking switch, for models whose template can skip thinking: Some(false) when they
+/// turned it off; None otherwise (the template's own default).
+fn thinking_for(shared: &Shared, person: &str, tok: &Tokenizer) -> Option<bool> {
+    let off = shared.lock().unwrap().auth.profile.person(person).and_then(|p| p.thinking) == Some(false);
+    (off && clamor_engine_ggml::template_can_skip_thinking(tok)).then_some(false)
+}
+
 /// Stop the reply being written in a conversation (what is written so far is kept).
 async fn stop_chat(State(shared): State<Shared>, Extension(caller): Extension<Caller>, Path(id): Path<String>) -> ApiResult {
     let sw = shared.lock().unwrap();
@@ -1396,12 +1413,19 @@ struct PrefsReq {
     /// The tool servers this person's chats may use.
     #[serde(default)]
     mcp: Option<Vec<String>>,
+    #[serde(default)]
+    answer_style: Option<String>,
+    #[serde(default)]
+    thinking: Option<bool>,
 }
 
 /// The caller's own preferences (each one only when given).
 async fn set_prefs(State(shared): State<Shared>, Extension(caller): Extension<Caller>, Json(req): Json<PrefsReq>) -> ApiResult {
     if req.reply_style.as_deref().is_some_and(|s| !matches!(s, "stream" | "whole")) {
         return Err((StatusCode::BAD_REQUEST, "reply_style is stream or whole".into()));
+    }
+    if req.answer_style.as_deref().is_some_and(|s| !matches!(s, "precise" | "balanced" | "creative")) {
+        return Err((StatusCode::BAD_REQUEST, "answer_style is precise, balanced or creative".into()));
     }
     let mut sw = shared.lock().unwrap();
     if let Some(ids) = &req.mcp {
@@ -1420,6 +1444,12 @@ async fn set_prefs(State(shared): State<Shared>, Extension(caller): Extension<Ca
     }
     if let Some(ids) = req.mcp {
         p.mcp = ids;
+    }
+    if let Some(s) = req.answer_style {
+        p.answer_style = Some(s);
+    }
+    if let Some(t) = req.thinking {
+        p.thinking = Some(t);
     }
     auth.save();
     Ok(Json(json!({ "ok": true })))

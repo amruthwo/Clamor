@@ -18,17 +18,38 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// How the tail picks the next token. `temperature == 0` is greedy (argmax).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Sampling {
     pub temperature: f32,
     /// Keep only the k most likely tokens before sampling. 0 means no limit.
     pub top_k: u32,
     /// Base seed; each request's generator is seeded from this and its id, so runs repeat.
     pub seed: u64,
+    /// Keep the most likely tokens whose probabilities add up to this (nucleus). 0 or 1: all.
+    pub top_p: f32,
+    /// Subtracted from a token's score once it has been written (OpenAI's presence penalty):
+    /// fewer repeats, e.g. a thinking model going round in circles.
+    pub presence_penalty: f32,
+    /// Subtracted once per time a token has been written (OpenAI's frequency penalty).
+    pub frequency_penalty: f32,
 }
 impl Default for Sampling {
     fn default() -> Self {
-        Self { temperature: 0.0, top_k: 0, seed: 0 }
+        Self { temperature: 0.0, top_k: 0, seed: 0, top_p: 0.0, presence_penalty: 0.0, frequency_penalty: 0.0 }
+    }
+}
+
+impl Sampling {
+    /// As a ring's request settings (`HeadHandle::submit_with`).
+    pub fn to_params(&self) -> bytes::Bytes {
+        serde_json::to_vec(self).unwrap_or_default().into()
+    }
+    pub fn from_params(b: &[u8]) -> Option<Sampling> {
+        serde_json::from_slice(b).ok()
+    }
+    fn penalised(&self) -> bool {
+        self.presence_penalty != 0.0 || self.frequency_penalty != 0.0
     }
 }
 
@@ -55,6 +76,10 @@ pub struct GgmlExecutor {
     eos: Vec<u32>,
     rng: HashMap<u64, u64>,
     live: Arc<AtomicUsize>,
+    /// Requests' own settings (sent ahead of their data); the stage's otherwise.
+    per_request: HashMap<u64, Sampling>,
+    /// For penalties: how often each token has been written in a request.
+    written: HashMap<u64, HashMap<u32, u32>>,
 }
 
 impl GgmlExecutor {
@@ -83,7 +108,7 @@ impl GgmlExecutor {
             }
         };
         let stage = LlamaStage::load(path, layers, opts.stage)?;
-        Ok(Self { stage, wire: opts.wire, sampling: opts.sampling, eos, rng: HashMap::new(), live: Arc::new(AtomicUsize::new(0)) })
+        Ok(Self { stage, wire: opts.wire, sampling: opts.sampling, eos, rng: HashMap::new(), live: Arc::new(AtomicUsize::new(0)), per_request: HashMap::new(), written: HashMap::new() })
     }
 
     pub fn stage(&self) -> &LlamaStage {
@@ -136,8 +161,31 @@ impl GgmlExecutor {
     }
 
     fn sample(&mut self, request: u64, logits: &[f32]) -> u32 {
+        let s = self.per_request.get(&request).copied().unwrap_or(self.sampling);
+        let id = self.pick(request, logits, s);
+        if s.penalised() {
+            *self.written.entry(request).or_default().entry(id).or_default() += 1;
+        }
+        id
+    }
+
+    fn pick(&mut self, request: u64, logits: &[f32], s: Sampling) -> u32 {
+        // Penalties: tokens already written score lower.
+        let penalised;
+        let logits = match self.written.get(&request).filter(|_| s.penalised()) {
+            Some(seen) => {
+                let mut l = logits.to_vec();
+                for (&t, &n) in seen {
+                    if let Some(v) = l.get_mut(t as usize) {
+                        *v -= s.presence_penalty + s.frequency_penalty * n as f32;
+                    }
+                }
+                penalised = l;
+                &penalised[..]
+            }
+            None => logits,
+        };
         let argmax = || logits.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &v)| if v > b.1 { (i, v) } else { b }).0 as u32;
-        let s = self.sampling;
         if s.temperature <= 0.0 {
             return argmax();
         }
@@ -147,7 +195,24 @@ impl GgmlExecutor {
             idx.truncate(s.top_k as usize);
         }
         let max = idx.iter().map(|&i| logits[i]).fold(f32::NEG_INFINITY, f32::max);
-        let w: Vec<f64> = idx.iter().map(|&i| (((logits[i] - max) / s.temperature) as f64).exp()).collect();
+        let mut w: Vec<f64> = idx.iter().map(|&i| (((logits[i] - max) / s.temperature) as f64).exp()).collect();
+        // Nucleus: the most likely tokens up to top_p of the probability.
+        if s.top_p > 0.0 && s.top_p < 1.0 {
+            let mut order: Vec<usize> = (0..idx.len()).collect();
+            order.sort_by(|&a, &b| w[b].total_cmp(&w[a]));
+            let sum: f64 = w.iter().sum();
+            let (mut acc, mut keep) = (0.0, 0);
+            for &k in &order {
+                acc += w[k] / sum;
+                keep += 1;
+                if acc >= s.top_p as f64 {
+                    break;
+                }
+            }
+            let kept: Vec<usize> = order[..keep].to_vec();
+            idx = kept.iter().map(|&k| idx[k]).collect();
+            w = kept.iter().map(|&k| w[k]).collect();
+        }
         let total: f64 = w.iter().sum();
         let state = self.rng.entry(request).or_insert_with(|| splitmix(s.seed ^ request.wrapping_mul(0x9E37_79B9_7F4A_7C15)) | 1);
         *state = xorshift(*state);
@@ -199,7 +264,15 @@ impl StageExecutor for GgmlExecutor {
     fn release(&mut self, request: u64) {
         self.stage.release(request);
         self.rng.remove(&request);
+        self.per_request.remove(&request);
+        self.written.remove(&request);
         self.update_live();
+    }
+
+    fn set_params(&mut self, request: u64, params: &[u8]) {
+        if let Some(s) = Sampling::from_params(params) {
+            self.per_request.insert(request, s);
+        }
     }
 }
 
@@ -235,6 +308,9 @@ impl StageExecutor for SharedExecutor {
     }
     fn release(&mut self, request: u64) {
         self.0.lock().unwrap().release(request)
+    }
+    fn set_params(&mut self, request: u64, params: &[u8]) {
+        self.0.lock().unwrap().set_params(request, params)
     }
 }
 

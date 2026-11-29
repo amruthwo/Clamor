@@ -77,6 +77,9 @@ pub struct Pipeline {
     /// The model as the planner sees it (to ask "what if a device left").
     #[serde(skip)]
     pub spec: Option<plan::ModelSpec>,
+    /// Every stage's device understands a request's own settings (Kind::Params frames); else
+    /// requests use the pipeline's (older devices would reject the frame and break the ring).
+    pub request_settings: bool,
 }
 
 /// A private chat's ring: its ends on the asker's device, its middle on this pipeline's stages.
@@ -521,6 +524,7 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
             rings: Vec::new(),
             model_id: Some(info.id.clone()),
             spec: Some(model_spec(&req.model, info.size, &hp)),
+            request_settings: layout.iter().all(|(n, _, _)| *n == sw.coordinator || sw.nodes.get(n).is_some_and(|e| e.build.as_ref().is_some_and(|b| b.features.iter().any(|f| f == "params")))),
         });
         (epoch, assigns, senders)
     };
@@ -702,7 +706,7 @@ mod tests {
     #[test]
     fn failure_blames_the_cause_not_the_knock_on_effects() {
         let st = |n: &str| PipeStage { node: id(n), layer_start: 0, layer_end: 0, addr: String::new(), status: StageStatus::Loading, need_bytes: 0, device: None };
-        let mut p = Pipeline { model: "m".into(), epoch: 2, n_ctx: 8, n_layer: 4, act_dtype: ActDType::F16, stages: vec![st("c"), st("a"), st("b")], first_failure: None, failure_is_cause: false, tokenizer: None, tokenizer_note: None, head: None, local: None, local_exec: None, rings: Vec::new(), model_id: None, spec: None };
+        let mut p = Pipeline { model: "m".into(), epoch: 2, n_ctx: 8, n_layer: 4, act_dtype: ActDType::F16, stages: vec![st("c"), st("a"), st("b")], first_failure: None, failure_is_cause: false, tokenizer: None, tokenizer_note: None, head: None, local: None, local_exec: None, rings: Vec::new(), model_id: None, spec: None, request_settings: false };
         p.mark_failed(2, 0, None, "ring broken: tail link closed".into(), false);
         p.mark_failed(2, 1, Some(&id("a")), "upstream link closed".into(), false);
         assert_eq!(p.failure().as_deref(), Some("stage 0 (c): ring broken: tail link closed"), "only knock-on effects so far: the first");

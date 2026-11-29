@@ -89,6 +89,35 @@ pub struct StageStats {
     pub bytes_out: AtomicU64,
     pub compute_ns: AtomicU64,
     pub dropped_stale: AtomicU64,
+    /// Both ring links are up (a one-stage ring has none: linked from the start).
+    pub linked: std::sync::atomic::AtomicBool,
+    /// Wakes `wait_linked`.
+    pub linked_notify: tokio::sync::Notify,
+    /// Why the last try to reach the downstream stage failed (while it is not linked yet).
+    pub link_error: std::sync::Mutex<Option<String>>,
+}
+
+impl StageStats {
+    pub fn is_linked(&self) -> bool {
+        self.linked.load(Relaxed)
+    }
+
+    /// Wait until both links are up.
+    pub async fn wait_linked(&self) {
+        loop {
+            let n = self.linked_notify.notified();
+            if self.is_linked() {
+                return;
+            }
+            n.await;
+        }
+    }
+
+    fn set_linked(&self) {
+        self.linked.store(true, Relaxed);
+        *self.link_error.lock().unwrap() = None;
+        self.linked_notify.notify_waiters();
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,13 +199,28 @@ pub fn run_stage<E: StageExecutor>(cfg: StageConfig, listener: TcpListener, exec
 
 async fn stage_main<E: StageExecutor>(cfg: StageConfig, listener: TcpListener, exec: E, role: Role, stats: Arc<StageStats>, cmd_rx: Option<mpsc::UnboundedReceiver<HeadCmd>>) -> Result<()> {
     let (up, down) = if role == Role::Solo {
+        stats.set_linked();
         (None, None)
     } else {
         let params = LinkParams { epoch: cfg.epoch, session: cfg.session, stage: cfg.stage_index, window: cfg.window };
         let addr = cfg.downstream.ok_or_else(|| anyhow!("stage {} has no downstream address", cfg.stage_index))?;
         // Accept and connect concurrently: every stage does both, so a sequential order would deadlock.
         let tls = cfg.tls.as_deref();
-        let (up, down) = tokio::try_join!(Link::accept(&listener, params, tls), Link::connect(addr, params, cfg.connect_timeout, tls))?;
+        // The downstream stage may still be downloading or loading its layers: keep trying (in
+        // short rounds, noting why each failed) until `connect_timeout`.
+        let connect = async {
+            let deadline = Instant::now() + cfg.connect_timeout;
+            loop {
+                let round = deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(2));
+                match Link::connect(addr, params, round, tls).await {
+                    Ok(l) => return Ok(l),
+                    Err(e) if Instant::now() >= deadline => return Err(e),
+                    Err(e) => *stats.link_error.lock().unwrap() = Some(e.to_string()),
+                }
+            }
+        };
+        let (up, down) = tokio::try_join!(Link::accept(&listener, params, tls), connect)?;
+        stats.set_linked();
         (Some(up), Some(down))
     };
     match role {

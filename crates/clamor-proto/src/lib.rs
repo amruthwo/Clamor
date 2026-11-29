@@ -546,6 +546,10 @@ pub enum Message {
         epoch: u32,
         stage_index: u32,
         load_ms: u64,
+        /// Sent twice by devices with the "ringwait" feature: once loaded (false), then once its
+        /// ring links are up (true). Older devices send it once, when loaded.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        linked: bool,
     },
     /// A stage could not load, or stopped. That epoch's pipeline cannot run any more.
     ShardFailed {

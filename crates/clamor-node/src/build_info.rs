@@ -5,7 +5,9 @@ pub use clamor_proto::BuildInfo;
 /// Messages this build understands beyond its protocol version (see `BuildInfo::features`).
 /// What this build understands, for the coordinator to decide what to send: "handover" (copying a
 /// leaving device's models), "params" (a request's own settings travelling the ring).
-pub const FEATURES: &[&str] = &["handover", "params"];
+/// "ringwait": reports when its ring links are up (ShardReady.linked), so a slow neighbour does not
+/// fail the pipeline.
+pub const FEATURES: &[&str] = &["handover", "params", "ringwait"];
 
 pub fn current() -> BuildInfo {
     BuildInfo {

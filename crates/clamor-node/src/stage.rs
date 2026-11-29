@@ -140,6 +140,8 @@ pub struct Started {
     /// Ends when the stage stops; `Err` says why.
     pub task: JoinHandle<Result<()>>,
     pub load_ms: u64,
+    /// Whether its ring links are up, and why the last try to reach the next stage failed.
+    pub stats: std::sync::Arc<clamor_transport::stage::StageStats>,
 }
 
 /// Load this stage's layers, bind its data port and join the ring. Returns once loaded; the
@@ -221,6 +223,10 @@ pub async fn start(cfg: &EngineConfig, a: &Assignment, progress: impl FnMut(u64,
         eos: None,
     };
     let (layers, p) = (a.layer_start..a.layer_end, path.display().to_string());
+    // Test hook: a slow download or load (a phone fetching gigabytes over Wi-Fi).
+    if let Some(secs) = std::env::var("CLAMOR_TEST_LOAD_DELAY_SECS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+    }
     let t0 = Instant::now();
     let cfg2 = cfg.clone();
     // Looking up the device starts every compiled-in GPU backend, which can be slow (Metal
@@ -257,7 +263,9 @@ pub async fn start(cfg: &EngineConfig, a: &Assignment, progress: impl FnMut(u64,
     .with_context(|| format!("loading layers {}..{} of {}", a.layer_start, a.layer_end, a.model))?;
     let load_ms = t0.elapsed().as_millis() as u64;
 
-    let listener = TcpListener::bind(("0.0.0.0", a.listen_port)).await.with_context(|| format!("binding data port {}", a.listen_port))?;
+    // Test hook: listen somewhere else, so the previous stage cannot reach this one (a firewall).
+    let port = a.listen_port + std::env::var("CLAMOR_TEST_LISTEN_OFFSET").ok().and_then(|v| v.parse::<u16>().ok()).unwrap_or(0);
+    let listener = TcpListener::bind(("0.0.0.0", port)).await.with_context(|| format!("binding data port {port}"))?;
     let downstream = if a.stage_count == 1 {
         None
     } else {
@@ -270,14 +278,19 @@ pub async fn start(cfg: &EngineConfig, a: &Assignment, progress: impl FnMut(u64,
         session: a.session,
         downstream,
         window: a.max_requests.unwrap_or(8).clamp(1, 64),
-        // Neighbours may still be loading their layers.
-        connect_timeout: Duration::from_secs(300),
+        // Neighbours may still be downloading and loading their layers, which can take a long
+        // time on a slow network: keep trying. Stopping the model ends the wait, and the
+        // coordinator gives up (RING_CONNECT_GRACE) once every stage has loaded.
+        connect_timeout: RING_CONNECT_PATIENCE,
         stall_timeout: clamor_transport::stage::DEFAULT_STALL_TIMEOUT,
         tls: link_tls(cfg, a)?,
     };
     let h = run_stage(stage_cfg, listener, exec.clone());
-    Ok(Started { head: h.head, exec, abort: h.task.abort_handle(), task: h.task, load_ms })
+    Ok(Started { head: h.head, exec, abort: h.task.abort_handle(), task: h.task, load_ms, stats: h.stats })
 }
+
+/// How long a loaded stage keeps trying to reach the next one.
+pub const RING_CONNECT_PATIENCE: Duration = Duration::from_secs(12 * 3600);
 
 /// A stage's engine on its own thread, named `clamor-compute`. Loading and every forward pass
 /// run there, so only this thread (and ggml's workers, which it creates) runs at low priority;
@@ -449,6 +462,15 @@ pub async fn start_part(cfg: &EngineConfig, exec: &ComputeThread, r: RingPart) -
 
 #[cfg(test)]
 mod tests {
+    /// Regression (S24, 2.7 GB over Wi-Fi): a loaded stage used to stop trying to reach its
+    /// neighbour after 5 minutes. A download of a big model's part can take far longer; the
+    /// coordinator's own clock (after every stage has loaded) is what ends a hopeless wait.
+    #[test]
+    fn stages_wait_for_slow_neighbours_for_hours() {
+        assert!(super::RING_CONNECT_PATIENCE >= std::time::Duration::from_secs(6 * 3600));
+        assert!(crate::pipeline::RING_CONNECT_GRACE <= std::time::Duration::from_secs(300));
+    }
+
     use super::*;
 
     #[test]

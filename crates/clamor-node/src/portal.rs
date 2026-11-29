@@ -826,6 +826,7 @@ fn loading_message(sw: &crate::coordinator::Swarm, p: &crate::pipeline::Pipeline
             )),
             StageStatus::Fetching { .. } => parts.push(format!("{} is downloading its part", name(&s.node))),
             StageStatus::Loading => parts.push(format!("{} is loading its part", name(&s.node))),
+            StageStatus::Connecting { .. } => parts.push(format!("{} is connecting to the others", name(&s.node))),
             _ => {}
         }
     }

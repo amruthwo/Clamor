@@ -17,6 +17,8 @@ use tokio::time::{interval, sleep, timeout};
 /// Progress of this node's pipeline stage, reported back into the session loop.
 enum StageEvent {
     Loaded { model: String, epoch: u32, stage_index: u32, load_ms: u64, abort: AbortHandle, exec: stage::ComputeThread },
+    /// Its ring links are up.
+    Linked { model: String, epoch: u32, stage_index: u32, load_ms: u64 },
     Failed { model: String, epoch: u32, stage_index: u32, error: String, stopped: bool },
     /// Fetching the stage's slice from another node.
     Progress { epoch: u32, stage_index: u32, done: u64, total: u64 },
@@ -58,7 +60,15 @@ fn spawn_stage(engine: EngineConfig, a: Assignment, tx: UnboundedSender<StageEve
         match stage::start(&engine, &a, progress).await {
             Ok(s) => {
                 let _ = tx.send(StageEvent::Loaded { model: model.clone(), epoch, stage_index, load_ms: s.load_ms, abort: s.abort.clone(), exec: s.exec.clone() });
-                let error = match s.task.await {
+                let (ltx, stats, load_ms) = (tx.clone(), s.stats.clone(), s.load_ms);
+                let lmodel = model.clone();
+                let linked = tokio::spawn(async move {
+                    stats.wait_linked().await;
+                    let _ = ltx.send(StageEvent::Linked { model: lmodel, epoch, stage_index, load_ms });
+                });
+                let finished = s.task.await;
+                linked.abort();
+                let error = match finished {
                     Ok(Ok(())) => "stage stopped".to_string(),
                     Ok(Err(e)) => format!("{e:#}"),
                     Err(e) if e.is_cancelled() => return, // released on purpose
@@ -330,9 +340,15 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
                         slot.loading = None;
                         slot.running = Some(abort);
                         slot.exec = Some(exec);
-                        write_msg(&mut wr, &Message::ShardReady { model, epoch, stage_index, load_ms }).await?;
+                        write_msg(&mut wr, &Message::ShardReady { model, epoch, stage_index, load_ms, linked: false }).await?;
                     } else {
                         abort.abort(); // superseded or released while loading
+                    }
+                }
+                StageEvent::Linked { model, epoch, stage_index, load_ms } => {
+                    if slot.epoch == Some(epoch) {
+                        println!("stage {stage_index} of {model} connected to its neighbours");
+                        write_msg(&mut wr, &Message::ShardReady { model, epoch, stage_index, load_ms, linked: true }).await?;
                     }
                 }
                 StageEvent::Failed { model, epoch, stage_index, error, stopped } => {

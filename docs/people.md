@@ -32,9 +32,19 @@ could read the files. For chats that even the owner cannot read, use a [private
 chat](private-chats.md) from the app on your own device.
 
 **Documents:** press **+** in the message box (or drop files onto the chat, on a computer) to add
-text files, Markdown, code, CSV or JSON (up to 512 KB each). The model reads them with your
-message; the chat shows them as a chip. In a private chat they stay on your device. PDFs are not
-supported yet: paste their text instead.
+files. The model reads their text with your message; the chat shows each as a chip.
+
+- Text files, Markdown, code, CSV and JSON (up to 512 KB each).
+- Word (.docx), LibreOffice (.odt, .ods, .odp), Excel (.xlsx), PowerPoint (.pptx), EPUB books, web
+  pages (.html), RTF and PDF (up to 20 MB each). Clamor reads out their text: paragraphs, tables
+  as rows, spreadsheet sheets as comma-separated rows (up to 2,000 per sheet), slides numbered.
+  Only the text goes into the chat, up to 512 KB of it.
+- A scanned PDF is pictures of pages, with no text to read; images are not supported yet (they
+  need a model that can see).
+- In the app, your own device reads the files; in a private chat they never leave it. In a
+  browser, the coordinator reads them.
+- A long document fills the model's context quickly: a model started with a longer context
+  (Models) can take more of it.
 
 Replies appear **as the model writes them**. If you prefer to read a reply only once it is
 finished, choose **All at once** in **Settings → Preferences**; you then see how far it has got ("Writing… 120 words so far"). Either way, **Stop**

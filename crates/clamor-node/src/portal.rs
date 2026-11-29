@@ -48,6 +48,8 @@ pub async fn serve(bind: String, tls_bind: String, shared: Shared) -> anyhow::Re
         .route("/api/me/leave", post(leave))
         .route("/api/handovers", get(handovers))
         .route("/api/swarm/map", get(swarm_map))
+        // Text out of attached documents (files up to 20 MB: above the default 2 MB body limit).
+        .route("/api/extract", post(crate::extract::handler).layer(axum::extract::DefaultBodyLimit::max(crate::extract::MAX_FILE + (1 << 20))))
         .route("/api/nodes/{id}/impact", get(device_impact))
         .route("/api/invite", post(invite))
         .route("/api/connect", get(connect_info))

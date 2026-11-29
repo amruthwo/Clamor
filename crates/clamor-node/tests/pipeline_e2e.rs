@@ -894,6 +894,17 @@ fn people_roles_and_signing_in() {
     assert_eq!(http(dash, "DELETE", &format!("/api/chats/{chat2}"), None).0, 200);
     assert_eq!(http(dash, "GET", &format!("/api/chats/{chat2}"), None).0, 404, "gone");
     assert_eq!(http(dash, "DELETE", "/api/chats/group", None).0, 400);
+    // Documents: a Word file's text, read by the member's own device (its dashboard proxy) and by
+    // the coordinator; files Clamor cannot read are refused with a reason.
+    let docx = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/trip.docx")).unwrap();
+    for (port, who) in [(dash, "member device"), (portal, "coordinator")] {
+        let (st, body) = http_bytes(port, "/api/extract?name=trip.docx", &docx);
+        assert_eq!(st, 200, "{who}: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert!(v["text"].as_str().unwrap().contains("Friday | Café Mõtte, Tallinn"), "{who}: {v}");
+    }
+    let (st, why) = http_bytes(dash, "/api/extract?name=photo.jpg", b"\xff\xd8");
+    assert_eq!(st, 400, "{why}");
     // A new topic (anyone), clearing the group chat (admins only).
     assert_eq!(http(dash, "POST", "/api/chats/group/topic", None).0, 200);
     let group = http(dash, "GET", "/api/chats/group", None).1;
@@ -1164,6 +1175,19 @@ fn a_device_leaves_from_its_own_app() {
     assert!(!exits(&mut again, Duration::from_secs(20)));
     assert!(again.log().contains("not approved"), "{}", again.log());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// POST raw bytes (a file), returning status and body text.
+fn http_bytes(port: u16, path: &str, body: &[u8]) -> (u16, String) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    write!(s, "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+    s.write_all(body).unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).unwrap();
+    let out = String::from_utf8_lossy(&out).into_owned();
+    let status: u16 = out.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    (status, out.split_once("\r\n\r\n").map(|(_, p)| p.to_string()).unwrap_or_default())
 }
 
 /// `http`, with an `Authorization: Bearer` key.

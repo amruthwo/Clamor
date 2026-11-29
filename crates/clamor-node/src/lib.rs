@@ -11,6 +11,7 @@ mod dashproxy;
 mod discovery;
 mod generate;
 pub mod online;
+pub mod extract;
 mod gpu;
 mod member;
 mod neighbour;

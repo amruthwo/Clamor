@@ -5,6 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Clamor</title>
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="apple-mobile-web-app-title" content="Clamor">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
 <style>
 /* Clamor's UI follows Material 3 (m3.material.io). Colours: primary seeded from the icon's coral
    (#fd5453), neutral grey surfaces. The role names below are M3's, so components map 1:1 to the
@@ -483,6 +488,7 @@ pre.log { margin:0; padding:12px 14px; border-radius:12px; background:var(--surf
           <button class="item st" id="signout" hidden onclick="signOut()"><svg class="i lead-icon"><use href="#i-logout"/></svg><div class="text"><span class="h">Sign out</span><span class="s">Of this browser</span></div></button>
         </div></div>
         <div><div class="section-title">Connect apps</div><div class="list">
+          <button class="item st" onclick="connectSheet()"><svg class="i lead-icon"><use href="#i-qr_code_2"/></svg><div class="text"><span class="h">Open on another device</span><span class="s">A phone or computer's browser on this network: scan or type the address</span></div><svg class="i trail"><use href="#i-chevron_right"/></svg></button>
           <button class="item st" onclick="apiSheet()"><svg class="i lead-icon"><use href="#i-key"/></svg><div class="text"><span class="h">API keys</span><span class="s">Let coding assistants and chat apps use your swarm (OpenAI-compatible)</span></div><svg class="i trail"><use href="#i-chevron_right"/></svg></button>
         </div></div>
         <div id="app-wrap" hidden><div class="section-title">This app</div><div class="list" id="app-list"></div></div>
@@ -911,10 +917,31 @@ window.startModel = name => act(() => api('/api/pipeline', 'POST', { model: name
 window.stopModel = async () => { if (await confirmDialog('Stop the model?', 'Chats wait until a model runs again.', 'Stop')) act(() => api('/api/pipeline', 'DELETE'), 'Stopped'); };
 
 // ------------------------------------------------------------------ Coord. screen
+// Where to open this swarm from another device (coordinator's address, QR).
+let connect = null;
+async function loadConnect() { try { connect = await api('/api/connect'); } catch {} }
+window.connectSheet = async () => {
+  await loadConnect();
+  if (!connect?.url) { snack('This swarm\'s coordinator is not reachable from the network (it listens on this computer only)'); return; }
+  overlay(`<h2>Open on another device</h2><div class="body">
+    <p class="body-m" style="margin:0">On a phone or computer on the same Wi-Fi, scan this with the camera, or type the address into its browser.</p>
+    <div class="center" style="margin:12px 0"><div class="qr-box" style="display:inline-block;background:#fff;padding:8px;border-radius:12px;line-height:0">${connect.qr_svg || ''}</div></div>
+    <div class="code-big" style="font-size:20px;letter-spacing:0;user-select:all">${esc(connect.url)}</div>
+    <ol class="body-m" style="margin:12px 0 0;padding-left:20px;display:grid;gap:6px">
+      <li>The browser shows a six-digit code.</li>
+      <li>Here (or on any of your devices) Clamor asks <b>"You're signing in to ${esc(connect.swarm)}. Does … match?"</b>: press <b>Approve</b>.</li>
+      <li>Or sign in there with your name and PIN (set one in <b>Settings → Preferences</b>).</li>
+    </ol>
+    ${connect.secure_url ? `<p class="body-s muted" style="margin:12px 0 0">Encrypted: <span style="user-select:all">${esc(connect.secure_url)}</span> (the browser warns about the certificate once: Clamor makes its own).</p>` : ''}
+    </div><div class="acts"><button class="btn text st" onclick="copyText(${js(connect.url)})">Copy address</button><button class="btn filled st" onclick="closeOverlay()">Done</button></div>`);
+};
+
 function renderCoord() {
+  if (!connect) loadConnect().then(() => connect && renderCoord());
   const coord = roster.nodes.find(n => n.is_coordinator);
   $('coord-hero').innerHTML = `<div class="row" style="gap:16px;flex-wrap:nowrap"><div class="tile-icon big pri">${ic('crab-fill', 's32')}</div><div style="flex:1;min-width:0"><div class="title-m">${esc(o.swarm)}</div><div class="body-s muted">Coordinated by ${esc(coord ? dn(coord.id) : '?')} · you are ${me.role === 'owner' ? 'the owner' : 'an admin'}</div></div></div>
-    <div class="row" style="margin-top:16px"><span class="badge ok">${ic('lock', 's16')}Encrypted</span>${coord?.build ? `<span class="badge neutral">Clamor ${esc(coord.build.version)}</span>` : ''}<span class="badge neutral">${plural(roster.nodes.length, 'device')}</span><span class="badge neutral">${plural(people.length, 'person', 'people')}</span></div>`;
+    <div class="row" style="margin-top:16px"><span class="badge ok">${ic('lock', 's16')}Encrypted</span>${coord?.build ? `<span class="badge neutral">Clamor ${esc(coord.build.version)}</span>` : ''}<span class="badge neutral">${plural(roster.nodes.length, 'device')}</span><span class="badge neutral">${plural(people.length, 'person', 'people')}</span>${connect?.address ? `<span class="badge neutral" title="The coordinator's address on this network">${ic('lan', 's16')}${esc(connect.address)}</span>` : ''}</div>
+    <button class="btn tonal st" style="margin-top:12px" onclick="connectSheet()">${ic('qr_code_2')}Open on another device</button>`;
   $('coord-name').textContent = o.swarm;
   $('needs').innerHTML = joins.map(j => `<div class="card" style="display:grid;gap:12px"><div class="row" style="gap:16px;flex-wrap:nowrap"><div class="tile-icon">${ic('how_to_reg')}</div><div style="flex:1;min-width:0"><div class="title-s">${esc(j.device)} asks to join${j.person_name !== j.device ? ' as ' + esc(j.person_name) : ''}</div><div class="body-s muted">From ${esc(j.from)}. Approve only if its screen shows this code:</div></div></div>
       <div class="check-code">${esc(j.code)}</div><div class="row" style="justify-content:flex-end"><button class="btn text st" onclick='decideJoin(${js(j.id)}, "decline")'>Decline</button><button class="btn filled st" onclick='decideJoin(${js(j.id)}, "approve")'>Approve</button></div></div>`).join('');
@@ -1435,8 +1462,11 @@ function renderBanners() {
     const from = s.local ? 'this computer' : s.device ? dn(s.device) : s.from;
     return `<div class="banner" style="margin:8px 0">${ic('login')}<div class="text"><b>You're signing in to ${esc(me.swarm || 'Clamor')}.</b><br>Does <b style="white-space:nowrap">${esc(s.code)}</b> match the code on the screen you're signing in on?<div style="font-size:13px;opacity:.8;margin-top:2px">From ${esc(from)}. Not you? Reject it.</div></div><div class="row" style="gap:8px;margin-left:auto"><button class="btn text st" onclick='act(() => api("/api/login/decline", "POST", { code: ${js(s.code)} }), "Rejected")'>Reject</button><button class="btn filled st" onclick='act(() => api("/api/login/approve", "POST", { code: ${js(s.code)} }), "Approved: you're signed in there")'>Approve</button></div></div>`;
   }).join('');
-  $('banners-chat').innerHTML = html; $('banners-swarm').innerHTML = html + handoverBanners();
-  if ($('banners-coord')) $('banners-coord').innerHTML = handoverBanners();
+  // Only when something changed: redrawing a button between press and release loses the click
+  // (Approve could not be pressed while the page refreshed every couple of seconds).
+  const put = (el, h) => { if (el && el.dataset.h !== h) { el.innerHTML = h; el.dataset.h = h; } };
+  put($('banners-chat'), html); put($('banners-swarm'), html + handoverBanners());
+  put($('banners-coord'), handoverBanners());
   $('coord-dot').hidden = !joins.length;
 }
 
@@ -1447,11 +1477,20 @@ async function checkMe() {
   if (r.status === 401) {
     me = null;
     $('app').hidden = true; $('signin').hidden = false;
-    if (!signin) { signin = await api('/api/login/start', 'POST'); $('si-code').textContent = signin.code; }
+    if (!signin) {
+      // A reload keeps this browser's request (and its code) while it is still waiting.
+      let kept = null;
+      try { kept = JSON.parse(sessionStorage.getItem('clamor-signin') || 'null'); } catch {}
+      if (kept && (await fetch('/api/login/poll?id=' + kept.id)).status === 200) signin = kept;
+      else signin = await api('/api/login/start', 'POST', kept ? { replaces: kept.id } : {});
+      try { sessionStorage.setItem('clamor-signin', JSON.stringify(signin)); } catch {}
+      $('si-code').textContent = signin.code;
+    }
     const p = await fetch('/api/login/poll?id=' + signin.id);
-    if (p.status === 410) { signin = null; $('si-status').textContent = 'That code expired; here is a new one.'; }
-    else if (p.status === 403) { signin = null; $('si-status').textContent = 'That sign-in was rejected on another device. Here is a new code.'; }
-    else if ((await p.json()).approved) { signin = null; location.reload(); }
+    const forget = () => { signin = null; try { sessionStorage.removeItem('clamor-signin'); } catch {} };
+    if (p.status === 410) { forget(); $('si-status').textContent = 'That code expired; here is a new one.'; }
+    else if (p.status === 403) { forget(); $('si-status').textContent = 'That sign-in was rejected on another device. Here is a new code.'; }
+    else if ((await p.json()).approved) { forget(); location.reload(); }
     return false;
   }
   me = await r.json();
@@ -1461,8 +1500,8 @@ async function checkMe() {
 }
 $('si-pin').onsubmit = async e => {
   e.preventDefault();
-  const r = await fetch('/api/login/pin', { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({ name: $('si-name').value, pin: $('si-pinval').value }) });
-  if (r.ok) location.reload(); else $('si-err').textContent = await r.text();
+  const r = await fetch('/api/login/pin', { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({ name: $('si-name').value, pin: $('si-pinval').value, signin: signin?.id }) });
+  if (r.ok) { try { sessionStorage.removeItem('clamor-signin'); } catch {} location.reload(); } else $('si-err').textContent = await r.text();
 };
 let busy = false, lastPlan = 0, knownNodes = null;
 async function refresh() {

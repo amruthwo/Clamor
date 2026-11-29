@@ -884,6 +884,13 @@ fn people_roles_and_signing_in() {
     assert_eq!(http(dash, "DELETE", &format!("/api/chats/{chat2}"), None).0, 200);
     assert_eq!(http(dash, "GET", &format!("/api/chats/{chat2}"), None).0, 404, "gone");
     assert_eq!(http(dash, "DELETE", "/api/chats/group", None).0, 400);
+    // A new topic (anyone), clearing the group chat (admins only).
+    assert_eq!(http(dash, "POST", "/api/chats/group/topic", None).0, 200);
+    let group = http(dash, "GET", "/api/chats/group", None).1;
+    assert_eq!(group["messages"].as_array().unwrap().last().unwrap()["role"], "topic", "{group}");
+    assert_eq!(http(dash, "POST", "/api/chats/group/clear", None).0, 403, "a member cannot clear the group chat");
+    assert_eq!(http(portal, "POST", "/api/chats/group/clear", None).0, 200, "the owner can");
+    assert!(http(dash, "GET", "/api/chats/group", None).1["messages"].as_array().unwrap().is_empty());
 
     // The owner (the coordinator machine) sees both, and makes Bea an admin.
     let (_, ppl) = http(portal, "GET", "/api/people", None);

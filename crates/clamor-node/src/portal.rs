@@ -77,6 +77,8 @@ pub async fn serve(bind: String, tls_bind: String, shared: Shared) -> anyhow::Re
         .route("/api/chats/{id}", get(get_chat).delete(delete_chat))
         .route("/api/chats/{id}/messages", post(send_chat))
         .route("/api/chats/{id}/stop", post(stop_chat))
+        .route("/api/chats/{id}/topic", post(new_topic))
+        .route("/api/chats/group/clear", post(clear_group))
         .route("/api/me/prefs", post(set_prefs))
         .route("/api/joins/{id}/{decision}", post(decide_join))
         .layer(axum::middleware::from_fn_with_state(shared.clone(), crate::access::layer))
@@ -1248,6 +1250,35 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
         }
     }
     Ok(progress_body(rx))
+}
+
+/// Start a new topic: a line in the conversation after which the model starts fresh. Anyone who
+/// can open the conversation may (not while a reply is being written).
+async fn new_topic(State(shared): State<Shared>, Extension(caller): Extension<Caller>, Path(id): Path<String>) -> ApiResult {
+    let mut sw = shared.lock().unwrap();
+    open_chat(&sw, &id, &caller)?;
+    if sw.generating.contains_key(&id) {
+        return Err((StatusCode::CONFLICT, "the model is still answering: stop it or wait".into()));
+    }
+    let last_is_topic = sw.chats.get(&id).and_then(|c| c.messages.last()).is_some_and(|m| m.role == crate::chats::TOPIC);
+    if !last_is_topic {
+        sw.chats.append(&id, crate::chats::ChatMsg { role: crate::chats::TOPIC.into(), by: Some(caller.name.clone()), at: unix_now(), ..Default::default() });
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Clear the group conversation for everyone (admins).
+async fn clear_group(State(shared): State<Shared>, Extension(caller): Extension<Caller>) -> ApiResult {
+    if caller.role < Role::Admin {
+        return Err((StatusCode::FORBIDDEN, "only an admin can clear the group chat".into()));
+    }
+    let mut sw = shared.lock().unwrap();
+    if sw.generating.contains_key(crate::chats::GROUP) {
+        return Err((StatusCode::CONFLICT, "the model is still answering: stop it or wait".into()));
+    }
+    sw.chats.clear(crate::chats::GROUP);
+    println!("{} cleared the group chat", caller.name);
+    Ok(Json(json!({ "ok": true })))
 }
 
 /// Stop the reply being written in a conversation (what is written so far is kept).

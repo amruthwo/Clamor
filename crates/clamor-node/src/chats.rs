@@ -119,6 +119,14 @@ impl Chats {
         self.save(id);
     }
 
+    /// Empty a conversation (the group's "Clear"): its messages go for everyone.
+    pub fn clear(&mut self, id: &str) {
+        if let Some(c) = self.convs.get_mut(id) {
+            c.messages.clear();
+            self.save(id);
+        }
+    }
+
     pub fn delete(&mut self, id: &str) {
         if id != GROUP && self.convs.remove(id).is_some() {
             let _ = std::fs::remove_file(self.dir.join(format!("{id}.json")));
@@ -134,6 +142,9 @@ impl Chats {
     }
 }
 
+/// A "New topic" line's role: the model sees only what comes after the last one.
+pub const TOPIC: &str = "topic";
+
 /// What the model sees for a conversation: in the group, every message is prefixed with its
 /// author's name, and a short system message explains that.
 pub fn model_messages(c: &Conversation) -> Vec<clamor_engine_ggml::ChatMessage> {
@@ -141,7 +152,10 @@ pub fn model_messages(c: &Conversation) -> Vec<clamor_engine_ggml::ChatMessage> 
     if c.owner.is_none() {
         out.push(clamor_engine_ggml::ChatMessage { role: "system".into(), content: "You are Clamor, the assistant in a group chat. Each person's message starts with their name and a colon. Answer the latest message directly, without starting your reply with a name, a label or a colon.".into(), ..Default::default() });
     }
-    for m in c.messages.iter().filter(|m| m.error.is_none()) {
+    // A "New topic" line: the model starts fresh after the last one (earlier messages stay
+    // visible to people).
+    let from = c.messages.iter().rposition(|m| m.role == TOPIC).map_or(0, |i| i + 1);
+    for m in c.messages[from..].iter().filter(|m| m.error.is_none() && m.role != TOPIC) {
         let content = match (&m.by, c.owner.is_none(), m.role.as_str()) {
             (Some(by), true, "user") => format!("{by}: {}", m.content),
             (_, _, "assistant") => without_thinking(&m.content),
@@ -185,6 +199,27 @@ pub fn tidy_reply(c: &Conversation, reply: &str) -> String {
 mod tests {
     /// The model sees its earlier answers without their thinking, and a reply cut off while
     /// still thinking as no answer (not as the thoughts).
+    /// After a "New topic" line the model starts fresh; the messages before it stay (for
+    /// people), and clearing empties the conversation.
+    #[test]
+    fn a_new_topic_starts_the_model_fresh() {
+        let mut g = Conversation { id: GROUP.into(), title: "Group".into(), owner: None, messages: vec![], updated: 0 };
+        g.messages.push(msg("user", "Old question", Some("Ann")));
+        g.messages.push(msg("assistant", "Old answer", None));
+        g.messages.push(ChatMsg { role: TOPIC.into(), by: Some("Bo".into()), at: 2, ..Default::default() });
+        g.messages.push(msg("user", "New question", Some("Bo")));
+        let m = model_messages(&g);
+        assert_eq!(m.iter().map(|x| x.content.as_str()).collect::<Vec<_>>()[1..], ["Bo: New question"], "{m:?}");
+        assert_eq!(g.messages.len(), 4, "the old messages stay");
+        let dir = std::env::temp_dir().join(format!("clamor-chats-clear-{}", std::process::id()));
+        let mut c = Chats::load(&dir, "s");
+        c.append(GROUP, msg("user", "hi", Some("Ann")));
+        c.clear(GROUP);
+        assert!(c.get(GROUP).unwrap().messages.is_empty());
+        assert!(Chats::load(&dir, "s").get(GROUP).unwrap().messages.is_empty(), "cleared on disk too");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn earlier_replies_lose_their_thinking() {
         assert_eq!(without_thinking("<think>\nhmm, Rome.\n</think>\n\nRome."), "Rome.");

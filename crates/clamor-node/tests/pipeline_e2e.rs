@@ -1331,3 +1331,68 @@ fn a_leaving_device_hands_over_its_only_copy() {
     wait_for("a to list it", Duration::from_secs(20), &[&coord, &a], || roster()["nodes"].as_array().unwrap().iter().any(|n| n["id"] == "a" && n["models"].as_array().is_some_and(|m| m.iter().any(|x| x["name"] == "tiny.gguf"))));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A coordinator and one member for the ring-linking tests, the member started with `member_env`.
+/// Returns the processes and the portal port, once the member has finished the muster.
+fn ring_pair(tag: &str, member_env: &[(&str, &str)]) -> Option<(PathBuf, Proc, Proc, u16)> {
+    let dir = std::env::temp_dir().join(format!("clamor-node-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    python_fixture(&dir)?;
+    let models = dir.display().to_string();
+    let (ctrl, portal, data) = (free_port(), free_port(), free_port_run(2));
+    let (ctrl_s, portal_s, data_s) = (format!("127.0.0.1:{ctrl}"), format!("127.0.0.1:{portal}"), data.to_string());
+    // The ring gets 3 s to link once both stages have loaded (instead of 2 minutes).
+    let coord = spawn_env(&dir, "coordinator", &["coordinator", "--swarm", "t", "--passphrase", "tiny-test-words", "--id", "coord", "--bind", &ctrl_s, "--portal", &portal_s, "--models", &models, "--data-port", &data_s, "--quick-bench", "--no-update-check", "--config-dir", &cfg_dir(&dir, "coordinator"), "--participation", "full", "--allow-battery"], &[("CLAMOR_TEST_RING_GRACE_SECS", "3")]);
+    wait_for("the portal", Duration::from_secs(120), &[&coord], || TcpStream::connect(("127.0.0.1", portal)).is_ok());
+    let m = spawn_env(&dir, "member", &["join", &ctrl_s, "--passphrase", "tiny-test-words", "--id", "m", "--models", &models, "--no-update-check", "--config-dir", &cfg_dir(&dir, "member"), "--participation", "full", "--allow-battery"], member_env);
+    wait_for("the member's muster", Duration::from_secs(120), &[&coord, &m], || {
+        let (_, r) = http(portal, "GET", "/api/roster", None);
+        r["nodes"].as_array().is_some_and(|ns| ns.iter().any(|n| n["id"] == "m" && n["state"] == "ready"))
+    });
+    Some((dir, coord, m, portal))
+}
+
+/// Regression: a member that takes long to download and load its part (the S24 fetching 2.7 GB of
+/// Qwen3-4B over Wi-Fi) made stage 0 give up connecting after 5 minutes ("Connection refused (os
+/// error 111)"). Now the stages wait while a neighbour loads; the coordinator's clock (here 3 s)
+/// starts only once every stage has loaded. The member loads 8 s late: longer than that grace.
+#[test]
+fn a_slow_neighbour_does_not_fail_the_ring() {
+    let Some((_dir, coord, m, portal)) = ring_pair("slow", &[("CLAMOR_TEST_LOAD_DELAY_SECS", "8")]) else { return };
+    let (st, r) = http(portal, "POST", "/api/pipeline", Some(json!({ "model": "tiny.gguf", "ctx": 64, "stages": [{ "node": "coord", "layers": [0, 2] }, { "node": "m", "layers": [2, 4] }] })));
+    assert_eq!(st, 200, "{r}");
+    // Stage 0 loads at once and waits for its neighbour, connecting.
+    wait_for("stage 0 to wait for its neighbour", Duration::from_secs(60), &[&coord, &m], || {
+        let (_, r) = http(portal, "GET", "/api/pipeline", None);
+        assert!(r["failure"].is_null(), "{r}");
+        r["pipeline"]["stages"][0]["status"]["state"] == "connecting"
+    });
+    let (st, r) = http(portal, "POST", "/api/generate", Some(json!({ "tokens": PROMPT, "max_new": 2 })));
+    assert_ne!(st, 200, "not ready while a stage is still loading: {r}");
+    wait_for("the ring", Duration::from_secs(120), &[&coord, &m], || {
+        let (_, r) = http(portal, "GET", "/api/pipeline", None);
+        assert!(r["failure"].is_null(), "a slow neighbour failed the ring: {r}");
+        r["ready"] == true
+    });
+    let (st, r) = http(portal, "POST", "/api/generate", Some(json!({ "tokens": PROMPT, "max_new": 2 })));
+    assert_eq!((st, r["done"].as_str()), (200, Some("max_tokens")), "{r}");
+}
+
+/// A device the previous stage cannot reach (a firewall; here it listens on another port) fails
+/// the pipeline soon after every stage has loaded, naming the device and the likely cause, instead
+/// of waiting for ever.
+#[test]
+fn an_unreachable_device_is_named() {
+    let Some((_dir, coord, m, portal)) = ring_pair("unreachable", &[("CLAMOR_TEST_LISTEN_OFFSET", "700")]) else { return };
+    let (st, r) = http(portal, "POST", "/api/pipeline", Some(json!({ "model": "tiny.gguf", "ctx": 64, "stages": [{ "node": "coord", "layers": [0, 2] }, { "node": "m", "layers": [2, 4] }] })));
+    assert_eq!(st, 200, "{r}");
+    let mut failure = String::new();
+    wait_for("the pipeline to give up", Duration::from_secs(90), &[&coord, &m], || {
+        let (_, r) = http(portal, "GET", "/api/pipeline", None);
+        assert_ne!(r["ready"], true, "{r}");
+        failure = r["failure"].as_str().unwrap_or("").to_string();
+        !failure.is_empty()
+    });
+    assert!(failure.contains("stage 0 (coord)") && failure.contains("could not connect to m") && failure.contains("firewall") && failure.contains("refused"), "{failure}");
+}

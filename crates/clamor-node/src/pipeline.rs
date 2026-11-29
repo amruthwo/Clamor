@@ -2,6 +2,7 @@
 //! locally (so the API can submit prompts to the head), and track every stage until it is
 //! ready, fails, or is released.
 
+use std::time::Duration;
 use crate::coordinator::Shared;
 use crate::stage::{self, Assignment};
 use anyhow::{anyhow, bail, Result};
@@ -21,6 +22,8 @@ pub enum StageStatus {
     Loading,
     /// Downloading its layer slice from a node that has the model.
     Fetching { done_bytes: u64, total_bytes: u64 },
+    /// Loaded; waiting for its ring links (a neighbour may still be downloading or loading).
+    Connecting { load_ms: u64 },
     Ready { load_ms: u64 },
     Failed(String),
 }
@@ -59,6 +62,9 @@ pub struct Pipeline {
     /// token ids still work through `/api/generate`.
     #[serde(skip)]
     pub tokenizer: Option<Arc<Tokenizer>>,
+    /// Stage 0's link state (here on the coordinator).
+    #[serde(skip)]
+    pub local_stats: Option<Arc<clamor_transport::stage::StageStats>>,
     /// Why there is no tokenizer, if there isn't one.
     pub tokenizer_note: Option<String>,
     #[serde(skip)]
@@ -111,6 +117,19 @@ impl Pipeline {
 
     pub fn mark_ready(&mut self, epoch: u32, stage_index: u32, node: Option<&NodeId>, load_ms: u64) {
         self.set(epoch, stage_index, node, StageStatus::Ready { load_ms }, false);
+    }
+
+    pub fn mark_connecting(&mut self, epoch: u32, stage_index: u32, node: Option<&NodeId>, load_ms: u64) {
+        let Some(s) = self.stages.get(stage_index as usize) else { return };
+        // Never back from Ready (a late or repeated message).
+        if !matches!(s.status, StageStatus::Ready { .. }) {
+            self.set(epoch, stage_index, node, StageStatus::Connecting { load_ms }, false);
+        }
+    }
+
+    /// Every stage has loaded (connecting or ready): only the links are missing.
+    pub fn all_loaded(&self) -> bool {
+        self.stages.iter().all(|s| matches!(s.status, StageStatus::Connecting { .. } | StageStatus::Ready { .. }))
     }
 
     /// `cause`: the device left or the stage could not load. Otherwise a running stage stopped.
@@ -517,6 +536,7 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
             failure_is_cause: false,
             tokenizer,
             tokenizer_note,
+            local_stats: None,
             stages: layout.iter().enumerate().map(|(i, (node, a, b))| PipeStage { node: node.clone(), layer_start: *a, layer_end: *b, addr: addr(i), status: StageStatus::Loading, need_bytes: needs[i].unwrap_or(0), device: devices.get(node).cloned() }).collect(),
             head: None,
             local: None,
@@ -556,6 +576,10 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
         }
     }
 
+    // Once every stage has loaded, the ring has RING_CONNECT_GRACE to link up; otherwise a device
+    // cannot reach the next one (a firewall, usually), and saying so beats waiting forever.
+    tokio::spawn(watch_links(shared.clone(), epoch));
+
     // Stage 0 runs here.
     let local = assigns[0].clone();
     let shared2 = shared.clone();
@@ -577,7 +601,8 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
                             p.head = s.head;
                             p.local = Some(s.abort.clone());
                             p.local_exec = Some(s.exec.clone());
-                            p.mark_ready(epoch, 0, None, s.load_ms);
+                            p.local_stats = Some(s.stats.clone());
+                            p.mark_connecting(epoch, 0, None, s.load_ms);
                         }
                         _ => {
                             s.abort.abort(); // superseded while loading
@@ -585,7 +610,17 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
                         }
                     }
                 }
-                let why = match s.task.await {
+                // Ready once its links are up (the others may still be downloading).
+                let (stats, shared3, load_ms) = (s.stats.clone(), shared2.clone(), s.load_ms);
+                let linked = tokio::spawn(async move {
+                    stats.wait_linked().await;
+                    if let Some(p) = shared3.lock().unwrap().pipeline.as_mut() {
+                        p.mark_ready(epoch, 0, None, load_ms);
+                    }
+                });
+                let finished = s.task.await;
+                linked.abort();
+                let why = match finished {
                     Ok(Ok(())) => "stopped".to_string(),
                     Ok(Err(e)) => format!("{e:#}"),
                     Err(e) if e.is_cancelled() => return, // released
@@ -603,6 +638,50 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
         }
     });
     Ok(())
+}
+
+/// How long a pipeline whose stages have all loaded may take to link up.
+pub const RING_CONNECT_GRACE: Duration = Duration::from_secs(120);
+
+fn ring_connect_grace() -> Duration {
+    std::env::var("CLAMOR_TEST_RING_GRACE_SECS").ok().and_then(|v| v.parse().ok()).map(Duration::from_secs).unwrap_or(RING_CONNECT_GRACE)
+}
+
+/// Fail the pipeline when every stage has loaded but the ring has not linked within the grace:
+/// the first stage still connecting is blamed, with the next device's name and address.
+async fn watch_links(shared: Shared, epoch: u32) {
+    let grace = ring_connect_grace();
+    let mut loaded_since: Option<std::time::Instant> = None;
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut sw = shared.lock().unwrap();
+        let Some(p) = sw.pipeline.as_mut().filter(|p| p.epoch == epoch) else { return };
+        if p.failure().is_some() || p.ready() {
+            return;
+        }
+        if !p.all_loaded() {
+            loaded_since = None; // still downloading or loading: no clock yet
+            continue;
+        }
+        let since = *loaded_since.get_or_insert_with(std::time::Instant::now);
+        if since.elapsed() < grace {
+            continue;
+        }
+        let n = p.stages.len();
+        let Some(i) = p.stages.iter().position(|s| matches!(s.status, StageStatus::Connecting { .. })) else { return };
+        let next = &p.stages[(i + 1) % n];
+        let why = if i == 0 { p.local_stats.as_ref().and_then(|st| st.link_error.lock().unwrap().clone()) } else { None };
+        let secs = grace.as_secs();
+        let msg = format!(
+            "could not connect to {} ({}) within {secs} s of every device being ready{}. Check that a firewall on {} lets Clamor in (TCP ports 7430 and up), then start the model again",
+            next.node,
+            next.addr,
+            why.map(|w| format!(": {w}")).unwrap_or_default(),
+            next.node
+        );
+        p.mark_failed(epoch, i as u32, None, msg, true);
+        return;
+    }
 }
 
 /// Stop a pipeline: tell members to drop their stages and stop the local head.
@@ -706,7 +785,7 @@ mod tests {
     #[test]
     fn failure_blames_the_cause_not_the_knock_on_effects() {
         let st = |n: &str| PipeStage { node: id(n), layer_start: 0, layer_end: 0, addr: String::new(), status: StageStatus::Loading, need_bytes: 0, device: None };
-        let mut p = Pipeline { model: "m".into(), epoch: 2, n_ctx: 8, n_layer: 4, act_dtype: ActDType::F16, stages: vec![st("c"), st("a"), st("b")], first_failure: None, failure_is_cause: false, tokenizer: None, tokenizer_note: None, head: None, local: None, local_exec: None, rings: Vec::new(), model_id: None, spec: None, request_settings: false };
+        let mut p = Pipeline { model: "m".into(), epoch: 2, n_ctx: 8, n_layer: 4, act_dtype: ActDType::F16, stages: vec![st("c"), st("a"), st("b")], first_failure: None, failure_is_cause: false, tokenizer: None, local_stats: None, tokenizer_note: None, head: None, local: None, local_exec: None, rings: Vec::new(), model_id: None, spec: None, request_settings: false };
         p.mark_failed(2, 0, None, "ring broken: tail link closed".into(), false);
         p.mark_failed(2, 1, Some(&id("a")), "upstream link closed".into(), false);
         assert_eq!(p.failure().as_deref(), Some("stage 0 (c): ring broken: tail link closed"), "only knock-on effects so far: the first");

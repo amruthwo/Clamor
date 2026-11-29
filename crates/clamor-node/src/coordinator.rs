@@ -699,10 +699,19 @@ async fn handle_conn(stream: TcpStream, addr: SocketAddr, shared: Shared) -> Res
                     p.mark_progress(epoch, stage_index, Some(&id), done_bytes, total_bytes);
                 }
             }
-            Message::ShardReady { epoch, stage_index, load_ms, .. } => {
-                println!("{id}: stage {stage_index} ready (epoch {epoch}, loaded in {load_ms} ms)");
-                if let Some(p) = shared.lock().unwrap().pipeline.as_mut() {
-                    p.mark_ready(epoch, stage_index, Some(&id), load_ms);
+            Message::ShardReady { epoch, stage_index, load_ms, linked, .. } => {
+                let mut sw = shared.lock().unwrap();
+                // Devices that report their links ("ringwait") are ready once linked; older ones
+                // once loaded.
+                let reports_links = sw.nodes.get(&id).and_then(|e| e.build.as_ref()).is_some_and(|b| b.features.iter().any(|f| f == "ringwait"));
+                if let Some(p) = sw.pipeline.as_mut() {
+                    if linked || !reports_links {
+                        println!("{id}: stage {stage_index} ready (epoch {epoch}, loaded in {load_ms} ms)");
+                        p.mark_ready(epoch, stage_index, Some(&id), load_ms);
+                    } else {
+                        println!("{id}: stage {stage_index} loaded in {load_ms} ms, connecting (epoch {epoch})");
+                        p.mark_connecting(epoch, stage_index, Some(&id), load_ms);
+                    }
                 }
             }
             Message::ShardFailed { epoch, stage_index, error, stopped, .. } => {

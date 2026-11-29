@@ -10,6 +10,7 @@ mod coordinator;
 mod dashproxy;
 mod discovery;
 mod generate;
+pub mod online;
 mod gpu;
 mod member;
 mod neighbour;

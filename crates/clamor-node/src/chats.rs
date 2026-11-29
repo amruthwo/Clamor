@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 pub const GROUP: &str = "group";
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChatMsg {
     /// "user" or "assistant".
     pub role: String,
@@ -31,6 +31,10 @@ pub struct ChatMsg {
     /// The reply was stopped before the model finished it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
+    /// For replies in online mode: the web pages the answer drew on, numbered as the model cites
+    /// them ([1] is the first).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<crate::online::Source>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -187,8 +191,8 @@ mod tests {
         assert_eq!(without_thinking("<think>\nstill going and going"), "");
         assert_eq!(without_thinking("Just an answer."), "Just an answer.");
         let mut c = Conversation { id: "c".into(), title: "t".into(), owner: Some("p".into()), messages: vec![], updated: 0 };
-        c.messages.push(ChatMsg { role: "user".into(), content: "Capital of Italy?".into(), by: None, at: 1, tok_s: None, error: None, stopped: false });
-        c.messages.push(ChatMsg { role: "assistant".into(), content: "<think>\nlong thoughts".into(), by: None, at: 2, tok_s: None, error: None, stopped: false });
+        c.messages.push(ChatMsg { role: "user".into(), content: "Capital of Italy?".into(), by: None, at: 1, tok_s: None, error: None, stopped: false, ..Default::default() });
+        c.messages.push(ChatMsg { role: "assistant".into(), content: "<think>\nlong thoughts".into(), by: None, at: 2, tok_s: None, error: None, stopped: false, ..Default::default() });
         let m = model_messages(&c);
         assert_eq!((m[1].role.as_str(), m[1].content.as_str()), ("assistant", ""));
     }
@@ -196,7 +200,7 @@ mod tests {
     use super::*;
 
     fn msg(role: &str, content: &str, by: Option<&str>) -> ChatMsg {
-        ChatMsg { role: role.into(), content: content.into(), by: by.map(Into::into), at: 1, tok_s: None, error: None, stopped: false }
+        ChatMsg { role: role.into(), content: content.into(), by: by.map(Into::into), at: 1, tok_s: None, error: None, stopped: false, ..Default::default() }
     }
 
     #[test]
@@ -211,9 +215,9 @@ mod tests {
         assert_eq!(c.list("bea")[0]["title"], "What is the capital of France?");
         // A first message with a document: titled by the question, or the file's name.
         let id2 = c.create("bea", 2);
-        c.append(&id2, ChatMsg { role: "user".into(), content: "Summarize this\n\n--- file: notes.md ---\n# Notes\n--- end of notes.md ---".into(), by: None, at: 2, tok_s: None, stopped: false, error: None });
+        c.append(&id2, ChatMsg { role: "user".into(), content: "Summarize this\n\n--- file: notes.md ---\n# Notes\n--- end of notes.md ---".into(), by: None, at: 2, tok_s: None, stopped: false, error: None, ..Default::default() });
         let id3 = c.create("bea", 3);
-        c.append(&id3, ChatMsg { role: "user".into(), content: "--- file: plan.txt ---\nstep one\n--- end of plan.txt ---".into(), by: None, at: 3, tok_s: None, stopped: false, error: None });
+        c.append(&id3, ChatMsg { role: "user".into(), content: "--- file: plan.txt ---\nstep one\n--- end of plan.txt ---".into(), by: None, at: 3, tok_s: None, stopped: false, error: None, ..Default::default() });
         let titles: Vec<String> = c.list("bea").iter().map(|x| x["title"].as_str().unwrap().to_string()).collect();
         assert!(titles.contains(&"Summarize this".to_string()) && titles.contains(&"plan.txt".to_string()), "{titles:?}");
         assert!(c.list("cal").is_empty());

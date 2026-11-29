@@ -233,6 +233,11 @@ table.data td.wrap { white-space:normal; min-width:180px; }
 details.think { margin:2px 0 8px; }
 details.think summary { cursor:pointer; color:var(--on-surface-variant); font-size:13px; display:inline-flex; align-items:center; gap:6px; list-style:none; padding:4px 10px; border-radius:16px; background:var(--surface-container-high); }
 details.think summary::-webkit-details-marker { display:none; }
+.live-status { display:inline-flex; align-items:center; gap:8px; color:var(--on-surface-variant); font-size:14px; margin:2px 0 8px; }
+.sources { display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }
+.sources a { display:inline-flex; gap:6px; align-items:center; max-width:100%; padding:4px 10px; border-radius:14px; background:var(--surface-container-high); color:var(--on-surface); font-size:13px; text-decoration:none; }
+.sources a b { color:var(--primary); font-weight:600; }
+.sources a span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:220px; }
 .think-body { margin-top:8px; padding:4px 0 4px 12px; border-left:2px solid var(--outline-variant); color:var(--on-surface-variant); font-size:14px; line-height:21px; white-space:pre-wrap; max-height:320px; overflow:auto; }
 .typing { display:inline-flex; gap:4px; padding:8px 0; }
 .typing i { width:8px; height:8px; border-radius:50%; background:var(--on-surface-variant); opacity:.4; animation:dot 1.2s infinite; }
@@ -1050,12 +1055,17 @@ window.prefsSheet = () => {
   overlay(`<h2>Your preferences</h2><div class="body">
     <div><div class="title-s" style="margin-bottom:8px">Replies</div><div class="seg" id="pf-style"><button type="button" class="st" data-v="stream" aria-pressed="${(me.reply_style || 'stream') === 'stream'}">As they're written</button><button type="button" class="st" data-v="whole" aria-pressed="${me.reply_style === 'whole'}">All at once</button></div><div class="body-s muted" style="margin-top:8px" id="pf-help">${STYLE_HELP[me.reply_style || 'stream']}</div></div>
     <div><div class="title-s" style="margin-bottom:8px">Look</div><div class="seg" id="pf-theme"><button type="button" class="st" data-v="auto" aria-pressed="${theme === 'auto'}">${ic('brightness_auto', 's18')}Auto</button><button type="button" class="st" data-v="light" aria-pressed="${theme === 'light'}">${ic('light_mode', 's18')}Light</button><button type="button" class="st" data-v="dark" aria-pressed="${theme === 'dark'}">${ic('dark_mode', 's18')}Dark</button></div></div>
+    <div class="list"><label class="item st">${ic('travel_explore', 'lead-icon')}<div class="text"><span class="h">Online mode</span><span class="s">The model may search the web while it answers you, and shows its sources. Your searches go to DuckDuckGo from the coordinator. Not in private chats, and only with models that use tools (Qwen3, Qwen2.5, Llama 3).</span></div><span class="switch"><input type="checkbox" id="pf-online" ${me.online ? 'checked' : ''}></span></label></div>
     <div class="list"><button class="item st" onclick="pinSheet()">${ic('pin', 'lead-icon')}<div class="text"><span class="h">${me.has_pin ? 'Change my PIN' : 'Set a PIN'}</span><span class="s">Sign in on any browser without someone approving a code</span></div>${ic('chevron_right', 'trail')}</button></div>
     <div class="acts"><button class="btn filled st" onclick="closeOverlay()">Done</button></div></div>`);
   bindSegs($('overlays'));
   $('pf-style').addEventListener('change', async () => {
     const v = segValue($('pf-style')); $('pf-help').textContent = STYLE_HELP[v];
     try { await api('/api/me/prefs', 'POST', { reply_style: v }); me.reply_style = v; } catch (e) { snack(String(e.message || e)); }
+  });
+  $('pf-online').addEventListener('change', async e => {
+    const on = e.target.checked;
+    try { await api('/api/me/prefs', 'POST', { online: on }); me.online = on; snack(on ? 'Online mode on: the model may search the web' : 'Online mode off'); } catch (err) { e.target.checked = !on; snack(String(err.message || err)); }
   });
   $('pf-theme').addEventListener('change', () => { try { localStorage.setItem('clamor-theme', segValue($('pf-theme'))); } catch {} applyTheme(); });
 };
@@ -1078,7 +1088,7 @@ window.apiSheet = async () => {
     <div><div class="title-s" style="margin-bottom:8px">Your keys</div><div class="list" id="key-list">${keys.map(k => `<div class="item">${ic('key', 'lead-icon')}<div class="text"><span class="h">${esc(k.name)}</span><span class="s">${esc(k.hint)}… · made ${new Date(k.created_unix * 1000).toLocaleDateString()}</span></div><button class="btn danger st" onclick='deleteKey(${js(k.id)}, ${js(k.name)})'>Delete</button></div>`).join('') || '<div class="empty">No keys yet.</div>'}</div></div>
     <div class="row" style="flex-wrap:nowrap"><div class="field" style="flex:1"><input id="key-name" placeholder=" " maxlength="60"><label>Name for a new key (e.g. "Zed on my laptop")</label></div><button class="btn filled st" id="key-make">Create</button></div>
     <div id="key-new"></div>
-    <div class="body-s muted">A key acts as you, for this API only. The model replies with the swarm's settings; tool calls are not supported yet. On the plain address the key crosses your network unencrypted; use https on port 7424 to avoid that.</div>
+    <div class="body-s muted">A key acts as you, for this API only. The model replies with the swarm's settings; tool calls work with models that support them (Qwen3, Qwen2.5, Llama 3). On the plain address the key crosses your network unencrypted; use https on port 7424 to avoid that.</div>
     <div class="acts"><a class="btn text st" href="https://github.com/amruthwo/Clamor/blob/main/docs/api.md" target="_blank" rel="noopener">${ic('article')}How to connect apps</a><button class="btn filled st" onclick="closeOverlay()">Done</button></div></div>`);
   $('key-make').onclick = async () => {
     try {
@@ -1255,7 +1265,7 @@ function msgHtml(m, i) {
     // Still thinking when the reply ended: the model never got to its answer.
     const cut = t.thinking;
     const note = cut && !m.stopped ? `<p class="muted" style="margin:4px 0 0">The model ran out of room before it finished thinking, so there is no answer. Ask again, or restart the model with a longer context (Models).</p>` : '';
-    return `<div class="m bot"><img class="bot-avatar" src="/icon.svg" alt=""><div class="body"><div class="who">Clamor${m.stopped ? ' · stopped' : ''}</div>${thinkHtml(t.think, false, false, 'm' + i, cut)}${note}<div class="md">${md(t.answer)}</div>${m.tok_s ? `<span class="meta">${m.tok_s.toFixed(1)} tok/s</span>` : ''}<div class="msg-actions"><button type="button" class="icon-btn st" title="Copy" data-t="${esc(t.answer || m.content)}" onclick="copyText(this.dataset.t)">${ic('content_copy')}</button></div></div></div>`;
+    return `<div class="m bot"><img class="bot-avatar" src="/icon.svg" alt=""><div class="body"><div class="who">Clamor${m.stopped ? ' · stopped' : ''}</div>${thinkHtml(t.think, false, false, 'm' + i, cut)}${note}<div class="md">${md(t.answer)}</div>${sourcesHtml(m.sources)}${m.tok_s ? `<span class="meta">${m.tok_s.toFixed(1)} tok/s</span>` : ''}<div class="msg-actions"><button type="button" class="icon-btn st" title="Copy" data-t="${esc(t.answer || m.content)}" onclick="copyText(this.dataset.t)">${ic('content_copy')}</button></div></div></div>`;
   }
   const mine = chatId !== 'group' || !m.by || m.by === me.name;
   const f = splitFiles(m.content);
@@ -1299,8 +1309,15 @@ $('attach-input').onchange = e => { addFiles([...e.target.files]); e.target.valu
   conv.addEventListener('drop', e => { e.preventDefault(); conv.classList.remove('dropping'); if (e.dataTransfer?.files?.length) addFiles([...e.dataTransfer.files]); });
 })();
 window.copyText = t => { navigator.clipboard?.writeText(t).then(() => snack('Copied'), () => snack('Could not copy')); };
-function liveHtml(text) {
+// The pages an online-mode answer drew on, numbered as the model cites them ([1], [2], ...).
+function sourcesHtml(list) {
+  if (!list || !list.length) return '';
+  const host = u => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return u; } };
+  return `<div class="sources">${list.map((s, i) => /^https?:\/\//.test(s.url) ? `<a href="${esc(s.url)}" target="_blank" rel="noopener noreferrer" title="${esc(s.title)}"><b>${i + 1}</b><span>${esc(s.title)}</span><span class="muted">${esc(host(s.url))}</span></a>` : '').join('')}</div>`;
+}
+function liveHtml(text, status) {
   const whole = me && me.reply_style === 'whole';
+  if (status && !text) return `<div class="m bot" id="live"><img class="bot-avatar thinking" src="/icon.svg" alt=""><div class="body"><div class="who">Clamor</div><div class="live-status"><span class="spinner sm"></span>${esc(status)}</div></div></div>`;
   const n = words(text || '');
   const t = splitThink(text);
   const body = !text ? '<span class="typing"><i></i><i></i><i></i></span>'
@@ -1311,10 +1328,10 @@ function liveHtml(text) {
 // Follow new text only while the reader is at the bottom; reading further up stays put.
 const nearEnd = () => { const b = $('msgs'); return b.scrollHeight - b.scrollTop - b.clientHeight < 80; };
 const toEnd = () => { const b = $('msgs'); b.scrollTop = b.scrollHeight; };
-function setLive(text) {
+function setLive(text, status) {
   const box = $('msgs'), atEnd = nearEnd();
   const el = $('live');
-  keepThinking(() => { if (el) el.outerHTML = liveHtml(text); else $('msgs-inner').insertAdjacentHTML('beforeend', liveHtml(text)); });
+  keepThinking(() => { if (el) el.outerHTML = liveHtml(text, status); else $('msgs-inner').insertAdjacentHTML('beforeend', liveHtml(text, status)); });
   if (atEnd) box.scrollTop = box.scrollHeight;
 }
 function emptyHtml() {
@@ -1350,14 +1367,14 @@ async function loadThread(force) {
   $('private-note').hidden = !isPrivate(chatId);
   $('chat-more').hidden = chatId === 'group';
   const [title, sub] = chatMeta(); $('chat-title').textContent = title; $('chat-sub').textContent = sub;
-  const live = c.live ? c.live.text : null;
-  const key = chatId + '|' + c.messages.length + '|' + live + '|' + panel + '|' + (me?.reply_style);
+  const live = c.live ? c.live.text : null, liveStatus = c.live ? c.live.status : null;
+  const key = chatId + '|' + c.messages.length + '|' + live + '|' + liveStatus + '|' + panel + '|' + (me?.reply_style);
   if (!force && key === shownKey) return;
   const sameChat = shownKey.split('|')[0] === chatId, wasEnd = nearEnd(), keep = $('msgs').scrollTop;
   shownKey = key;
   keepThinking(() => {
     $('msgs-inner').innerHTML = (c.messages.length ? c.messages.map(msgHtml).join('') : (live !== null || panel ? '' : emptyHtml())) + panel;
-    if (live !== null) $('msgs-inner').insertAdjacentHTML('beforeend', liveHtml(live));
+    if (live !== null) $('msgs-inner').insertAdjacentHTML('beforeend', liveHtml(live, liveStatus));
   });
   if (!sameChat || wasEnd) toEnd(); else $('msgs').scrollTop = keep;
 }
@@ -1426,7 +1443,7 @@ $('composer').onsubmit = async e => {
           if (wasOpen) { const d = $('msgs-inner').lastElementChild.querySelector('details.think'); if (d) d.open = true; }
           if (e) toEnd();
         }
-        else setLive(p.text);
+        else setLive(p.text, p.status);
       }
     }
   } catch (err) { $('live')?.remove(); $('msgs-inner').insertAdjacentHTML('beforeend', msgHtml({ role: 'assistant', error: String(err.message || err) })); }

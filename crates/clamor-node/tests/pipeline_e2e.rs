@@ -415,7 +415,7 @@ fn a_model_on_one_device_is_shared_with_the_others() {
     let coord = spawn_env(&dir, "coordinator", &["coordinator", "--passphrase", "tiny-test-words", "--id", "coord", "--bind", &ctrl_s, "--portal", &portal_s, "--models", &coord_models, "--cache-dir", &coord_cache, "--data-port", &data_s, "--quick-bench", "--no-update-check", "--config-dir", &cfg_dir(&dir, "coordinator"), "--participation", "full", "--allow-battery", "--priority", "normal"], PIECES);
     wait_for("the portal", Duration::from_secs(120), &[&coord], || TcpStream::connect(("127.0.0.1", portal)).is_ok());
     let a = spawn_env(&dir, "member-a", &["join", &ctrl_s, "--passphrase", "tiny-test-words", "--id", "a", "--models", &a_models, "--cache-dir", &a_cache, "--no-update-check", "--config-dir", &cfg_dir(&dir, "member-a"), "--participation", "full", "--allow-battery", "--priority", "normal"], PIECES);
-    let b = spawn(&dir, "member-b", &["join", &ctrl_s, "--passphrase", "tiny-test-words", "--id", "b", "--models", &b_models, "--cache-dir", &b_cache, "--no-update-check", "--config-dir", &cfg_dir(&dir, "member-b"), "--participation", "full", "--allow-battery", "--priority", "normal"]);
+    let b = spawn_env(&dir, "member-b", &["join", &ctrl_s, "--passphrase", "tiny-test-words", "--id", "b", "--models", &b_models, "--cache-dir", &b_cache, "--no-update-check", "--config-dir", &cfg_dir(&dir, "member-b"), "--participation", "full", "--allow-battery", "--priority", "normal"], HOLDER);
     let all = [&coord, &a, &b];
     let mut b_share = 0;
     wait_for("members to finish the muster", Duration::from_secs(120), &all, || {
@@ -1362,7 +1362,11 @@ fn a_leaving_device_hands_over_its_only_copy() {
 
 /// Downloads in odd-sized pieces over several connections (real pieces are 32 MB: bigger than a
 /// whole test model).
-const PIECES: &[(&str, &str)] = &[("CLAMOR_TEST_PIECE_BYTES", "4099")];
+/// Each piece also waits a moment, so a download outlasts the holder's signature window (see
+/// HOLDER): every piece must carry its own fresh signature.
+const PIECES: &[(&str, &str)] = &[("CLAMOR_TEST_PIECE_BYTES", "4099"), ("CLAMOR_TEST_PIECE_DELAY_MS", "400")];
+/// The device holding the model accepts a signed request for 2 s only (5 minutes for real).
+const HOLDER: &[(&str, &str)] = &[("CLAMOR_TEST_SHARE_WINDOW_SECS", "2")];
 
 /// A coordinator and one member for the ring-linking tests, the member started with `member_env`.
 /// Returns the processes and the portal port, once the member has finished the muster.
@@ -1427,4 +1431,73 @@ fn an_unreachable_device_is_named() {
         !failure.is_empty()
     });
     assert!(failure.contains("stage 0 (coord)") && failure.contains("could not connect to m") && failure.contains("firewall") && failure.contains("refused"), "{failure}");
+}
+
+/// Copies: a model that fits one device gets a copy on every other device with room; requests
+/// spread over them (every copy computes numpy's greedy tokens); a device leaving drops its copy
+/// and the model goes on; stopping the model stops every copy.
+#[test]
+fn copies_share_the_work() {
+    let dir = std::env::temp_dir().join(format!("clamor-node-copies-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let Some(greedy) = python_fixture(&dir) else { return };
+    let models = dir.display().to_string();
+    let (ctrl, portal, data) = (free_port(), free_port(), free_port_run(8));
+    let (ctrl_s, portal_s, data_s) = (format!("127.0.0.1:{ctrl}"), format!("127.0.0.1:{portal}"), data.to_string());
+    let coord = spawn_env(&dir, "coordinator", &["coordinator", "--swarm", "t", "--passphrase", "tiny-test-words", "--id", "coord", "--bind", &ctrl_s, "--portal", &portal_s, "--models", &models, "--data-port", &data_s, "--quick-bench", "--no-update-check", "--config-dir", &cfg_dir(&dir, "coordinator"), "--participation", "full", "--allow-battery"], &[("CLAMOR_TEST_COPIES_EVERY_MS", "300")]);
+    wait_for("the portal", Duration::from_secs(120), &[&coord], || TcpStream::connect(("127.0.0.1", portal)).is_ok());
+    let member = |id: &'static str| spawn(&dir, id, &["join", &ctrl_s, "--passphrase", "tiny-test-words", "--id", id, "--models", &models, "--no-update-check", "--config-dir", &cfg_dir(&dir, id), "--participation", "full", "--allow-battery"]);
+    let a = member("a");
+    let mut b = member("b");
+    wait_for("the members' muster", Duration::from_secs(120), &[&coord, &a, &b], || {
+        let (_, r) = http(portal, "GET", "/api/roster", None);
+        ["a", "b"].iter().all(|id| r["nodes"].as_array().is_some_and(|ns| ns.iter().any(|n| n["id"] == *id && n["state"] == "ready")))
+    });
+    // The model on the coordinator alone: it fits one device.
+    let (st, r) = http(portal, "POST", "/api/pipeline", Some(json!({ "model": "tiny.gguf", "ctx": 64, "stages": [{ "node": "coord", "layers": [0, 4] }] })));
+    assert_eq!(st, 200, "{r}");
+    let first = r["pipeline"]["epoch"].as_u64().unwrap();
+    wait_for("copies on a and b", Duration::from_secs(120), &[&coord, &a, &b], || {
+        let (_, o) = http(portal, "GET", "/api/overview", None);
+        let copies = o["model"]["copies"].as_array().cloned().unwrap_or_default();
+        let on: Vec<&str> = copies.iter().filter(|c| c["state"] == "ready").flat_map(|c| c["devices"].as_array().unwrap().iter().map(|d| d.as_str().unwrap())).collect();
+        on.contains(&"a") && on.contains(&"b")
+    });
+    let (_, r) = http(portal, "GET", "/api/pipeline", None);
+    assert_eq!(r["pipeline"]["epoch"].as_u64(), Some(first), "the first is still the model: {r}");
+    assert!(r["pipelines"].as_array().unwrap().iter().all(|p| p["pipeline"]["group"].as_u64() == Some(first)), "{r}");
+    // Six requests at once: every answer is right, and they did not all go to one copy.
+    let answers: Vec<Vec<u32>> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..6)
+            .map(|_| {
+                sc.spawn(|| {
+                    let (st, r) = http(portal, "POST", "/api/generate", Some(json!({ "tokens": PROMPT, "max_new": N_GEN })));
+                    assert_eq!(st, 200, "{r}");
+                    (r["tokens"].as_array().unwrap().iter().map(|t| t.as_u64().unwrap() as u32).collect::<Vec<u32>>(), r["epoch"].as_u64())
+                })
+            })
+            .collect();
+        let got: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        let epochs: std::collections::HashSet<_> = got.iter().map(|(_, e)| *e).collect();
+        assert!(epochs.len() >= 2, "requests spread over the copies: {epochs:?}");
+        got.into_iter().map(|(t, _)| t).collect()
+    });
+    assert!(answers.iter().all(|t| *t == greedy), "every copy computes the same tokens");
+    // b leaves: its copy is dropped, the model goes on.
+    let _ = b.0.kill();
+    let _ = b.0.wait();
+    wait_for("b's copy to go", Duration::from_secs(90), &[&coord, &a], || {
+        let (_, o) = http(portal, "GET", "/api/overview", None);
+        let copies = o["model"]["copies"].as_array().cloned().unwrap_or_default();
+        !copies.iter().any(|c| c["devices"].as_array().unwrap().iter().any(|d| d == "b"))
+    });
+    let (st, r) = http(portal, "POST", "/api/generate", Some(json!({ "tokens": PROMPT, "max_new": N_GEN })));
+    assert_eq!(st, 200, "{r}");
+    // Stopping the model (its first) stops every copy.
+    let (st, r) = http(portal, "DELETE", &format!("/api/pipeline?epoch={first}"), None);
+    assert_eq!(st, 200, "{r}");
+    std::thread::sleep(Duration::from_secs(2));
+    let (_, r) = http(portal, "GET", "/api/pipeline", None);
+    assert_eq!(r["pipelines"].as_array().map(|p| p.len()), Some(0), "no copy comes back: {r}");
 }

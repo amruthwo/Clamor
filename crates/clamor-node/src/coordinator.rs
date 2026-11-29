@@ -211,6 +211,10 @@ pub struct Swarm {
     /// The running models (each a ring of stages), oldest first. The first is "the model" where
     /// only one is meant (chat and the API until they pick a model per request).
     pub pipelines: Vec<Pipeline>,
+    /// Models that get copies on every device with room (by their first's epoch), and devices
+    /// a copy of one recently failed to start on (or was stopped on), with when.
+    pub copy_groups: std::collections::HashMap<u32, crate::copies::CopyGroup>,
+    pub copy_backoff: std::collections::HashMap<(u32, NodeId), std::time::Instant>,
     pub next_epoch: u32,
     /// Port the coordinator shares its own models on.
     pub share_port: Option<u16>,
@@ -225,7 +229,7 @@ impl Swarm {
         engine.tls = Some(tls.clone());
         Swarm {
             tls,
-            tls_server, name, auth, invite: None, join_hint: String::new(), portal_tls_port: None, joins: Vec::new(), handovers: Vec::new(), chats, mcp, rates: Default::default(), generating: Default::default(), next_ring: 0, speeds: Default::default(), coordinator, nodes: BTreeMap::new(), next_generation: 1, engine, data_port, quick_bench, pipelines: Vec::new(), next_epoch: 1, share_port }
+            tls_server, name, auth, invite: None, join_hint: String::new(), portal_tls_port: None, joins: Vec::new(), handovers: Vec::new(), chats, mcp, rates: Default::default(), generating: Default::default(), next_ring: 0, speeds: Default::default(), coordinator, nodes: BTreeMap::new(), next_generation: 1, engine, data_port, quick_bench, pipelines: Vec::new(), copy_groups: Default::default(), copy_backoff: Default::default(), next_epoch: 1, share_port }
     }
 
     /// "The model": the first running one (until chat and the API pick a model per request).
@@ -379,6 +383,8 @@ pub async fn monitor_self(shared: Shared) {
 
 pub async fn run_listener(bind: &str, shared: Shared) -> Result<()> {
     let listener = TcpListener::bind(bind).await?;
+    // Copies of a model that fits one device, on the others with room.
+    tokio::spawn(crate::copies::manage(shared.clone()));
     println!("control plane listening on {bind}");
     loop {
         let (stream, addr) = tokio::select! {

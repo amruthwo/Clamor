@@ -41,6 +41,24 @@ devices hold it, start it, or delete it (admins):
 A model that is running cannot be deleted: stop it first. Devices older than Clamor 0.7.0 cannot
 be asked to delete, and are listed when that happens.
 
+## Copies: several people at full speed
+
+When the model you start fits on one device, Clamor also runs a **copy** of it on every other
+device with room (within each device's own settings: memory share, pausing, battery). Each
+message then goes to the copy that will answer it soonest: the fastest device while it is free,
+and a slower one once the fast one is busy enough that the slower one would be quicker. Two
+people chatting at once each get a device of their own instead of sharing one.
+
+- The Models tab shows them: "laptop · copies on S24, Spectre".
+- Copies come and go with the devices: one that leaves (or pauses) stops answering, and a device
+  that joins with room gets a copy, one at a time. A device where a copy did not fit is left
+  alone for ten minutes.
+- A model split across several devices (too big for one) has no copies.
+- Stopping the model stops every copy. Apps and scripts can limit copies with `"copies": 1` (none)
+  or another number when they start a model (`POST /api/pipeline`).
+- Each device needs its own copy of the model's layers: a device without the model downloads them
+  first (see **Swarm → Copying now**).
+
 ## When a device leaves
 
 If a device that leaves (or is removed) has the swarm's **only copy** of a model, Clamor first

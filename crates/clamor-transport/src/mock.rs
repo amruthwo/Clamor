@@ -222,6 +222,34 @@ mod tests {
         }
     }
 
+    /// How busy a ring is (for sending a request to the least busy copy of a model): requests
+    /// count from submit to their end, whatever ends them (finished, cancelled, refused), and
+    /// waiting ones count too (more than the ring's window of 2 here).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn a_ring_knows_how_busy_it_is() {
+        let ring = spawn_mock_ring(&[0, 16, 32], 32, Duration::from_millis(2), VOCAB, 2, 1).await;
+        let head = ring.head();
+        assert_eq!(head.active(), 0);
+        let runs: Vec<_> = (0..5u32).map(|i| head.submit(vec![i + 1], 30)).collect();
+        assert_eq!(head.active(), 5, "two running, three waiting");
+        let (cancelled, _) = &runs[4];
+        head.cancel(*cancelled);
+        let (_, refused) = head.submit(vec![], 5); // an empty prompt: refused at once
+        for (_, rx) in runs {
+            collect(rx).await;
+        }
+        collect(refused).await;
+        // The head drops a finished request's state just after its last event.
+        for _ in 0..100 {
+            if head.active() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(head.active(), 0);
+        ring.stop();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     async fn many_concurrent_requests_stay_independent() {
         let ring = spawn_mock_ring(&[0, 8, 16, 24, 32], 32, Duration::ZERO, VOCAB, 4, 1).await;

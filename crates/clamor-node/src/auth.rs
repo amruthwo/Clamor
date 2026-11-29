@@ -479,7 +479,9 @@ pub fn verify_share_request(header: &str, path: &str, allowed: impl Fn(&str) -> 
     let mut parts = header.splitn(3, ':');
     let (k, ts, sig) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     let ts: u64 = ts.parse().map_err(|_| anyhow!("bad timestamp"))?;
-    if now().abs_diff(ts) > SHARE_WINDOW_SECS {
+    // Test hook: a shorter window (a download longer than it must still go through).
+    let window = std::env::var("CLAMOR_TEST_SHARE_WINDOW_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(SHARE_WINDOW_SECS);
+    if now().abs_diff(ts) > window {
         bail!("request too old (or clocks more than 5 minutes apart)");
     }
     if !allowed(k) {

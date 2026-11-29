@@ -47,6 +47,8 @@ pub async fn serve(bind: String, tls_bind: String, shared: Shared) -> anyhow::Re
         .route("/api/nodes/{id}/remove", post(remove))
         .route("/api/me/leave", post(leave))
         .route("/api/handovers", get(handovers))
+        .route("/api/swarm/map", get(swarm_map))
+        .route("/api/nodes/{id}/impact", get(device_impact))
         .route("/api/invite", post(invite))
         .route("/api/connect", get(connect_info))
         .route("/api/nodes/{id}/policy", post(set_policy))
@@ -582,6 +584,75 @@ async fn remove(State(shared): State<Shared>, Path(id): Path<String>, body: axum
 }
 
 /// Models being copied off leaving devices, newest first.
+/// Where everything is: each device's part of the running model, the model files it keeps (and
+/// which it alone has), and everything being copied right now (parts of the running model,
+/// handovers, downloads), with progress.
+async fn swarm_map(State(shared): State<Shared>) -> Json<Value> {
+    let sw = shared.lock().unwrap();
+    let model = sw.pipeline.as_ref().map(|p| {
+        json!({
+            "name": p.model, "n_layer": p.n_layer, "ready": p.ready(), "failure": p.failure(),
+            "stages": p.stages.iter().map(|s| json!({ "node": s.node, "layers": [s.layer_start, s.layer_end], "status": s.status, "need_bytes": s.need_bytes, "device": s.device })).collect::<Vec<_>>(),
+        })
+    });
+    let devices: Vec<Value> = sw
+        .nodes
+        .iter()
+        .map(|(id, e)| {
+            let alone: Vec<String> = crate::handover::only_copies(&sw, id).into_iter().map(|m| m.id).collect();
+            json!({
+                "id": id,
+                "online": e.tx.is_some() || *id == sw.coordinator,
+                "budget_bytes": crate::neighbour::ram_budget(&e.report.policy, e.report.info.ram_available_bytes, e.report.info.ram_total_bytes),
+                "models": e.models.iter().map(|m| json!({ "name": m.name, "size": m.size, "only_copy": alone.contains(&m.id) })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let mut transfers: Vec<Value> = Vec::new();
+    if let Some(p) = &sw.pipeline {
+        for s in &p.stages {
+            if let pipeline::StageStatus::Fetching { done_bytes, total_bytes } = s.status {
+                transfers.push(json!({ "kind": "part", "to": s.node, "what": p.model, "layers": [s.layer_start, s.layer_end], "done": done_bytes, "total": total_bytes }));
+            }
+        }
+    }
+    for h in sw.handovers.iter().filter(|h| h.state == "copying") {
+        transfers.push(json!({ "kind": "handover", "from": h.from, "to": h.to, "what": h.name, "done": h.done, "total": h.size }));
+    }
+    for d in crate::models::downloads().into_iter().filter(|d| d.state == "downloading" || d.state == "verifying") {
+        transfers.push(json!({ "kind": "download", "to": sw.coordinator, "what": d.file, "done": d.done, "total": d.total, "state": d.state }));
+    }
+    Json(json!({ "model": model, "devices": devices, "transfers": transfers }))
+}
+
+/// What the swarm would lose without a device: the models only it holds, its part of the running
+/// model, and whether the planner could still place the model on the others (and how fast).
+async fn device_impact(State(shared): State<Shared>, Path(id): Path<String>) -> ApiResult {
+    let sw = shared.lock().unwrap();
+    let id = NodeId(id);
+    let e = sw.nodes.get(&id).ok_or((StatusCode::NOT_FOUND, format!("unknown device {id}")))?;
+    let only: Vec<Value> = crate::handover::only_copies(&sw, &id).into_iter().map(|m| json!({ "name": m.name, "size": m.size })).collect();
+    let budget = crate::neighbour::ram_budget(&e.report.policy, e.report.info.ram_available_bytes, e.report.info.ram_total_bytes);
+    let mut model = Value::Null;
+    if let Some(p) = &sw.pipeline {
+        let stage = p.stages.iter().find(|s| s.node == id).map(|s| json!({ "layers": [s.layer_start, s.layer_end], "of": p.n_layer, "need_bytes": s.need_bytes }));
+        let reports = |skip: Option<&NodeId>| -> Vec<NodeReport> {
+            sw.nodes.iter().filter(|(n, x)| Some(*n) != skip && (x.tx.is_some() || **n == sw.coordinator) && x.paused.is_none()).map(|(_, x)| x.report.clone()).collect()
+        };
+        let plan_with = |skip| p.spec.as_ref().map(|spec| plan::plan_model_with(spec, p.n_ctx, &plan::plan_nodes(&reports(skip), Some(&sw.coordinator)), plan::Topology::Ring));
+        let (now, without) = (plan_with(None), plan_with(Some(&id)));
+        model = json!({
+            "name": p.model,
+            "stage": stage,
+            "fits_without": without.as_ref().map(|w| w.feasible),
+            "tok_s_now": now.as_ref().filter(|n| n.feasible).map(|n| n.decode_tok_s),
+            "tok_s_without": without.as_ref().filter(|w| w.feasible).map(|w| w.decode_tok_s),
+            "devices_without": without.as_ref().filter(|w| w.feasible).map(|w| w.stages.len()),
+        });
+    }
+    Ok(Json(json!({ "id": id, "is_coordinator": id == sw.coordinator, "online": e.tx.is_some() || id == sw.coordinator, "only_copies": only, "budget_bytes": budget, "model": model })))
+}
+
 async fn handovers(State(shared): State<Shared>) -> Json<Value> {
     let sw = shared.lock().unwrap();
     Json(json!({ "handovers": sw.handovers.iter().rev().collect::<Vec<_>>() }))

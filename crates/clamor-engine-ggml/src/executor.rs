@@ -74,7 +74,7 @@ impl GgmlExecutor {
                 // llama.cpp does.
                 if let Some(tokens) = g.get_arr_str("tokenizer.ggml.tokens") {
                     for (i, t) in tokens.iter().enumerate() {
-                        if matches!(t.as_str(), "<|eom_id|>" | "<|eot_id|>" | "<|im_end|>" | "<|end|>" | "<end_of_turn>") && !ids.contains(&(i as u32)) {
+                        if matches!(t.as_str(), "<|eom_id|>" | "<|eot_id|>" | "<|im_end|>" | "<|end|>" | "<end_of_turn>" | "<|endoftext|>" | "<|end_of_text|>") && !ids.contains(&(i as u32)) {
                             ids.push(i as u32);
                         }
                     }

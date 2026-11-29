@@ -6,6 +6,8 @@
 - [Models](models.md): finding, downloading and running models; what Clamor runs today.
 - [Device settings](device-settings.md): how much of each device Clamor may use, pausing,
   battery, priority, and where settings are kept.
+- [Clamor Code](clamor-code.md): coding tools (Aider, Continue, opencode, Zed) on your swarm:
+  which model, which context, and ready-to-paste settings.
 - [Online mode](online-mode.md): letting the model search the web (DuckDuckGo) while it answers,
   with its sources; what leaves your house.
 

@@ -60,6 +60,7 @@ pub async fn serve(bind: String, tls_bind: String, shared: Shared) -> anyhow::Re
         .route("/api/chat", post(chat))
         .route("/v1/models", get(crate::openai::models))
         .route("/v1/chat/completions", post(crate::openai::chat_completions))
+        .route("/v1/completions", post(crate::openai::completions))
         .route("/api/me/keys", get(list_keys).post(new_key))
         .route("/api/me/keys/{id}", axum::routing::delete(delete_key))
         .route("/api/me", get(me))

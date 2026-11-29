@@ -905,9 +905,11 @@ window.modelFileSheet = id => {
     <div class="body">
       <div><div class="title-s" style="margin-bottom:8px">On ${plural(f.on.length, 'device')}</div><div class="list">${f.on.map(d => `<div class="item">${ic(devIcon(nodes[d]), 'lead-icon')}<div class="text"><span class="h">${esc(dn(d))}</span></div>${admin && !running ? `<button class="btn danger st" onclick='deleteModel(${js(id)}, ${js(d)})'>Delete</button>` : ''}</div>`).join('')}</div></div>
       <div class="body-s muted">Other devices only keep the parts they ran, in their cache. ${f.on.length > 1 ? 'One copy is enough for the whole swarm.' : ''}</div>
+      ${admin && !running ? `<div><div class="title-s" style="margin-bottom:8px">Context</div><div class="seg" id="mf-ctx"><button type="button" class="st" data-v="" aria-pressed="true">Standard</button><button type="button" class="st" data-v="8192" aria-pressed="false">8k</button><button type="button" class="st" data-v="16384" aria-pressed="false">16k</button><button type="button" class="st" data-v="32768" aria-pressed="false">32k</button></div><div class="body-s muted" style="margin-top:8px">How much text the model sees at once. Standard suits chat; coding tools and long documents need 16k or more, which takes more memory (the plan shows if it fits).</div></div>` : ''}
       ${blocked && admin ? `<div class="banner warn">${ic('info')}<div class="text">${blocked}</div></div>` : ''}
-      <div class="acts">${admin && !running ? `<button class="btn danger st" onclick='deleteModel(${js(id)}, null)'>${ic('delete')}Delete from all devices</button>` : ''}<button class="btn text st" onclick="closeOverlay()">Close</button>${admin && !running ? `<button class="btn filled st" onclick='closeOverlay();startModel(${js(f.name)})'>Start</button>` : ''}</div>
+      <div class="acts">${admin && !running ? `<button class="btn danger st" onclick='deleteModel(${js(id)}, null)'>${ic('delete')}Delete from all devices</button>` : ''}<button class="btn text st" onclick="closeOverlay()">Close</button>${admin && !running ? `<button class="btn filled st" onclick='startModel(${js(f.name)}, segValue($("mf-ctx")));closeOverlay()'>Start</button>` : ''}</div>
     </div>`);
+  if ($('mf-ctx')) bindSegs($('overlays'));
 };
 window.deleteModel = async (id, device) => {
   const f = modelFiles[id]; closeOverlay();
@@ -996,7 +998,7 @@ document.querySelectorAll('#cat-chips .chip').forEach(c => c.onclick = () => { c
 bindSegs($('cat-quant').parentElement);
 $('cat-quant').addEventListener('change', () => { catQuant = segValue($('cat-quant')); loadCatalog(true); });
 
-window.startModel = name => act(() => api('/api/pipeline', 'POST', { model: name }), 'Starting ' + modelName(name) + '…');
+window.startModel = (name, ctx) => act(() => api('/api/pipeline', 'POST', ctx ? { model: name, ctx: Number(ctx) } : { model: name }), 'Starting ' + modelName(name) + (ctx ? ` with ${Number(ctx) / 1024}k context` : '') + '…');
 window.stopModel = async () => { if (await confirmDialog('Stop the model?', 'Chats wait until a model runs again.', 'Stop')) act(() => api('/api/pipeline', 'DELETE'), 'Stopped'); };
 
 // ------------------------------------------------------------------ Coord. screen
@@ -1160,14 +1162,15 @@ window.apiSheet = async () => {
   try { keys = (await api('/api/me/keys')).keys; } catch {}
   const local = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
   overlay(`<h2>Connect apps</h2><div class="body">
-    <div class="body-l">Apps made for OpenAI's API (coding assistants such as Continue, Aider or Zed, chat apps such as Open WebUI) can use your swarm's model. Give them this address and an API key:</div>
+    <div class="body-l">Apps made for OpenAI's API (coding assistants such as Continue, Aider or Zed, chat apps such as Open WebUI) can use your swarm's model. Give them this address, the model's name and an API key:</div>
     <div class="list"><button class="item st" onclick='copyText(${js(me.api_url)})'>${ic('lan', 'lead-icon')}<div class="text"><span class="h" style="font-family:ui-monospace,monospace;font-size:14px">${esc(me.api_url)}</span><span class="s">From any device on your network, with a key. Tap to copy</span></div>${ic('content_copy', 'trail')}</button>
+    ${o.model ? `<button class="item st" onclick='copyText(${js(modelName(o.model.name))})'>${ic('neurology', 'lead-icon')}<div class="text"><span class="h" style="font-family:ui-monospace,monospace;font-size:14px">${esc(modelName(o.model.name))}</span><span class="s">The model's name, which apps ask for. Tap to copy</span></div>${ic('content_copy', 'trail')}</button>` : ''}
     ${local ? `<button class="item st" onclick='copyText(${js(location.origin + '/v1')})'>${ic('computer', 'lead-icon')}<div class="text"><span class="h" style="font-family:ui-monospace,monospace;font-size:14px">${esc(location.origin + '/v1')}</span><span class="s">Apps on this device: no key needed (any key works)</span></div>${ic('content_copy', 'trail')}</button>` : ''}</div>
     <div><div class="title-s" style="margin-bottom:8px">Your keys</div><div class="list" id="key-list">${keys.map(k => `<div class="item">${ic('key', 'lead-icon')}<div class="text"><span class="h">${esc(k.name)}</span><span class="s">${esc(k.hint)}… · made ${new Date(k.created_unix * 1000).toLocaleDateString()}</span></div><button class="btn danger st" onclick='deleteKey(${js(k.id)}, ${js(k.name)})'>Delete</button></div>`).join('') || '<div class="empty">No keys yet.</div>'}</div></div>
     <div class="row" style="flex-wrap:nowrap"><div class="field" style="flex:1"><input id="key-name" placeholder=" " maxlength="60"><label>Name for a new key (e.g. "Zed on my laptop")</label></div><button class="btn filled st" id="key-make">Create</button></div>
     <div id="key-new"></div>
     <div class="body-s muted">A key acts as you, for this API only. The model replies with the swarm's settings; tool calls work with models that support them (Qwen3, Qwen2.5, Llama 3). On the plain address the key crosses your network unencrypted; use https on port 7424 to avoid that.</div>
-    <div class="acts"><a class="btn text st" href="https://github.com/amruthwo/Clamor/blob/main/docs/api.md" target="_blank" rel="noopener">${ic('article')}How to connect apps</a><button class="btn filled st" onclick="closeOverlay()">Done</button></div></div>`);
+    <div class="acts"><a class="btn text st" href="https://github.com/amruthwo/Clamor/blob/main/docs/clamor-code.md" target="_blank" rel="noopener">${ic('terminal')}Coding tools</a><a class="btn text st" href="https://github.com/amruthwo/Clamor/blob/main/docs/api.md" target="_blank" rel="noopener">${ic('article')}How to connect apps</a><button class="btn filled st" onclick="closeOverlay()">Done</button></div></div>`);
   $('key-make').onclick = async () => {
     try {
       const r = await api('/api/me/keys', 'POST', { name: $('key-name').value });

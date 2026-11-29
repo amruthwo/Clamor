@@ -107,7 +107,7 @@ impl SwarmAuth {
             None => {
                 let id = crate::people::new_person_id();
                 let pname = person_name.map(str::trim).filter(|n| !n.is_empty()).unwrap_or(name);
-                self.profile.people.push(crate::people::Person { id: id.clone(), name: pname.chars().take(40).collect(), role: crate::people::Role::Member, pin: None, created_unix: unix_now(), reply_style: None, online: false, api_keys: Vec::new() });
+                self.profile.people.push(crate::people::Person { id: id.clone(), name: pname.chars().take(40).collect(), role: crate::people::Role::Member, pin: None, created_unix: unix_now(), reply_style: None, mcp: Vec::new(), online: false, api_keys: Vec::new() });
                 id
             }
         };
@@ -190,6 +190,8 @@ pub struct Swarm {
     pub handovers: Vec<crate::handover::Handover>,
     /// Conversations (personal and group).
     pub chats: crate::chats::Chats,
+    /// Tool servers (MCP) the swarm's admins added, and their connections.
+    pub mcp: Arc<std::sync::Mutex<crate::mcp::Manager>>,
     /// Conversations the model is answering right now.
     pub generating: std::collections::HashMap<String, crate::generate::Generation>,
     /// Private rings handed out so far (their ids).
@@ -214,11 +216,12 @@ impl Swarm {
     pub fn new(name: String, auth: SwarmAuth, coordinator: NodeId, mut engine: EngineConfig, data_port: u16, quick_bench: bool, share_port: Option<u16>) -> Self {
         let tls = coordinator_identity(&auth.config_dir, &auth.profile.swarm_id);
         let chats = crate::chats::Chats::load(&auth.config_dir, &auth.profile.swarm_id);
+        let mcp = Arc::new(Mutex::new(crate::mcp::Manager::load(&auth.config_dir, &auth.profile.swarm_id)));
         let tls_server = clamor_transport::tls::server_config(&tls, None).expect("TLS config");
         engine.tls = Some(tls.clone());
         Swarm {
             tls,
-            tls_server, name, auth, invite: None, join_hint: String::new(), portal_tls_port: None, joins: Vec::new(), handovers: Vec::new(), chats, generating: Default::default(), next_ring: 0, speeds: Default::default(), coordinator, nodes: BTreeMap::new(), next_generation: 1, engine, data_port, quick_bench, pipeline: None, next_epoch: 1, share_port }
+            tls_server, name, auth, invite: None, join_hint: String::new(), portal_tls_port: None, joins: Vec::new(), handovers: Vec::new(), chats, mcp, generating: Default::default(), next_ring: 0, speeds: Default::default(), coordinator, nodes: BTreeMap::new(), next_generation: 1, engine, data_port, quick_bench, pipeline: None, next_epoch: 1, share_port }
     }
 
     /// A node that held a pipeline stage is gone: that pipeline cannot run any more.

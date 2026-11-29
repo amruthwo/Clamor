@@ -85,6 +85,10 @@ pub async fn serve(bind: String, tls_bind: String, shared: Shared) -> anyhow::Re
         .route("/api/chats/{id}/topic", post(new_topic))
         .route("/api/chats/group/clear", post(clear_group))
         .route("/api/me/prefs", post(set_prefs))
+        .route("/api/chats/{id}/approve", post(approve_tool))
+        .route("/api/mcp", get(list_mcp).post(add_mcp))
+        .route("/api/mcp/{id}", axum::routing::delete(remove_mcp))
+        .route("/api/mcp/{id}/refresh", post(refresh_mcp))
         .route("/api/joins/{id}/{decision}", post(decide_join))
         .layer(axum::middleware::from_fn_with_state(shared.clone(), crate::access::layer))
         .with_state(shared.clone());
@@ -902,6 +906,7 @@ async fn me(State(shared): State<Shared>, Extension(caller): Extension<Caller>) 
     let has_pin = sw.auth.profile.person(&caller.person).is_some_and(|p| p.pin.is_some());
     let reply_style = sw.auth.profile.person(&caller.person).and_then(|p| p.reply_style.clone()).unwrap_or_else(|| "stream".into());
     Json(json!({ "id": caller.person, "name": caller.name, "role": caller.role, "how": caller.how, "device": caller.device, "has_pin": has_pin, "pending_signins": pending, "swarm": sw.name, "reply_style": reply_style, "online": sw.auth.profile.person(&caller.person).is_some_and(|p| p.online),
+        "mcp": sw.auth.profile.person(&caller.person).map(|p| p.mcp.clone()).unwrap_or_default(),
         // Where tools on the network reach the OpenAI-compatible API (with an API key).
         "api_url": format!("http://{}:{}/v1", sw.join_hint.split(':').next().filter(|h| !h.is_empty()).unwrap_or("<coordinator>"), PORTAL_PORT.get().copied().unwrap_or(7421)) }))
 }
@@ -1243,7 +1248,7 @@ async fn get_chat(State(shared): State<Shared>, Extension(caller): Extension<Cal
     let mut v = serde_json::to_value(open_chat(&sw, &id, &caller)?).unwrap();
     // A reply being written right now (e.g. the page was reloaded, or someone else asked).
     if let Some(g) = sw.generating.get(&id) {
-        v["live"] = json!({ "text": g.progress.borrow().text, "status": g.progress.borrow().status, "asker": g.asker });
+        v["live"] = json!({ "text": g.progress.borrow().text, "status": g.progress.borrow().status, "approval": g.progress.borrow().approval, "asker": g.asker });
     }
     Ok(Json(v))
 }
@@ -1298,12 +1303,26 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
             let _ = tx.send(Progress { done: Some(msg), ..Default::default() });
         }
         Ok((head, tok, n_ctx, prompt)) => {
-            let online = {
+            let approval: crate::generate::Approval = Default::default();
+            let (online, servers, manager) = {
                 let mut sw = shared.lock().unwrap();
-                sw.generating.insert(id.clone(), Generation { asker: caller.person.clone(), stop: stop.clone(), progress: rx.clone() });
-                // Online mode: the asker's choice, with a model that can call tools.
-                sw.auth.profile.person(&caller.person).is_some_and(|p| p.online) && clamor_engine_ggml::template_supports_tools(&tok)
+                sw.generating.insert(id.clone(), Generation { asker: caller.person.clone(), stop: stop.clone(), progress: rx.clone(), approval: approval.clone() });
+                // Tools (web search, the asker's MCP servers): their choice, with a model that can
+                // call tools.
+                let can = clamor_engine_ggml::template_supports_tools(&tok);
+                let person = sw.auth.profile.person(&caller.person);
+                let online = can && person.is_some_and(|p| p.online);
+                let servers = if can { person.map(|p| p.mcp.clone()).unwrap_or_default() } else { Vec::new() };
+                (online, servers, sw.mcp.clone())
             };
+            let (mcp, mcp_names) = if servers.is_empty() {
+                Default::default()
+            } else {
+                let _ = tx.send(Progress { status: Some("Getting tools ready\u{2026}".into()), ..Default::default() });
+                crate::generate::mcp_tools(&manager, &servers).await
+            };
+            let rt = crate::generate::ReplyTools { online, mcp, mcp_names, manager: Some(manager), approval };
+            let online = rt.online || !rt.mcp.is_empty();
             let (shared2, id2) = (shared.clone(), id.clone());
             let finish = move |msg: &crate::chats::ChatMsg| {
                 let mut sw = shared2.lock().unwrap();
@@ -1317,7 +1336,7 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
                 sw.generating.remove(&id2);
             };
             if online {
-                spawn_reply_online(head, tok, n_ctx, conv, stop, tx, finish);
+                spawn_reply_online(head, tok, n_ctx, conv, stop, rt, tx, finish);
             } else {
                 spawn_reply(head, tok, n_ctx, prompt, conv, stop, tx, finish);
             }
@@ -1374,6 +1393,9 @@ struct PrefsReq {
     /// Online mode (web search while answering).
     #[serde(default)]
     online: Option<bool>,
+    /// The tool servers this person's chats may use.
+    #[serde(default)]
+    mcp: Option<Vec<String>>,
 }
 
 /// The caller's own preferences (each one only when given).
@@ -1382,6 +1404,12 @@ async fn set_prefs(State(shared): State<Shared>, Extension(caller): Extension<Ca
         return Err((StatusCode::BAD_REQUEST, "reply_style is stream or whole".into()));
     }
     let mut sw = shared.lock().unwrap();
+    if let Some(ids) = &req.mcp {
+        let m = sw.mcp.lock().unwrap();
+        if let Some(bad) = ids.iter().find(|i| m.config(i).is_none()) {
+            return Err((StatusCode::BAD_REQUEST, format!("no tool server called {bad}")));
+        }
+    }
     let auth = &mut sw.auth;
     let p = auth.profile.people.iter_mut().find(|p| p.id == caller.person).ok_or((StatusCode::NOT_FOUND, "no such person".to_string()))?;
     if let Some(s) = req.reply_style {
@@ -1390,8 +1418,142 @@ async fn set_prefs(State(shared): State<Shared>, Extension(caller): Extension<Ca
     if let Some(o) = req.online {
         p.online = o;
     }
+    if let Some(ids) = req.mcp {
+        p.mcp = ids;
+    }
     auth.save();
     Ok(Json(json!({ "ok": true })))
+}
+
+// ---------------------------------------------------------------- tool servers (MCP)
+
+/// Allow or Deny a tool call the model wants to make in the caller's reply.
+async fn approve_tool(State(shared): State<Shared>, Extension(caller): Extension<Caller>, Path(id): Path<String>, Json(req): Json<Value>) -> ApiResult {
+    let sw = shared.lock().unwrap();
+    let g = sw.generating.get(&id).ok_or((StatusCode::NOT_FOUND, "nothing is being written".to_string()))?;
+    if g.asker != caller.person {
+        return Err((StatusCode::FORBIDDEN, "only whoever asked can allow this".into()));
+    }
+    let call = req["call"].as_str().unwrap_or("");
+    let mut slot = g.approval.lock().unwrap();
+    match slot.take() {
+        Some((want, tx)) if want == call => {
+            let _ = tx.send(req["allow"].as_bool().unwrap_or(false));
+            Ok(Json(json!({ "ok": true })))
+        }
+        other => {
+            *slot = other;
+            Err((StatusCode::CONFLICT, "that tool call is no longer waiting".into()))
+        }
+    }
+}
+
+/// The swarm's tool servers. Everyone sees names, kinds and tools; admins also see how each is
+/// reached (program or address; never header values or environment values, which may hold keys).
+async fn list_mcp(State(shared): State<Shared>, Extension(caller): Extension<Caller>) -> Json<Value> {
+    let m = shared.lock().unwrap().mcp.clone();
+    let m = m.lock().unwrap();
+    let admin = caller.role >= Role::Admin;
+    let servers: Vec<Value> = m
+        .servers
+        .iter()
+        .map(|s| {
+            let conn = m.connected(&s.id);
+            let tools: Vec<Value> = conn.as_ref().map(|c| c.tools().iter().map(|t| json!({ "name": t.tool, "description": t.description, "read_only": t.read_only })).collect()).unwrap_or_default();
+            let mut v = json!({ "id": s.id, "name": s.name, "connected": conn.is_some(), "error": m.errors.get(&s.id), "tools": tools });
+            match &s.kind {
+                crate::mcp::Kind::Command { program, args, env } => {
+                    v["kind"] = json!("command");
+                    if admin {
+                        v["program"] = json!(program);
+                        v["args"] = json!(args);
+                        v["env"] = json!(env.iter().map(|(k, _)| k).collect::<Vec<_>>());
+                    }
+                }
+                crate::mcp::Kind::Http { url, headers } => {
+                    v["kind"] = json!("http");
+                    if admin {
+                        v["url"] = json!(url);
+                        v["headers"] = json!(headers.iter().map(|(k, _)| k).collect::<Vec<_>>());
+                    }
+                }
+            }
+            v
+        })
+        .collect();
+    Json(json!({ "servers": servers }))
+}
+
+#[derive(Deserialize)]
+struct AddMcp {
+    name: String,
+    #[serde(default)]
+    program: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: Vec<(String, String)>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    headers: Vec<(String, String)>,
+}
+
+/// Add a tool server (admins). A program runs on the coordinator, so only its owner may add one.
+/// Clamor connects straight away and answers with its tools (or why it could not).
+async fn add_mcp(State(shared): State<Shared>, Extension(caller): Extension<Caller>, Json(req): Json<AddMcp>) -> ApiResult {
+    let kind = match (req.program.filter(|p| !p.trim().is_empty()), req.url.filter(|u| !u.trim().is_empty())) {
+        (Some(_), Some(_)) => return Err((StatusCode::BAD_REQUEST, "give a program or an address, not both".into())),
+        (Some(program), None) => {
+            if caller.role < Role::Owner {
+                return Err((StatusCode::FORBIDDEN, "a program runs on the coordinator: only the swarm's owner can add one".into()));
+            }
+            crate::mcp::Kind::Command { program: program.trim().into(), args: req.args, env: req.env }
+        }
+        (None, Some(url)) => {
+            let url = url.trim().to_string();
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return Err((StatusCode::BAD_REQUEST, "the address starts with http:// or https://".into()));
+            }
+            crate::mcp::Kind::Http { url, headers: req.headers }
+        }
+        (None, None) => return Err((StatusCode::BAD_REQUEST, "give a program to run or a web address".into())),
+    };
+    let id = crate::mcp::id_from(&req.name);
+    let cfg = crate::mcp::ServerConfig { id: id.clone(), name: req.name.trim().into(), kind };
+    let manager = shared.lock().unwrap().mcp.clone();
+    manager.lock().unwrap().add(cfg).map_err(|e| (StatusCode::CONFLICT, e))?;
+    match crate::mcp::conn(&manager, &id).await {
+        Ok(c) => Ok(Json(json!({ "id": id, "tools": c.tools().iter().map(|t| &t.tool).collect::<Vec<_>>() }))),
+        Err(e) => Ok(Json(json!({ "id": id, "error": e }))),
+    }
+}
+
+/// Remove a tool server (admins); people's chats stop using it.
+async fn remove_mcp(State(shared): State<Shared>, Path(id): Path<String>) -> ApiResult {
+    let mut sw = shared.lock().unwrap();
+    if !sw.mcp.lock().unwrap().remove(&id) {
+        return Err((StatusCode::NOT_FOUND, "no such tool server".into()));
+    }
+    for p in sw.auth.profile.people.iter_mut() {
+        p.mcp.retain(|s| s != &id);
+    }
+    sw.auth.save();
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Reconnect to a tool server (admins): after it was changed or restarted.
+async fn refresh_mcp(State(shared): State<Shared>, Path(id): Path<String>) -> ApiResult {
+    let manager = shared.lock().unwrap().mcp.clone();
+    if manager.lock().unwrap().config(&id).is_none() {
+        return Err((StatusCode::NOT_FOUND, "no such tool server".into()));
+    }
+    manager.lock().unwrap().failed(&id, String::new());
+    manager.lock().unwrap().errors.remove(&id);
+    match crate::mcp::conn(&manager, &id).await {
+        Ok(c) => Ok(Json(json!({ "tools": c.tools().iter().map(|t| &t.tool).collect::<Vec<_>>() }))),
+        Err(e) => Ok(Json(json!({ "error": e }))),
+    }
 }
 
 // ---------------------------------------------------------------- the home screen at a glance

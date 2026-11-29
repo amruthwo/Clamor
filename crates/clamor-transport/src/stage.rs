@@ -135,7 +135,7 @@ pub enum Event {
 }
 
 enum HeadCmd {
-    Submit { req: u64, prompt: Vec<u32>, max_new: u32, params: Option<bytes::Bytes>, out: mpsc::UnboundedSender<Event> },
+    Submit { req: u64, prompt: Vec<u32>, max_new: u32, params: Option<bytes::Bytes>, out: mpsc::UnboundedSender<Event>, busy: Busy },
     Cancel(u64),
 }
 
@@ -143,6 +143,23 @@ enum HeadCmd {
 pub struct HeadHandle {
     cmd: mpsc::UnboundedSender<HeadCmd>,
     next_req: Arc<AtomicU64>,
+    /// Requests submitted and not finished (waiting or being written): how busy this ring is.
+    active: Arc<std::sync::atomic::AtomicU32>,
+}
+
+/// One request counted in `HeadHandle::active` until it is dropped: it travels with the request
+/// (submitted, waiting, running), so every way a request ends counts it out.
+struct Busy(Arc<std::sync::atomic::AtomicU32>);
+impl Busy {
+    fn new(n: &Arc<std::sync::atomic::AtomicU32>) -> Busy {
+        n.fetch_add(1, Relaxed);
+        Busy(n.clone())
+    }
+}
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
 }
 
 impl HeadHandle {
@@ -156,12 +173,18 @@ impl HeadHandle {
     pub fn submit_with(&self, prompt: Vec<u32>, max_new: u32, params: Option<bytes::Bytes>) -> (u64, mpsc::UnboundedReceiver<Event>) {
         let req = self.next_req.fetch_add(1, Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
-        if let Err(e) = self.cmd.send(HeadCmd::Submit { req, prompt, max_new, params, out: tx }) {
+        let busy = Busy::new(&self.active);
+        if let Err(e) = self.cmd.send(HeadCmd::Submit { req, prompt, max_new, params, out: tx, busy }) {
             if let HeadCmd::Submit { out, .. } = e.0 {
                 let _ = out.send(Event::Done(DoneReason::Failed("pipeline stopped".into())));
             }
         }
         (req, rx)
+    }
+
+    /// Requests submitted and not yet finished.
+    pub fn active(&self) -> u32 {
+        self.active.load(Relaxed)
     }
 
     pub fn cancel(&self, req: u64) {
@@ -189,7 +212,7 @@ pub fn run_stage<E: StageExecutor>(cfg: StageConfig, listener: TcpListener, exec
     let (head, cmd_rx) = match role {
         Role::Head | Role::Solo => {
             let (tx, rx) = mpsc::unbounded_channel();
-            (Some(HeadHandle { cmd: tx, next_req: Arc::new(AtomicU64::new(1)) }), Some(rx))
+            (Some(HeadHandle { cmd: tx, next_req: Arc::new(AtomicU64::new(1)), active: Default::default() }), Some(rx))
         }
         _ => (None, None),
     };
@@ -235,6 +258,7 @@ struct ReqState {
     out: mpsc::UnboundedSender<Event>,
     /// Last time this request moved forward (sent on, or a token back).
     progress: Instant,
+    _busy: Busy,
 }
 
 struct Pending {
@@ -243,6 +267,7 @@ struct Pending {
     max_new: u32,
     params: Option<bytes::Bytes>,
     out: mpsc::UnboundedSender<Event>,
+    busy: Busy,
 }
 
 /// Every active request has exactly one frame in flight (activations going round, or a token
@@ -347,7 +372,7 @@ impl<E: StageExecutor> Head<E> {
     async fn drain_pending(&mut self) -> Result<()> {
         while self.reqs.len() < self.max_active {
             let Some(p) = self.pending.pop_front() else { break };
-            self.reqs.insert(p.req, ReqState { generated: 0, max_new: p.max_new, out: p.out, progress: Instant::now() });
+            self.reqs.insert(p.req, ReqState { generated: 0, max_new: p.max_new, out: p.out, progress: Instant::now(), _busy: p.busy });
             // Settings first: this stage keeps them (it may be the tail too), and they go down
             // the ring ahead of the request's first data (frames on a link stay in order).
             if let Some(params) = p.params {
@@ -404,13 +429,13 @@ async fn head_loop<E: StageExecutor>(cfg: StageConfig, exec: E, mut up: Option<L
                 }
                 cmd = cmd_rx.recv() => match cmd {
                     None => return Ok(()),
-                    Some(HeadCmd::Submit { req, prompt, max_new, params, out }) => {
+                    Some(HeadCmd::Submit { req, prompt, max_new, params, out, busy }) => {
                         if prompt.is_empty() {
                             let _ = out.send(Event::Done(DoneReason::Failed("empty prompt".into())));
                         } else if max_new == 0 {
                             let _ = out.send(Event::Done(DoneReason::MaxTokens));
                         } else {
-                            head.pending.push_back(Pending { req, prompt, max_new, params, out });
+                            head.pending.push_back(Pending { req, prompt, max_new, params, out, busy });
                             head.drain_pending().await?;
                         }
                     }

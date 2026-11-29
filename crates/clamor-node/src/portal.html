@@ -886,12 +886,20 @@ function renderSwarm() {
 
 // ------------------------------------------------------------------ Models screen
 const modelName = n => String(n || '').replace(/\.gguf$/i, '');
+// "· copies on S24, Spectre (1 starting)": devices answering requests for the same model.
+function copiesText(m) {
+  const c = (m.copies || []).filter(c => c.state !== 'failed');
+  if (!c.length) return '';
+  const ready = c.filter(c => c.state === 'ready'), starting = c.length - ready.length;
+  const names = ready.flatMap(c => c.devices).map(dn);
+  return (names.length ? ' · copies on ' + names.join(', ') : '') + (starting ? ` · ${starting} cop${starting === 1 ? 'y' : 'ies'} starting` : '');
+}
 function renderModels() {
   const m = o.model, admin = me.role !== 'member', last = o.speeds.length ? o.speeds[o.speeds.length - 1] : null;
   if (m) {
     const tone = { ready: 'ok', loading: 'warn', failed: 'bad' }[m.state] || 'neutral';
     const path = sparkPath(o.speeds, 200, 40);
-    $('running').innerHTML = `<div class="row" style="gap:12px;flex-wrap:nowrap"><div class="tile-icon big pri">${ic('neurology-fill', 's32')}</div><div style="flex:1;min-width:0"><div class="label-m" style="color:var(--primary)">RUNNING NOW</div><div class="title-m" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(modelName(m.name))}</div><div class="body-s muted">${esc(m.devices.map(dn).join(' → '))}</div></div><span class="badge ${tone}">${esc(m.state)}</span></div>
+    $('running').innerHTML = `<div class="row" style="gap:12px;flex-wrap:nowrap"><div class="tile-icon big pri">${ic('neurology-fill', 's32')}</div><div style="flex:1;min-width:0"><div class="label-m" style="color:var(--primary)">RUNNING NOW</div><div class="title-m" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(modelName(m.name))}</div><div class="body-s muted">${esc(m.devices.map(dn).join(' → '))}${copiesText(m)}</div></div><span class="badge ${tone}">${esc(m.state)}</span></div>
       ${path ? `<svg class="spark" viewBox="0 0 200 40" preserveAspectRatio="none" style="margin-top:12px"><path d="${path}" fill="none" stroke="var(--primary)" stroke-width="2" vector-effect="non-scaling-stroke"/><path d="${path} L200 40 L0 40Z" fill="var(--primary)" opacity=".12"/></svg>` : ''}
       ${m.failure ? `<p class="err" style="margin:8px 0 0">${esc(m.failure)}</p>` : ''}
       <div class="row" style="margin-top:8px"><span class="body-s muted">${last ? last.toFixed(1) + ' tok/s on the last reply' : 'No replies yet'} · ${gib(m.need_bytes)} GB</span><span class="spacer"></span>${admin ? '<button class="btn outlined st" onclick="stopModel()">Stop</button>' : ''}</div>`;

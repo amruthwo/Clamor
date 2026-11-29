@@ -86,6 +86,25 @@ pub struct Pipeline {
     /// Every stage's device understands a request's own settings (Kind::Params frames); else
     /// requests use the pipeline's (older devices would reject the frame and break the ring).
     pub request_settings: bool,
+    /// The model it is a copy of (that model's epoch; its own for the first): copies share the
+    /// requests for it.
+    pub group: u32,
+    /// How fast it should answer one request, relative to other copies: the slowest stage's
+    /// memory bandwidth over the bytes it reads per token (0: unknown).
+    #[serde(skip)]
+    pub speed_hint: f64,
+}
+
+impl Pipeline {
+    /// Ready, not failed, and no device of it paused: it can take a request now.
+    pub fn can_take(&self, sw: &crate::coordinator::Swarm) -> bool {
+        self.ready() && self.failure().is_none() && self.stages.iter().all(|s| sw.nodes.get(&s.node).is_none_or(|e| e.paused.is_none()))
+    }
+
+    /// The model runs on one device (one stage holds every layer): it can be copied.
+    pub fn on_one_device(&self) -> bool {
+        self.stages.iter().any(|s| s.layer_start == 0 && s.layer_end == self.n_layer)
+    }
 }
 
 /// A private chat's ring: its ends on the asker's device, its middle on this pipeline's stages.
@@ -182,6 +201,14 @@ pub struct PipelineRequest {
     /// instead of replacing them.
     #[serde(default)]
     pub add: bool,
+    /// A copy of the running model started as this epoch (requests go to whichever copy will
+    /// answer soonest). Implies `add`.
+    #[serde(default)]
+    pub group: Option<u32>,
+    /// How many copies at most (counting the first) when the model fits one device; None: one
+    /// on every device with room. 1: no copies.
+    #[serde(default)]
+    pub copies: Option<u32>,
 }
 
 /// Ports stages listen on: data_port + 0..PIPELINE_PORTS, each used by one stage of one running
@@ -207,7 +234,7 @@ fn pending_use(pipelines: &[Pipeline], node: &NodeId) -> (u64, HashMap<String, u
 
 /// Whether `node` can run a stage of one more model: devices without "multislot" (0.9.1 and
 /// older) hold one stage at most.
-fn has_room_for_another(sw: &crate::coordinator::Swarm, node: &NodeId) -> bool {
+pub(crate) fn has_room_for_another(sw: &crate::coordinator::Swarm, node: &NodeId) -> bool {
     let busy = sw.pipelines.iter().any(|p| p.stages.iter().any(|s| &s.node == node));
     !busy || *node == sw.coordinator || sw.nodes.get(node).and_then(|e| e.build.as_ref()).is_some_and(|b| b.features.iter().any(|f| f == "multislot"))
 }
@@ -363,6 +390,8 @@ pub fn normalize(layout: Vec<(NodeId, u32, u32)>, coordinator: &NodeId, n_layer:
 /// Build and launch a pipeline. Replaces (and releases) any existing one.
 pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
     stage::validate_model_name(&req.model)?;
+    // A copy of a running model joins it; either way the others keep running.
+    let add = req.add || req.group.is_some();
     let (engine, data_port, coordinator) = {
         let sw = shared.lock().unwrap();
         (sw.engine.clone(), sw.data_port, sw.coordinator.clone())
@@ -439,7 +468,7 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
                         .map(|e| e.report.clone())
                         .collect();
                     let mut nodes = plan::plan_nodes(&reports, Some(&sw.coordinator));
-                    if req.add {
+                    if add {
                         // Alongside the running models: devices that can hold no more stages
                         // are left out, and memory already promised to other models is taken off.
                         nodes.retain(|n| has_room_for_another(&sw, &n.id));
@@ -478,12 +507,12 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
                 // what other models still load here is not free.
                 let here: u64 = sw.pipelines.iter().flat_map(|p| &p.stages).filter(|s| &s.node == node && s.device.is_none()).map(|s| s.need_bytes).sum();
                 let (pending, pending_gpu) = pending_use(&sw.pipelines, node);
-                let available = if req.add { e.report.info.ram_available_bytes.saturating_sub(pending) } else { e.report.info.ram_available_bytes + here };
+                let available = if add { e.report.info.ram_available_bytes.saturating_sub(pending) } else { e.report.info.ram_available_bytes + here };
                 // A stage on a dedicated GPU lives in the GPU's own memory.
                 let gpu = devices.get(node).and_then(|_| e.report.bench.as_ref()?.accel.clone()).filter(|a| !a.unified);
                 let budget = match gpu {
                     Some(a) => {
-                        let taken = if req.add { devices.get(node).and_then(|d| pending_gpu.get(d)).copied().unwrap_or(0) } else { 0 };
+                        let taken = if add { devices.get(node).and_then(|d| pending_gpu.get(d)).copied().unwrap_or(0) } else { 0 };
                         plan::ram_budget(e.report.policy.max_ram_fraction, a.mem_free_bytes.saturating_sub(taken), a.mem_total_bytes)
                     }
                     None => crate::neighbour::ram_budget(&e.report.policy, available, e.report.info.ram_total_bytes),
@@ -539,10 +568,10 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
             senders.push(Some(tx));
         }
         // Each stage listens on a port free on its own device (other models may run there too).
-        let others: &[Pipeline] = if req.add { &sw.pipelines } else { &[] };
+        let others: &[Pipeline] = if add { &sw.pipelines } else { &[] };
         let mut ports: Vec<u16> = Vec::new();
         for (node, _, _) in layout.iter() {
-            if req.add && !has_room_for_another(&sw, node) {
+            if add && !has_room_for_another(&sw, node) {
                 bail!("{node} runs a Clamor that holds one model at a time and is busy: update it, or stop the other model");
             }
             ports.push(free_port(others, data_port, &ports)?);
@@ -589,11 +618,25 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
         if let Some((i, (node, _, _))) = layout.iter().enumerate().find(|(i, (node, _, _))| !holders.contains(node) && assigns[*i].source.is_none()) {
             bail!("stage {i} ({node}) has no copy of {} and no holder it can reach", req.model);
         }
-        if !req.add {
+        if !add {
             for old in std::mem::take(&mut sw.pipelines) {
                 release(&mut sw, old);
             }
         }
+        // Relative speed: the slowest stage's bandwidth over what it reads per token.
+        let speed_hint = layout
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, a, b))| b > a)
+            .filter_map(|(i, (node, _, _))| {
+                let bench = sw.nodes.get(node)?.report.bench.as_ref()?;
+                let bw = if devices.contains_key(node) { bench.accel_mem_bw_gbps.unwrap_or(bench.mem_bw_gbps) } else { bench.mem_bw_gbps };
+                let bytes = needs[i].unwrap_or(0).max(1) as f64;
+                Some(bw * 1e9 / bytes)
+            })
+            .fold(f64::INFINITY, f64::min);
+        let speed_hint = if speed_hint.is_finite() { speed_hint } else { 0.0 };
+        let group = req.group.unwrap_or(epoch);
         let request_settings = layout.iter().all(|(n, _, _)| *n == sw.coordinator || sw.nodes.get(n).is_some_and(|e| e.build.as_ref().is_some_and(|b| b.features.iter().any(|f| f == "params"))));
         sw.pipelines.push(Pipeline {
             model: req.model.clone(),
@@ -614,7 +657,13 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
             model_id: Some(info.id.clone()),
             spec: Some(model_spec(&req.model, info.size, &hp)),
             request_settings,
+            group,
+            speed_hint,
         });
+        // A new model that fits one device: copies on the others with room follow (copies.rs).
+        if req.group.is_none() && req.copies != Some(1) && sw.pipelines.last().is_some_and(|p| p.on_one_device()) {
+            sw.copy_groups.insert(epoch, crate::copies::CopyGroup { model: req.model.clone(), n_ctx, n_layer: hp.n_layer, act_dtype, sampling: req.sampling, max: req.copies });
+        }
         (epoch, assigns, senders)
     };
 
@@ -855,7 +904,7 @@ mod tests {
     #[test]
     fn failure_blames_the_cause_not_the_knock_on_effects() {
         let st = |n: &str| PipeStage { node: id(n), layer_start: 0, layer_end: 0, addr: String::new(), status: StageStatus::Loading, need_bytes: 0, device: None };
-        let mut p = Pipeline { model: "m".into(), epoch: 2, n_ctx: 8, n_layer: 4, act_dtype: ActDType::F16, stages: vec![st("c"), st("a"), st("b")], first_failure: None, failure_is_cause: false, tokenizer: None, local_stats: None, tokenizer_note: None, head: None, local: None, local_exec: None, rings: Vec::new(), model_id: None, spec: None, request_settings: false };
+        let mut p = Pipeline { model: "m".into(), epoch: 2, n_ctx: 8, n_layer: 4, act_dtype: ActDType::F16, stages: vec![st("c"), st("a"), st("b")], first_failure: None, failure_is_cause: false, tokenizer: None, local_stats: None, tokenizer_note: None, head: None, local: None, local_exec: None, rings: Vec::new(), model_id: None, spec: None, request_settings: false, group: 2, speed_hint: 0.0 };
         p.mark_failed(2, 0, None, "ring broken: tail link closed".into(), false);
         p.mark_failed(2, 1, Some(&id("a")), "upstream link closed".into(), false);
         assert_eq!(p.failure().as_deref(), Some("stage 0 (c): ring broken: tail link closed"), "only knock-on effects so far: the first");

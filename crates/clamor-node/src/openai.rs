@@ -18,7 +18,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use clamor_engine_ggml::tools::{self as tool_parse, ToolCall};
-use clamor_engine_ggml::{encode_chat_with_tools, template_supports_tools, ChatMessage};
+use clamor_engine_ggml::{template_supports_tools, ChatMessage};
 use clamor_proto::unix_now;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -68,6 +68,58 @@ pub struct ChatRequest {
     tools: Option<Vec<Value>>,
     #[serde(default)]
     tool_choice: Option<Value>,
+    #[serde(flatten)]
+    sampling: SamplingFields,
+    /// Template switches, as other OpenAI-compatible servers take them: {"enable_thinking": false}.
+    #[serde(default)]
+    chat_template_kwargs: Option<Value>,
+}
+
+/// OpenAI's word-picking fields (and `top_k`, which many servers also take).
+#[derive(Deserialize, Default)]
+struct SamplingFields {
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<u32>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
+    frequency_penalty: Option<f32>,
+}
+
+/// A request's own settings: the model family's recommended ones with whatever the request set
+/// on top. None when it set nothing (the pipeline's settings), or when a device in the ring is
+/// too old to take a request's settings.
+fn sampling_of(shared: &Shared, f: &SamplingFields, thinking: bool) -> Option<clamor_engine_ggml::Sampling> {
+    if f.temperature.is_none() && f.top_p.is_none() && f.top_k.is_none() && f.seed.is_none() && f.presence_penalty.is_none() && f.frequency_penalty.is_none() {
+        return None;
+    }
+    let model = shared.lock().unwrap().pipeline.as_ref().filter(|p| p.request_settings).map(|p| p.model.clone())?;
+    let mut s = crate::generate::chat_sampling(&model, "balanced", thinking);
+    if let Some(t) = f.temperature {
+        s.temperature = t.clamp(0.0, 2.0);
+    }
+    if let Some(p) = f.top_p {
+        s.top_p = p.clamp(0.0, 1.0);
+    }
+    if let Some(k) = f.top_k {
+        s.top_k = k;
+    }
+    if let Some(seed) = f.seed {
+        s.seed = seed;
+    }
+    if let Some(p) = f.presence_penalty {
+        s.presence_penalty = p.clamp(-2.0, 2.0);
+    }
+    if let Some(p) = f.frequency_penalty {
+        s.frequency_penalty = p.clamp(-2.0, 2.0);
+    }
+    Some(s)
 }
 
 #[derive(Deserialize)]
@@ -208,7 +260,10 @@ pub async fn chat_completions(State(shared): State<Shared>, body: axum::body::By
         }
     }
     let msgs: Vec<ChatMessage> = req.messages.iter().map(|m| chat_message(m, &call_names)).collect();
-    let prompt = match encode_chat_with_tools(&tok, &msgs, tools.as_ref()) {
+    // Thinking on or off, for templates that can (chat_template_kwargs.enable_thinking).
+    let enable_thinking = req.chat_template_kwargs.as_ref().and_then(|k| k.get("enable_thinking")).and_then(Value::as_bool).filter(|_| clamor_engine_ggml::template_can_skip_thinking(&tok));
+    let sampling = sampling_of(&shared, &req.sampling, enable_thinking != Some(false));
+    let prompt = match clamor_engine_ggml::encode_chat_opts(&tok, &msgs, &clamor_engine_ggml::ChatOptions { tools: tools.clone(), enable_thinking }) {
         Ok(p) => p,
         Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string(), "invalid_request"),
     };
@@ -229,7 +284,7 @@ pub async fn chat_completions(State(shared): State<Shared>, body: axum::body::By
 
     if !req.stream {
         let (tok2, stops2, stop2) = (tok.clone(), stops.clone(), stop.clone());
-        let r = crate::generate::run_with(head, prompt, max_new, Some(stop.clone()), move |t| {
+        let r = crate::generate::run_with(head, prompt, max_new, Some(stop.clone()), sampling, move |t| {
             if !stops2.is_empty() && cut(&tok2.decode(t, true), &stops2).is_some() {
                 stop2.notify_one();
             }
@@ -273,7 +328,7 @@ pub async fn chat_completions(State(shared): State<Shared>, body: axum::body::By
         let sent = Arc::new(std::sync::Mutex::new(0usize));
         let (tok2, stops2, stop2, tx2, sent2, chunk2) = (tok.clone(), stops.clone(), stop.clone(), tx.clone(), sent.clone(), chunk.clone());
         let with_tools = tools.is_some();
-        let r = crate::generate::run_with(head, prompt, max_new, Some(stop.clone()), move |t| {
+        let r = crate::generate::run_with(head, prompt, max_new, Some(stop.clone()), sampling, move |t| {
             let text = tok2.decode(t, true);
             let mut end = match cut(&text, &stops2) {
                 Some(at) => {
@@ -351,6 +406,8 @@ pub struct CompletionRequest {
     echo: bool,
     #[serde(default)]
     stream_options: Option<StreamOptions>,
+    #[serde(flatten)]
+    sampling: SamplingFields,
 }
 
 /// The prompt as the model gets it. With a suffix: the model's fill-in-the-middle form, from
@@ -406,6 +463,7 @@ pub async fn completions(State(shared): State<Shared>, body: axum::body::Bytes) 
         return error(StatusCode::BAD_REQUEST, &format!("the prompt is {} tokens; the context holds {n_ctx}", prompt.len()), "context_length_exceeded");
     }
     let max_new = req.max_tokens.unwrap_or(256).clamp(1, room);
+    let sampling = sampling_of(&shared, &req.sampling, false);
     let stops: Vec<String> = match req.stop {
         Some(Stop::One(s)) => vec![s],
         Some(Stop::Many(v)) => v.into_iter().take(4).collect(),
@@ -418,7 +476,7 @@ pub async fn completions(State(shared): State<Shared>, body: axum::body::Bytes) 
     let stop = Arc::new(tokio::sync::Notify::new());
     if !req.stream {
         let (tok2, stops2, stop2) = (tok.clone(), stops.clone(), stop.clone());
-        let r = crate::generate::run_with(head, prompt, max_new, Some(stop.clone()), move |t| {
+        let r = crate::generate::run_with(head, prompt, max_new, Some(stop.clone()), sampling, move |t| {
             if !stops2.is_empty() && cut(&tok2.decode(t, true), &stops2).is_some() {
                 stop2.notify_one();
             }
@@ -452,7 +510,7 @@ pub async fn completions(State(shared): State<Shared>, body: axum::body::Bytes) 
     tokio::spawn(async move {
         let sent = Arc::new(std::sync::Mutex::new(0usize));
         let (tok2, stops2, stop2, tx2, sent2, chunk2) = (tok.clone(), stops.clone(), stop.clone(), tx.clone(), sent.clone(), chunk.clone());
-        let r = crate::generate::run_with(head, prompt, max_new, Some(stop.clone()), move |t| {
+        let r = crate::generate::run_with(head, prompt, max_new, Some(stop.clone()), sampling, move |t| {
             let text = tok2.decode(t, true);
             let end = match cut(&text, &stops2) {
                 Some(at) => {

@@ -13,7 +13,9 @@ import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import java.io.File
 
@@ -29,6 +31,48 @@ import java.io.File
 class ClamorService : Service() {
   private var multicast: WifiManager.MulticastLock? = null
   private var wake: PowerManager.WakeLock? = null
+  /** While clamor-node starts or runs part of a model (busy.txt): Wi-Fi at full speed. */
+  private var wifiLock: WifiManager.WifiLock? = null
+  /** While a part is starting (downloading, loading): the phone stays awake, even on battery,
+   *  so a download with the screen off does not stall. Released as soon as it has started. */
+  private var busyWake: PowerManager.WakeLock? = null
+  private val handler = Handler(Looper.getMainLooper())
+  private val checkBusy = object : Runnable {
+    override fun run() {
+      val (starting, running) = try {
+        val f = File(applicationInfo.dataDir, BUSY_FILE).readText().trim().split(" ")
+        Pair(f.getOrNull(0) == "1", f.getOrNull(1) == "1")
+      } catch (_: Exception) { Pair(false, false) }
+      setBusy(starting, running)
+      handler.postDelayed(this, 3000)
+    }
+  }
+
+  private fun setBusy(starting: Boolean, running: Boolean) {
+    if (starting || running) {
+      if (wifiLock?.isHeld != true) {
+        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        // Low latency (Android 10+) applies while the screen is on; high performance covers older
+        // phones. With the screen off, the wake lock below keeps a download going.
+        @Suppress("DEPRECATION")
+        val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        wifiLock = wifi.createWifiLock(mode, "clamor:busy").apply { setReferenceCounted(false); acquire() }
+      }
+    } else {
+      wifiLock?.let { if (it.isHeld) it.release() }
+      wifiLock = null
+    }
+    if (starting) {
+      if (busyWake?.isHeld != true) {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        // At most an hour per hold: a stuck start must not drain the battery.
+        busyWake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "clamor:starting").apply { setReferenceCounted(false); acquire(60 * 60 * 1000L) }
+      }
+    } else {
+      busyWake?.let { if (it.isHeld) it.release() }
+      busyWake = null
+    }
+  }
 
   private val battery = object : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -37,10 +81,11 @@ class ClamorService : Service() {
       val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
       val pct = if (level >= 0 && scale > 0) level * 100 / scale else 0
       try {
-        // Same place as the app's data folder on the Rust side (app_data_dir: dataDir/<app id>).
-        val dir = File(applicationInfo.dataDir, packageName)
-        dir.mkdirs()
-        File(dir, "power.txt").writeText("$pct ${if (plugged) 1 else 0}\n")
+        // The app's data folder, where clamor-node looks (Tauri's app_data_dir on Android is the
+        // data folder itself: PathPlugin.getDataDir, no app id appended, whatever its doc says).
+        // Writing to dataDir/<app id> instead meant no battery for ever ("This device has no
+        // battery"), and a phone set to pause on battery never paused.
+        File(applicationInfo.dataDir, POWER_FILE).writeText("$pct ${if (plugged) 1 else 0}\n")
       } catch (_: Exception) {}
       if (plugged) holdWake() else releaseWake()
     }
@@ -69,6 +114,7 @@ class ClamorService : Service() {
     multicast = wifi.createMulticastLock("clamor-mdns").apply { setReferenceCounted(false); acquire() }
     // The current state arrives at once (the battery broadcast is sticky), then on every change.
     registerReceiver(battery, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+    handler.post(checkBusy)
   }
 
   private fun holdWake() {
@@ -87,6 +133,8 @@ class ClamorService : Service() {
   override fun onDestroy() {
     try { unregisterReceiver(battery) } catch (_: Exception) {}
     multicast?.let { if (it.isHeld) it.release() }
+    handler.removeCallbacks(checkBusy)
+    setBusy(false, false)
     releaseWake()
     super.onDestroy()
   }
@@ -95,5 +143,9 @@ class ClamorService : Service() {
 
   companion object {
     const val CHANNEL = "clamor"
+    /** Battery state for clamor-node: "<percent> <1 if plugged in>" (read by probe::read_power). */
+    const val POWER_FILE = "power.txt"
+    /** What clamor-node is doing: "<starting 0/1> <running 0/1>" (written by member.rs Slot). */
+    const val BUSY_FILE = "busy.txt"
   }
 }

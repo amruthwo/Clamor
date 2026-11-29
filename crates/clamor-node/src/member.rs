@@ -35,6 +35,18 @@ struct Slot {
     /// Private rings this stage helps run (their middle), by ring id.
     rings: std::collections::HashMap<u32, AbortHandle>,
 }
+/// Tell the phone app what this device is doing (CLAMOR_BUSY_FILE, set by the Android app):
+/// "<starting 0/1> <running 0/1>", over every model it helps with. It keeps Wi-Fi at full speed
+/// while either is 1, and the phone awake while a part is starting (downloading or loading), so a
+/// download with the screen off is not slowed by Wi-Fi power saving.
+fn tell_device(slots: &std::collections::HashMap<u32, Slot>) {
+    if let Some(f) = std::env::var_os("CLAMOR_BUSY_FILE") {
+        let starting = slots.values().any(|s| s.loading.is_some());
+        let running = slots.values().any(|s| s.running.is_some());
+        let _ = std::fs::write(f, format!("{} {}\n", u8::from(starting), u8::from(running)));
+    }
+}
+
 impl Slot {
     fn stop(&mut self) {
         for h in [self.loading.take(), self.running.take()].into_iter().flatten().chain(self.rings.drain().map(|(_, h)| h)) {
@@ -341,6 +353,7 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
                         slot.loading = None;
                         slot.running = Some(abort);
                         slot.exec = Some(exec);
+                        tell_device(&slots);
                         write_msg(&mut wr, &Message::ShardReady { model, epoch, stage_index, load_ms, linked: false }).await?;
                     } else {
                         abort.abort(); // superseded or released while loading
@@ -354,6 +367,7 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
                 }
                 StageEvent::Failed { model, epoch, stage_index, error, stopped } => {
                     if slots.remove(&epoch).is_some() {
+                        tell_device(&slots);
                         eprintln!("stage {stage_index} of {model} failed: {error}");
                         write_msg(&mut wr, &Message::ShardFailed { model, epoch, stage_index, error, stopped }).await?;
                     }
@@ -446,6 +460,7 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
                         let slot = slots.entry(epoch).or_default();
                         slot.epoch = Some(epoch);
                         slot.loading = Some(spawn_stage(engine.clone(), a, stx.clone()));
+                        tell_device(&slots);
                     }
                     Message::RingJoin { ring, epoch, session, stage_index, stage_count, layers, listen_port, downstream, upstream_tls, downstream_tls } => {
                         // Part of the stage this device already runs, in the middle of someone's
@@ -529,10 +544,12 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
                         // Exactly that model (dropping a slot stops it): others may run here too.
                         if slots.remove(&epoch).is_some() {
                             println!("released {model} (epoch {epoch})");
+                            tell_device(&slots);
                         }
                     }
                     Message::Drain { grace_secs } => {
                         slots.clear();
+                        tell_device(&slots);
                         println!("drain requested (grace {grace_secs}s); no work in flight, leaving");
                         // Leave even if the coordinator already closed the connection (a
                         // removed device's acknowledgement can arrive after it is gone).

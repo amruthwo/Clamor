@@ -553,6 +553,11 @@ pub fn run() {
                 // The app's service keeps the battery state here (apps cannot read it the Linux
                 // way on Android); clamor-node pauses a phone on battery unless told otherwise.
                 std::env::set_var("CLAMOR_POWER_FILE", dir.join("power.txt"));
+                // clamor-node says here when it is starting or running part of a model; the
+                // service then keeps Wi-Fi at full speed (and the phone awake while starting).
+                let busy = dir.join("busy.txt");
+                let _ = std::fs::write(&busy, "0 0\n");
+                std::env::set_var("CLAMOR_BUSY_FILE", busy);
                 // The app updates clamor-node (built into it) together with itself.
                 std::env::set_var("CLAMOR_APP_MANAGED", "1");
                 let _ = DATA_DIR.set(dir);

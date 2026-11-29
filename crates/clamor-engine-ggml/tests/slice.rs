@@ -130,3 +130,39 @@ fn bad_slice_requests_are_refused() {
     assert!(g.plan_slice(&["blk.0.attn_q.weight".into(), "blk.0.attn_q.weight".into()], &[]).is_err(), "duplicate tensor");
     assert!(g.plan_slice(&["no.such.tensor".into()], &[]).is_err(), "missing tensor");
 }
+
+/// A slice written in pieces (a download over several connections) is byte for byte the slice
+/// written whole: every split point, including inside the header and inside a tensor's padding
+/// (the q8 model with alignment 64 has padding after its tensors).
+#[test]
+fn a_slice_in_pieces_is_the_whole_slice() {
+    let dir = std::env::temp_dir().join(format!("clamor-slice-pieces-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let Some(src) = tiny(&dir, "q8.gguf", &["--q8", "--alignment", "64"]) else { return };
+    let g = GgufFile::open(&src).unwrap();
+    for (layers, embed) in [(0..2, true), (2..4, false), (1..3, false)] {
+        let plan = plan_stage_slice(&g, layers.clone(), embed).unwrap();
+        let mut whole = Vec::new();
+        plan.write_to(&mut std::fs::File::open(&src).unwrap(), &mut whole).unwrap();
+        assert_eq!(whole.len() as u64, plan.total_len);
+        let n = plan.total_len;
+        // Pieces of many sizes (odd ones, around the alignment, the header's size), so the cuts
+        // fall inside the header, inside tensors and inside their padding.
+        for piece in [63u64, 64, 65, plan.header.len() as u64, 1000, 4097, n / 3 + 1, n] {
+            let mut joined = Vec::new();
+            let mut start = 0;
+            let mut f = std::fs::File::open(&src).unwrap();
+            while start < n {
+                let mut part = Vec::new();
+                plan.write_range(&mut f, &mut part, start, piece).unwrap();
+                assert_eq!(part.len() as u64, piece.min(n - start), "piece {piece} at {start}");
+                joined.extend(part);
+                start += piece;
+            }
+            assert!(joined == whole, "pieces of {piece} bytes for layers {layers:?}");
+        }
+        let mut past = Vec::new();
+        plan.write_range(&mut std::fs::File::open(&src).unwrap(), &mut past, n, 10).unwrap();
+        assert!(past.is_empty(), "nothing past the end");
+    }
+}

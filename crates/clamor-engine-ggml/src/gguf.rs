@@ -23,19 +23,47 @@ impl SlicePlan {
     /// Write the slice: the header, then each tensor's bytes copied from `src` (the file the
     /// plan was made from), each padded to the alignment as the header describes.
     pub fn write_to<R: std::io::Read + std::io::Seek, W: std::io::Write>(&self, src: &mut R, out: &mut W) -> std::io::Result<()> {
-        out.write_all(&self.header)?;
+        self.write_range(src, out, 0, self.total_len)
+    }
+
+    /// Write bytes `start..start + len` of the slice (a download in several pieces at once).
+    pub fn write_range<R: std::io::Read + std::io::Seek, W: std::io::Write>(&self, src: &mut R, out: &mut W, start: u64, len: u64) -> std::io::Result<()> {
+        let end = start.saturating_add(len).min(self.total_len);
+        if start >= end {
+            return Ok(());
+        }
+        // The slice is a run of segments: the header, then each tensor's bytes and its padding.
+        // Write the part of each that falls in the range.
+        let mut at = 0u64;
+        let header_end = self.header.len() as u64;
+        if start < header_end {
+            out.write_all(&self.header[start as usize..end.min(header_end) as usize])?;
+        }
+        at += header_end;
         let mut buf = vec![0u8; 1 << 20];
         for p in &self.parts {
-            src.seek(std::io::SeekFrom::Start(p.src_offset))?;
-            let mut left = p.nbytes;
-            while left > 0 {
-                let n = left.min(buf.len() as u64) as usize;
-                src.read_exact(&mut buf[..n])?;
-                out.write_all(&buf[..n])?;
-                left -= n as u64;
+            if at >= end {
+                break;
             }
-            let pad = p.nbytes.div_ceil(self.align) * self.align - p.nbytes;
-            out.write_all(&vec![0u8; pad as usize])?;
+            let data_end = at + p.nbytes;
+            let lo = start.max(at);
+            let hi = end.min(data_end);
+            if lo < hi {
+                src.seek(std::io::SeekFrom::Start(p.src_offset + (lo - at)))?;
+                let mut left = hi - lo;
+                while left > 0 {
+                    let n = left.min(buf.len() as u64) as usize;
+                    src.read_exact(&mut buf[..n])?;
+                    out.write_all(&buf[..n])?;
+                    left -= n as u64;
+                }
+            }
+            let pad_end = at + p.nbytes.div_ceil(self.align) * self.align;
+            let (lo, hi) = (start.max(data_end), end.min(pad_end));
+            if lo < hi {
+                out.write_all(&vec![0u8; (hi - lo) as usize])?;
+            }
+            at = pad_end;
         }
         Ok(())
     }

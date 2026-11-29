@@ -214,6 +214,9 @@ table.data td.wrap { white-space:normal; min-width:180px; }
 .m .bubble { padding:10px 16px; border-radius:20px; width:fit-content; max-width:100%; font-size:16px; line-height:24px; letter-spacing:.2px; overflow-wrap:anywhere; white-space:pre-wrap; }
 .m.me .bubble { background:var(--primary-container); color:var(--on-primary-container); border-bottom-right-radius:6px; }
 .m.other .bubble { background:var(--surface-container-high); border-bottom-left-radius:6px; }
+.topic-line { display:flex; align-items:center; gap:12px; color:var(--on-surface-variant); font-size:13px; margin:8px 0; }
+.topic-line::before, .topic-line::after { content:""; flex:1; border-top:1px solid var(--outline-variant); }
+.m.old { opacity:.5; }
 .m.bot .body { flex:1; min-width:0; font-size:16px; line-height:24px; letter-spacing:.2px; overflow-wrap:anywhere; }
 .md p { margin:0 0 10px; } .md > :last-child { margin-bottom:0; }
 .md ul, .md ol { margin:0 0 10px; padding-left:24px; } .md li { margin:2px 0; }
@@ -1311,7 +1314,8 @@ function splitThink(text) {
 let thinkOpen = false;
 // `key` names the panel so redrawing the chat keeps it open and scrolled where the reader left it.
 function thinkHtml(think, thinking, live, key, cut) {
-  if (think === null) return '';
+  // No thinking at all (a model told not to think writes an empty block): no pill.
+  if (think === null || (!thinking && !think.trim())) return '';
   const n = words(think);
   const label = thinking ? `Thinking… ${plural(n, 'word')}` : cut ? `Stopped while thinking · ${plural(n, 'word')}` : `Thought it through · ${plural(n, 'word')}`;
   return `<details class="think" data-k="${key}"${live && thinkOpen ? ' open' : ''}${live ? ' ontoggle="thinkOpen = this.open"' : ''}><summary>${ic('psychology', 's18')}${label}</summary><div class="think-body">${esc(think) || '…'}</div></details>`;
@@ -1334,6 +1338,7 @@ function keepThinking(redraw) {
   });
 }
 function msgHtml(m, i) {
+  if (m.role === 'topic') return `<div class="topic-line">New topic${m.by ? ' · ' + esc(m.by) : ''} · ${new Date(m.at * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}</div>`;
   if (m.error) return `<div class="m bot err"><img class="bot-avatar" src="/icon.svg" alt=""><div class="body"><div class="who">Clamor</div>Couldn't answer: ${esc(m.error)}</div></div>`;
   if (m.role !== 'user') {
     const t = splitThink(m.content);
@@ -1440,7 +1445,7 @@ async function loadThread(force) {
     $('say').disabled = false; $('say').placeholder = 'Message Clamor';
   }
   $('private-note').hidden = !isPrivate(chatId);
-  $('chat-more').hidden = chatId === 'group';
+  $('chat-more').hidden = false;
   const [title, sub] = chatMeta(); $('chat-title').textContent = title; $('chat-sub').textContent = sub;
   const live = c.live ? c.live.text : null, liveStatus = c.live ? c.live.status : null;
   const key = chatId + '|' + c.messages.length + '|' + live + '|' + liveStatus + '|' + panel + '|' + (me?.reply_style);
@@ -1448,17 +1453,51 @@ async function loadThread(force) {
   const sameChat = shownKey.split('|')[0] === chatId, wasEnd = nearEnd(), keep = $('msgs').scrollTop;
   shownKey = key;
   keepThinking(() => {
-    $('msgs-inner').innerHTML = (c.messages.length ? c.messages.map(msgHtml).join('') : (live !== null || panel ? '' : emptyHtml())) + panel;
+    // Messages before the last "New topic" line: still there, greyed (the model no longer sees them).
+    const lastTopic = c.messages.map(m => m.role).lastIndexOf('topic');
+    const html = c.messages.map((m, i) => { const h = msgHtml(m, i); return i < lastTopic ? h.replace('class="m ', 'class="m old ') : h; }).join('');
+    $('msgs-inner').innerHTML = (c.messages.length ? html : (live !== null || panel ? '' : emptyHtml())) + panel;
     if (live !== null) $('msgs-inner').insertAdjacentHTML('beforeend', liveHtml(live, liveStatus));
   });
   if (!sameChat || wasEnd) toEnd(); else $('msgs').scrollTop = keep;
 }
 // A personal or private chat's menu: delete it (the group chat is everyone's and stays).
 window.chatMenu = () => {
-  const [title] = chatMeta();
-  overlay(`<h2>${esc(title)}</h2><div class="body"><div class="list">
-    <button class="item st danger" onclick="deleteChat()">${ic('delete', 'lead-icon')}<div class="text"><span class="h">Delete this chat</span><span class="s" style="color:inherit;opacity:.8">${isPrivate(chatId) ? 'Removed from this device' : 'Removed for you, on all your devices'}</span></div></button>
-  </div><div class="acts"><button class="btn text st" onclick="closeOverlay()">Close</button></div></div>`);
+  const [title] = chatMeta(), group = chatId === 'group', priv = isPrivate(chatId);
+  const topic = priv ? '' : `<button class="item st" onclick="newTopic()">${ic('edit_square', 'lead-icon')}<div class="text"><span class="h">New topic</span><span class="s">The model starts fresh from here; earlier messages stay, greyed${group ? ', for everyone' : ''}</span></div></button>`;
+  const copy = `<button class="item st" onclick="saveChat()">${ic('download', 'lead-icon')}<div class="text"><span class="h">Save a copy</span><span class="s">${inApp ? 'Copies the conversation as text' : 'Downloads the conversation as a text file'}</span></div></button>`;
+  const remove = group
+    ? (me.role !== 'member' ? `<button class="item st danger" onclick="clearGroup()">${ic('delete', 'lead-icon')}<div class="text"><span class="h">Clear the group chat</span><span class="s" style="color:inherit;opacity:.8">Every message goes, for everyone</span></div></button>` : '')
+    : `<button class="item st danger" onclick="deleteChat()">${ic('delete', 'lead-icon')}<div class="text"><span class="h">Delete this chat</span><span class="s" style="color:inherit;opacity:.8">${priv ? 'Removed from this device' : 'Removed for you, on all your devices'}</span></div></button>`;
+  overlay(`<h2>${esc(title)}</h2><div class="body"><div class="list">${topic}${copy}${remove}</div><div class="acts"><button class="btn text st" onclick="closeOverlay()">Close</button></div></div>`);
+};
+window.newTopic = async () => {
+  closeOverlay();
+  try { await api(chatUrl(chatId) + '/topic', 'POST'); shownKey = ''; await loadThread(true); snack('New topic: the model starts fresh from here'); } catch (e) { snack(String(e.message || e)); }
+};
+// The conversation as plain text: names, times, answers without their thinking.
+async function chatText(id) {
+  const c = await api(chatUrl(id));
+  const when = t => new Date(t * 1000).toLocaleString();
+  return c.messages.map(m => m.role === 'topic' ? `\n--- New topic${m.by ? ' (' + m.by + ')' : ''}, ${when(m.at)} ---\n`
+    : m.role === 'user' ? `[${when(m.at)}] ${m.by || 'You'}: ${m.content}`
+    : `[${when(m.at)}] Clamor: ${m.error ? '(could not answer: ' + m.error + ')' : splitThink(m.content).answer}${(m.sources || []).length ? '\n' + m.sources.map((s, i) => `  [${i + 1}] ${s.title} ${s.url}`).join('\n') : ''}`).join('\n\n');
+}
+window.saveChat = async () => {
+  closeOverlay();
+  try {
+    const text = await chatText(chatId), [title] = chatMeta();
+    if (inApp) { await navigator.clipboard.writeText(text); snack('Copied the conversation'); return; }
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
+    a.download = `${title.replace(/[^\w\- ]+/g, '').trim() || 'chat'} ${new Date().toISOString().slice(0, 10)}.txt`;
+    document.body.appendChild(a); a.click(); a.remove();
+  } catch (e) { snack(String(e.message || e)); }
+};
+window.clearGroup = async () => {
+  closeOverlay();
+  if (!await confirmDialog('Clear the group chat?', 'Every message goes, for everyone, and cannot be brought back. Save a copy first if you want one.', 'Clear', true)) return;
+  try { await api('/api/chats/group/clear', 'POST'); shownKey = ''; await loadThread(true); snack('Group chat cleared'); } catch (e) { snack(String(e.message || e)); }
 };
 window.deleteChat = async () => {
   closeOverlay();

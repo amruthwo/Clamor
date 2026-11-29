@@ -687,6 +687,34 @@ struct GenerateRequest {
 /// Cancels the request in the ring if the HTTP client goes away mid-generation.
 
 /// The running pipeline's head, its epoch, context length and tokenizer, if it can take requests.
+/// What a model that is not ready yet is doing, in plain words: who is downloading their part
+/// (and how far along), or loading it.
+fn loading_message(sw: &crate::coordinator::Swarm, p: &crate::pipeline::Pipeline) -> String {
+    use crate::pipeline::StageStatus;
+    let name = |id: &NodeId| sw.auth.profile.device_names.get(&id.0).cloned().unwrap_or_else(|| id.0.clone());
+    let model = p.model.trim_end_matches(".gguf");
+    let mut parts: Vec<String> = Vec::new();
+    for s in &p.stages {
+        match &s.status {
+            StageStatus::Fetching { done_bytes, total_bytes } if *total_bytes > 0 => parts.push(format!(
+                "{} is downloading its part ({}%, {:.1} of {:.1} GB)",
+                name(&s.node),
+                done_bytes * 100 / total_bytes,
+                *done_bytes as f64 / 1e9,
+                *total_bytes as f64 / 1e9
+            )),
+            StageStatus::Fetching { .. } => parts.push(format!("{} is downloading its part", name(&s.node))),
+            StageStatus::Loading => parts.push(format!("{} is loading its part", name(&s.node))),
+            _ => {}
+        }
+    }
+    if parts.is_empty() {
+        format!("{model} is still starting; try again in a moment")
+    } else {
+        format!("{model} is still starting: {}. Try again when it is ready (Models shows its progress).", parts.join("; "))
+    }
+}
+
 pub(crate) fn ready_pipeline(shared: &Shared) -> Result<(HeadHandle, u32, u32, Option<Arc<Tokenizer>>), (StatusCode, String)> {
     let sw = shared.lock().unwrap();
     let p = sw.pipeline.as_ref().ok_or((StatusCode::SERVICE_UNAVAILABLE, "no pipeline: POST /api/pipeline first".to_string()))?;
@@ -694,7 +722,7 @@ pub(crate) fn ready_pipeline(shared: &Shared) -> Result<(HeadHandle, u32, u32, O
         return Err((StatusCode::SERVICE_UNAVAILABLE, format!("pipeline failed: {f}")));
     }
     if !p.ready() {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, "pipeline is still loading".to_string()));
+        return Err((StatusCode::SERVICE_UNAVAILABLE, loading_message(&sw, p)));
     }
     // A paused device (on battery, owner busy) takes no new requests; running ones finish.
     for s in &p.stages {

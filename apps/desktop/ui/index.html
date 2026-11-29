@@ -216,6 +216,7 @@ function render() {
       <p class="muted" style="margin:0">On a device already in the swarm, open <b>Add device</b> and type the code it shows. Or the swarm's five-word passphrase.</p>
       <div class="field"><input id="join-secret" placeholder=" " autocomplete="off" autocapitalize="off"><label>Code or passphrase</label></div>
       <div class="field"><input id="join-name" placeholder=" " autocomplete="name"><label>Your name (shown to the others)</label></div>
+      <div class="field"><input id="join-device" placeholder=" " autocomplete="off" maxlength="40"><label>This ${mobile ? 'phone' : 'computer'}'s name (optional, e.g. Living room PC)</label></div>
       <div class="err" id="setup-err"></div>
       <button class="btn filled wide st" id="join-go" onclick="doJoin(false)">Join</button>
       <button class="btn text st" onclick="doJoin(true)">No code? Ask to join instead</button>${logBox()}`, "goStep('join')"),
@@ -277,8 +278,9 @@ window.doJoin = ask => {
   const secret = ask ? '' : $('join-secret').value.trim();
   if (!ask && !secret) { $('join-secret').focus(); return; }
   const name = $('join-name').value.trim() || null;
+  const deviceName = $('join-device').value.trim() || null;
   if (ask) { step = 'asking'; render(); }
-  busyBtn('join-go', 'Joining…', () => invoke('join_swarm', { swarm: chosen.name, address: chosen.address, secret, name }));
+  busyBtn('join-go', 'Joining…', () => invoke('join_swarm', { swarm: chosen.name, address: chosen.address, secret, name, deviceName }));
 };
 window.doStart = () => busyBtn('start-go', 'Starting…', () => invoke('start_swarm', { name: $('start-name').value.trim() || 'home', passphrase: $('start-pass').value.trim() || null }));
 window.cancelJoin = async () => { await invoke('reset'); step = 'code'; refresh(); };

@@ -85,6 +85,7 @@ pub async fn serve(bind: String, tls_bind: String, shared: Shared) -> anyhow::Re
         .route("/api/chats/{id}/topic", post(new_topic))
         .route("/api/chats/group/clear", post(clear_group))
         .route("/api/me/prefs", post(set_prefs))
+        .route("/api/update/check", post(update_check))
         .route("/api/chats/{id}/approve", post(approve_tool))
         .route("/api/mcp", get(list_mcp).post(add_mcp))
         .route("/api/mcp/{id}", axum::routing::delete(remove_mcp))
@@ -1480,6 +1481,43 @@ async fn set_prefs(State(shared): State<Shared>, Extension(caller): Extension<Ca
     }
     auth.save();
     Ok(Json(json!({ "ok": true })))
+}
+
+// ---------------------------------------------------------------- updates
+
+/// The last "is there a newer Clamor?" answer, and when: GitHub allows few unsigned requests an
+/// hour, so a burst of taps asks it once.
+static UPDATE_CHECKED: std::sync::Mutex<Option<(std::time::Instant, Value)>> = std::sync::Mutex::new(None);
+
+/// Check for a newer Clamor now (a tap on the version in Settings, in a browser). Answers
+/// `{"current", "latest", "available"}`; the coordinator's own entry shows it too.
+async fn update_check(State(shared): State<Shared>) -> ApiResult {
+    if let Some((at, v)) = UPDATE_CHECKED.lock().unwrap().clone() {
+        if at.elapsed() < Duration::from_secs(60) {
+            return Ok(Json(v));
+        }
+    }
+    let me = crate::build_info::current();
+    let current = me.version.clone();
+    let checked = tokio::task::spawn_blocking(move || crate::update::check(&crate::update::Source::github(), &me))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("could not reach GitHub to check: {e:#}")))?;
+    let (latest, available) = match checked {
+        crate::update::Check::Available(av) => (Some(av.version), true),
+        crate::update::Check::UpToDate { latest } | crate::update::Check::NoMatchingBuild { latest } => (Some(latest), false),
+        crate::update::Check::NoReleases => (None, false),
+    };
+    {
+        let mut sw = shared.lock().unwrap();
+        let me = sw.coordinator.clone();
+        if let Some(e) = sw.nodes.get_mut(&me) {
+            e.update_available = if available { latest.clone() } else { None };
+        }
+    }
+    let v = json!({ "current": current, "latest": latest, "available": available });
+    *UPDATE_CHECKED.lock().unwrap() = Some((std::time::Instant::now(), v.clone()));
+    Ok(Json(v))
 }
 
 // ---------------------------------------------------------------- tool servers (MCP)

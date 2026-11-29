@@ -374,7 +374,7 @@ window.changeSwarm = () => {
 // The dashboard (in the frame) asks for app things over postMessage.
 function tellDash() {
   const w = $('dash').contentWindow; if (!w || !st) return;
-  w.postMessage({ clamorApp: { autostart: mobile ? undefined : autostart, mobile, passphrase: st.passphrase || null } }, '*');
+  w.postMessage({ clamorApp: { autostart: mobile ? undefined : autostart, mobile, passphrase: st.passphrase || null, version: appVersion } }, '*');
 }
 addEventListener('message', e => {
   if (e.source !== $('dash').contentWindow || !e.data || typeof e.data !== 'object') return;
@@ -384,6 +384,7 @@ addEventListener('message', e => {
   else if (clamor === 'log') logSheet();
   else if (clamor === 'change-swarm') changeSwarm();
   else if (clamor === 'autostart') setAutostart(!!value);
+  else if (clamor === 'check-update') manualUpdateCheck();
   else if (clamor === 'open' && typeof value === 'string' && /^https:\/\//.test(value)) invoke('plugin:opener|open_url', { url: value }).catch(e => console.warn('open:', e));
 });
 
@@ -391,7 +392,7 @@ addEventListener('message', e => {
 // Checked a little after starting and then daily; nothing installs until the person presses
 // "Update now" (the app downloads the installer for how it is installed here, checks it against
 // the signed release manifest, and installs it).
-let upd = null;
+let upd = null, appVersion = '', canUpdate = true;
 const HOW = {
   rpm: 'Clamor downloads the new package and installs it; your computer asks for your password. Then Clamor restarts.',
   deb: 'Clamor downloads the new package and installs it; your computer asks for your password. Then Clamor restarts.',
@@ -419,10 +420,25 @@ function md(t) {
 }
 const store = { get: k => { try { return localStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch {} } };
 async function checkUpdate() {
-  try { const v = await invoke('update_check'); upd = v.update ? { ...v.update, kind: v.kind } : null; }
-  catch (e) { console.warn('update check:', e); return; }
+  try { const v = await invoke('update_check'); upd = v.update ? { ...v.update, kind: v.kind } : null; if (v.current) appVersion = v.current; canUpdate = !!v.kind; }
+  catch (e) { console.warn('update check:', e); return String(e); }
   $('upd').hidden = !upd || store.get('clamor-update-later') === upd.version;
   if (upd) $('upd-text').textContent = `Clamor ${upd.version} is available`;
+  tellDash(); // the dashboard shows this app's version in Settings
+}
+// Settings → the version, tapped: check now. An update opens its sheet at once (even one put off
+// with "Later"); otherwise the dashboard says this is the newest.
+async function manualUpdateCheck() {
+  const err = await checkUpdate();
+  const w = $('dash').contentWindow;
+  const reply = m => w && w.postMessage({ clamorUpdate: m }, '*');
+  if (err) return reply({ state: 'error', message: err });
+  if (!canUpdate) return reply({ state: 'error', message: "this copy of Clamor can't update itself (not installed from a release)" });
+  if (!upd) return reply({ state: 'none', current: appVersion });
+  store.set('clamor-update-later', '');
+  $('upd').hidden = false;
+  reply({ state: 'available', version: upd.version });
+  $('upd-open').onclick();
 }
 $('upd-later').onclick = () => { if (upd) store.set('clamor-update-later', upd.version); $('upd').hidden = true; };
 $('upd-open').onclick = () => {

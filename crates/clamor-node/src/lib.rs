@@ -12,6 +12,7 @@ mod discovery;
 mod generate;
 pub mod online;
 pub mod extract;
+pub mod copies;
 pub mod mcp;
 pub mod rates;
 mod gpu;

@@ -811,11 +811,22 @@ async fn pipeline_stop(State(shared): State<Shared>, Query(q): Query<StopQuery>)
     let mut sw = shared.lock().unwrap();
     let gone: Vec<pipeline::Pipeline> = match q.epoch {
         Some(e) => {
-            let (gone, keep) = std::mem::take(&mut sw.pipelines).into_iter().partition(|p| p.epoch == e);
+            // A model's first stops it with all its copies; a copy stops on its own, and its
+            // device is left alone for a while (else a new copy would start there).
+            let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut sw.pipelines).into_iter().partition(|p| p.epoch == e || p.group == e);
             sw.pipelines = keep;
+            for p in gone.iter().filter(|p| p.group != p.epoch) {
+                for s in p.stages.iter().filter(|s| s.layer_end > s.layer_start) {
+                    sw.copy_backoff.insert((p.group, s.node.clone()), std::time::Instant::now());
+                }
+            }
+            sw.copy_groups.remove(&e);
             gone
         }
-        None => std::mem::take(&mut sw.pipelines),
+        None => {
+            sw.copy_groups.clear();
+            std::mem::take(&mut sw.pipelines)
+        }
     };
     let epochs: Vec<u32> = gone.iter().map(|p| p.epoch).collect();
     for p in gone {
@@ -867,6 +878,10 @@ fn loading_message(sw: &crate::coordinator::Swarm, p: &crate::pipeline::Pipeline
 pub(crate) fn ready_pipeline(shared: &Shared) -> Result<(HeadHandle, u32, u32, Option<Arc<Tokenizer>>), (StatusCode, String)> {
     let sw = shared.lock().unwrap();
     let p = sw.pipeline().ok_or((StatusCode::SERVICE_UNAVAILABLE, "no pipeline: POST /api/pipeline first".to_string()))?;
+    // The copy of the model that will answer soonest (the model itself when it has no copies).
+    if let Some(c) = crate::copies::pick(&sw, p.group) {
+        return Ok((c.head.clone().unwrap(), c.epoch, c.n_ctx, c.tokenizer.clone()));
+    }
     if let Some(f) = p.failure() {
         return Err((StatusCode::SERVICE_UNAVAILABLE, format!("pipeline failed: {f}")));
     }
@@ -1689,7 +1704,15 @@ async fn overview(State(shared): State<Shared>, Extension(caller): Extension<Cal
             "can_skip_thinking": tok.is_some_and(clamor_engine_ggml::template_can_skip_thinking),
             "thinks": tok.is_some_and(|t| t.chat_template.as_deref().is_some_and(|c| c.contains("<think>"))),
             "uses_tools": tok.is_some_and(clamor_engine_ggml::template_supports_tools),
-            "request_settings": p.request_settings })
+            "request_settings": p.request_settings,
+            // Devices running a copy of it (each answers its own requests), and how many requests
+            // each copy has now.
+            "copies": sw.pipelines.iter().filter(|c| c.group == p.group && c.epoch != p.epoch).map(|c| json!({
+                "devices": c.stages.iter().filter(|s| s.layer_end > s.layer_start).map(|s| s.node.0.clone()).collect::<Vec<_>>(),
+                "state": if c.failure().is_some() { "failed" } else if c.ready() { "ready" } else { "loading" },
+                "busy": c.head.as_ref().map(|h| h.active()).unwrap_or(0),
+            })).collect::<Vec<_>>(),
+            "busy": p.head.as_ref().map(|h| h.active()).unwrap_or(0) })
     });
     let status = match sw.pipeline() {
         Some(p) if p.failure().is_some() => "problem",

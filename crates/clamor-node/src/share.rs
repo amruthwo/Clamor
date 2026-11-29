@@ -12,7 +12,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, Query, State};
-use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -24,6 +24,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
@@ -161,22 +162,36 @@ async fn slice(State(s): State<Shared>, UrlPath(name): UrlPath<String>, Query(q)
         Ok(Err(e)) => return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
-    let len = plan.total_len;
+    let total = plan.total_len;
+    // A piece of it ("Range: bytes=a-b"): devices download a part over several connections.
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).and_then(|r| parse_range(r, total));
+    let (start, len) = range.unwrap_or((0, total));
     let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(8);
     tokio::task::spawn_blocking(move || {
         let mut out = std::io::BufWriter::with_capacity(1 << 20, ChannelWriter(tx.clone()));
-        let r = std::fs::File::open(&path).and_then(|mut f| plan.write_to(&mut f, &mut out)).and_then(|_| out.flush());
+        let r = std::fs::File::open(&path).and_then(|mut f| plan.write_range(&mut f, &mut out, start, len)).and_then(|_| out.flush());
         if let Err(e) = r {
             let _ = tx.blocking_send(Err(e));
         }
     });
     let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
-    Response::builder()
+    let mut resp = Response::builder()
         .header("content-type", "application/octet-stream")
         .header("content-length", len)
-        .header(MODEL_ID_HEADER, id)
-        .body(body)
-        .unwrap()
+        .header("accept-ranges", "bytes")
+        .header(MODEL_ID_HEADER, id);
+    if range.is_some() {
+        resp = resp.status(StatusCode::PARTIAL_CONTENT).header("content-range", format!("bytes {start}-{}/{total}", start + len - 1));
+    }
+    resp.body(body).unwrap()
+}
+
+/// "bytes=a-b" or "bytes=a-" within `total`: (start, length). Anything else: the whole thing.
+fn parse_range(r: &str, total: u64) -> Option<(u64, u64)> {
+    let (a, b) = r.trim().strip_prefix("bytes=")?.split_once('-')?;
+    let start: u64 = a.trim().parse().ok()?;
+    let end: u64 = if b.trim().is_empty() { total.checked_sub(1)? } else { b.trim().parse::<u64>().ok()?.min(total.checked_sub(1)?) };
+    (start <= end).then(|| (start, end - start + 1))
 }
 
 /// The whole model file (a handover: this device is leaving with the swarm's only copy).
@@ -297,50 +312,153 @@ pub fn fetch_slice(source: &str, name: &str, model_id: &str, layers: std::ops::R
         return Ok(());
     }
     let url = format!("{}/models/{}/slice?start={}&end={}&embed={}", source.trim_end_matches('/'), url_escape(name), layers.start, layers.end, embed);
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(10))).http_status_as_error(false).build().into();
-    let mut req = agent.get(&url);
-    if let Some(h) = sign(key, &url) {
-        req = req.header(crate::auth::SHARE_AUTH_HEADER, h);
-    }
-    let mut resp = req.call().with_context(|| format!("GET {url}"))?;
-    let status = resp.status();
-    if !status.is_success() {
-        let msg = resp.body_mut().read_to_string().unwrap_or_default();
-        bail!("{source} refused the slice ({status}): {msg}");
-    }
-    let got_id = resp.headers().get(MODEL_ID_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    if got_id != model_id {
-        bail!("{source} has a different {name} (model id {got_id}, expected {model_id})");
-    }
-    let total: u64 = resp.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).ok_or_else(|| anyhow!("no content-length from {source}"))?;
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(10))).timeout_recv_body(Some(Duration::from_secs(120))).http_status_as_error(false).build().into();
+    let auth = sign(key, &url);
+    let get = |range: Option<(u64, u64)>| -> Result<ureq::http::Response<ureq::Body>> {
+        let mut req = agent.get(&url);
+        if let Some(h) = &auth {
+            req = req.header(crate::auth::SHARE_AUTH_HEADER, h);
+        }
+        if let Some((a, n)) = range {
+            req = req.header("range", format!("bytes={a}-{}", a + n - 1));
+        }
+        let mut resp = req.call().with_context(|| format!("GET {url}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let msg = resp.body_mut().read_to_string().unwrap_or_default();
+            bail!("{source} refused the slice ({status}): {msg}");
+        }
+        let got_id = resp.headers().get(MODEL_ID_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        if got_id != model_id {
+            bail!("{source} has a different {name} (model id {got_id}, expected {model_id})");
+        }
+        Ok(resp)
+    };
     std::fs::create_dir_all(dest.parent().unwrap())?;
     let part = dest.with_extension("gguf.part");
-    let mut out = std::io::BufWriter::new(std::fs::File::create(&part)?);
-    let mut body = resp.body_mut().with_config().limit(total + 1).reader();
-    let mut buf = vec![0u8; 1 << 20];
-    let (mut done, mut last) = (0u64, std::time::Instant::now());
+    // The first piece says how big the whole is (a device without pieces sends it all at once).
+    let piece = piece_bytes();
+    let mut first = get(Some((0, piece)))?;
+    let total: u64 = match first.headers().get("content-range").and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit('/').next()?.parse().ok()) {
+        Some(t) if first.status() == ureq::http::StatusCode::PARTIAL_CONTENT => t,
+        _ => {
+            // An older device: one stream.
+            let total: u64 = first.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).ok_or_else(|| anyhow!("no content-length from {source}"))?;
+            let r = receive(&mut first, &part, 0, total, &AtomicU64::new(0), &mut progress, total);
+            return finish(r, &part, dest, source, name, total, &mut progress);
+        }
+    };
+    let file = std::fs::File::create(&part)?;
+    file.set_len(total)?;
+    drop(file);
+    let done = AtomicU64::new(0);
     progress(0, total);
-    loop {
-        let n = body.read(&mut buf)?;
+    let first_len = piece.min(total);
+    let r = receive(&mut first, &part, 0, first_len, &done, &mut |_, _| {}, total).and_then(|()| {
+        // The rest in pieces, over CONNECTIONS connections at once.
+        let pieces: Mutex<std::collections::VecDeque<(u64, u64)>> = Mutex::new((first_len..total).step_by(piece as usize).map(|a| (a, piece.min(total - a))).collect());
+        let failed: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+        let working = std::sync::atomic::AtomicUsize::new(CONNECTIONS);
+        std::thread::scope(|sc| {
+            for _ in 0..CONNECTIONS {
+                sc.spawn(|| {
+                    while failed.lock().unwrap().is_none() {
+                        let Some((a, n)) = pieces.lock().unwrap().pop_front() else { break };
+                        // A piece that fails is fetched again (twice at most); its bytes are
+                        // uncounted by `receive`, so progress stays true.
+                        let mut tries = 0;
+                        let r = loop {
+                            match get(Some((a, n))).and_then(|mut resp| receive(&mut resp, &part, a, n, &done, &mut |_, _| {}, total)) {
+                                Ok(()) => break Ok(()),
+                                Err(e) if tries >= 2 => break Err(e),
+                                Err(_) => {
+                                    tries += 1;
+                                    std::thread::sleep(Duration::from_secs(1));
+                                }
+                            }
+                        };
+                        if let Err(e) = r {
+                            failed.lock().unwrap().get_or_insert(e);
+                        }
+                    }
+                    working.fetch_sub(1, Ordering::Relaxed);
+                });
+            }
+            // Progress every half second until every connection has finished.
+            while working.load(Ordering::Relaxed) > 0 {
+                std::thread::sleep(Duration::from_millis(500));
+                progress(done.load(Ordering::Relaxed).min(total), total);
+            }
+        });
+        match failed.into_inner().unwrap() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    });
+    let got = done.load(Ordering::Relaxed);
+    finish(r.and_then(|()| if got == total { Ok(()) } else { Err(anyhow!("{source} sent {got} of {total} bytes of {name}")) }), &part, dest, source, name, total, &mut progress)
+}
+
+/// Pieces a download is split into, and how many it fetches at once: on Wi-Fi, several
+/// connections together get more of the link than one.
+const PIECE_BYTES: u64 = 32 << 20;
+const CONNECTIONS: usize = 4;
+
+/// Test hook: CLAMOR_TEST_PIECE_BYTES (tiny test models are far smaller than a piece).
+fn piece_bytes() -> u64 {
+    std::env::var("CLAMOR_TEST_PIECE_BYTES").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(PIECE_BYTES)
+}
+
+/// Read `len` bytes of `resp` into `part` at `at`, counting them in `done` (and uncounting them
+/// if it fails, so a retry counts afresh).
+fn receive(resp: &mut ureq::http::Response<ureq::Body>, part: &Path, at: u64, len: u64, done: &AtomicU64, progress: &mut dyn FnMut(u64, u64), total: u64) -> Result<()> {
+    let mut got = 0u64;
+    let r = receive_counted(resp, part, at, len, done, progress, total, &mut got);
+    if r.is_err() {
+        done.fetch_sub(got, Ordering::Relaxed);
+    }
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn receive_counted(resp: &mut ureq::http::Response<ureq::Body>, part: &Path, at: u64, len: u64, done: &AtomicU64, progress: &mut dyn FnMut(u64, u64), total: u64, got: &mut u64) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(part)?;
+    f.seek(SeekFrom::Start(at))?;
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, f);
+    let mut body = resp.body_mut().with_config().limit(len + 1).reader();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut last = std::time::Instant::now();
+    while *got < len {
+        let n = body.read(&mut buf[..(len - *got).min(1 << 20) as usize])?;
         if n == 0 {
-            break;
+            bail!("the connection ended after {got} of {len} bytes");
         }
         out.write_all(&buf[..n])?;
-        done += n as u64;
+        *got += n as u64;
+        done.fetch_add(n as u64, Ordering::Relaxed);
         if last.elapsed() > Duration::from_millis(500) {
-            progress(done, total);
+            progress(done.load(Ordering::Relaxed), total);
             last = std::time::Instant::now();
         }
     }
     out.flush()?;
-    drop(out);
-    if done != total {
-        let _ = std::fs::remove_file(&part);
-        bail!("{source} sent {done} of {total} bytes of {name}");
-    }
-    progress(done, total);
-    std::fs::rename(&part, dest)?;
     Ok(())
+}
+
+/// Keep the finished file, or remove the partial one and say why.
+fn finish(r: Result<()>, part: &Path, dest: &Path, source: &str, name: &str, total: u64, progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
+    match r {
+        Ok(()) => {
+            progress(total, total);
+            std::fs::rename(part, dest)?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(part);
+            Err(e.context(format!("downloading {name} from {source}")))
+        }
+    }
 }
 
 /// Copy the whole model file `name` from `source` into `models_dir` (a handover), checking that
@@ -432,6 +550,17 @@ mod tests {
         let kh = crate::auth::key_hex(&k.verifying_key());
         assert!(crate::auth::verify_share_request(&h, "/models/m%20x.gguf/slice?start=0&end=2&embed=false", |x| x == kh).is_ok());
         assert!(sign(None, "http://h/x").is_none());
+    }
+
+    #[test]
+    fn ranges_are_read() {
+        assert_eq!(parse_range("bytes=0-99", 1000), Some((0, 100)));
+        assert_eq!(parse_range("bytes=900-", 1000), Some((900, 100)));
+        assert_eq!(parse_range("bytes=900-5000", 1000), Some((900, 100)), "clipped to the end");
+        assert_eq!(parse_range("bytes=5-4", 1000), None);
+        assert_eq!(parse_range("bytes=1000-", 1000), None, "past the end");
+        assert_eq!(parse_range("items=0-1", 1000), None);
+        assert_eq!(parse_range("bytes=0-1", 0), None);
     }
 
     #[test]

@@ -36,12 +36,23 @@ struct Slot {
     rings: std::collections::HashMap<u32, AbortHandle>,
 }
 impl Slot {
+    /// Tell the phone app what this device is doing (CLAMOR_BUSY_FILE, set by the Android app):
+    /// "<starting 0/1> <running 0/1>". It keeps Wi-Fi at full speed while either is 1, and the
+    /// phone awake while a part is starting (downloading or loading), so a download with the
+    /// screen off is not slowed by Wi-Fi power saving.
+    fn tell_device(&self) {
+        if let Some(f) = std::env::var_os("CLAMOR_BUSY_FILE") {
+            let _ = std::fs::write(f, format!("{} {}\n", u8::from(self.loading.is_some()), u8::from(self.running.is_some())));
+        }
+    }
+
     fn stop(&mut self) {
         for h in [self.loading.take(), self.running.take()].into_iter().flatten().chain(self.rings.drain().map(|(_, h)| h)) {
             h.abort();
         }
         self.exec = None;
         self.epoch = None;
+        self.tell_device();
     }
 }
 impl Drop for Slot {
@@ -339,6 +350,7 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
                         println!("stage {stage_index} of {model} ready (epoch {epoch}, loaded in {load_ms} ms)");
                         slot.loading = None;
                         slot.running = Some(abort);
+                        slot.tell_device();
                         slot.exec = Some(exec);
                         write_msg(&mut wr, &Message::ShardReady { model, epoch, stage_index, load_ms, linked: false }).await?;
                     } else {
@@ -442,6 +454,7 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
                         let a = Assignment { model, epoch, session, stage_index, stage_count, layer_start, layer_end, listen_port, downstream, act_dtype, n_ctx, embed, sampling, source, model_id, max_requests, need_bytes, upstream_tls, downstream_tls, device, policy };
                         slot.epoch = Some(epoch);
                         slot.loading = Some(spawn_stage(engine.clone(), a, stx.clone()));
+                        slot.tell_device();
                     }
                     Message::RingJoin { ring, epoch, session, stage_index, stage_count, layers, listen_port, downstream, upstream_tls, downstream_tls } => {
                         // Part of the stage this device already runs, in the middle of someone's

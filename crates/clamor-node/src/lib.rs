@@ -13,6 +13,7 @@ mod generate;
 pub mod online;
 pub mod extract;
 pub mod mcp;
+pub mod rates;
 mod gpu;
 mod member;
 mod neighbour;

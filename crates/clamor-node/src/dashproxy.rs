@@ -42,6 +42,8 @@ pub async fn serve(bind: &str, target: Shared, private: crate::private::Shared) 
         .route("/api/private/chats/{id}", get(private_get).delete(private_delete))
         .route("/api/private/chats/{id}/messages", post(private_send))
         .route("/api/private/chats/{id}/stop", post(private_stop))
+        // Documents are read here too, on this device: a file attached in the app never leaves it.
+        .route("/api/extract", post(crate::extract::handler).layer(axum::extract::DefaultBodyLimit::max(crate::extract::MAX_FILE + (1 << 20))))
         .with_state(private);
     let app = axum::Router::new().fallback(forward).with_state(target).merge(local);
     tokio::spawn(async move {

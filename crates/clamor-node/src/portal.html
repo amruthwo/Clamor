@@ -1363,10 +1363,24 @@ function splitFiles(content) {
 }
 const kb = n => n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
 let attached = [];
-const TEXT_TYPES = /\.(txt|md|markdown|csv|tsv|json|jsonl|yaml|yml|toml|ini|cfg|conf|log|xml|html?|css|js|mjs|ts|tsx|jsx|py|rs|go|java|kt|c|h|cc|cpp|hpp|cs|rb|php|swift|sh|bash|zsh|ps1|sql|r|lua|pl|tex|rst|org|srt|vtt)$/i;
+const TEXT_TYPES = /\.(txt|md|markdown|csv|tsv|json|jsonl|yaml|yml|toml|ini|cfg|conf|log|xml|css|js|mjs|ts|tsx|jsx|py|rs|go|java|kt|c|h|cc|cpp|hpp|cs|rb|php|swift|sh|bash|zsh|ps1|sql|r|lua|pl|tex|rst|org|srt|vtt)$/i;
+// Documents whose text Clamor reads out (on this device in the app): Word, LibreOffice, Excel,
+// PowerPoint, EPUB, web pages, RTF and PDF.
+const DOC_TYPES = /\.(docx|docm|odt|xlsx|xlsm|ods|pptx|odp|epub|html?|xhtml|rtf|pdf)$/i;
 async function addFiles(list) {
   for (const file of list) {
-    if (/\.pdf$/i.test(file.name)) { snack(`${file.name}: PDFs are not supported yet; paste its text instead`); continue; }
+    if (DOC_TYPES.test(file.name)) {
+      if (file.size > 20 * 1048576) { snack(`${file.name} is too big (${kb(file.size)}; up to 20 MB)`); continue; }
+      snack(`Reading ${file.name}…`);
+      try {
+        const r = await fetch('/api/extract?name=' + encodeURIComponent(file.name), { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: file });
+        if (!r.ok) { snack(await r.text()); continue; }
+        const d = await r.json();
+        attached.push({ name: file.name.replace(/[\n\r]/g, ' ').slice(0, 120), text: d.text });
+        if (d.truncated) snack(`${file.name}: only the first 512 KB of its text is used`);
+      } catch (e) { snack(`Couldn't read ${file.name}`); }
+      continue;
+    }
     if (file.size > 512 * 1024) { snack(`${file.name} is too big (${kb(file.size)}; up to 512 KB)`); continue; }
     let text;
     try { text = await file.text(); } catch { snack(`Couldn't read ${file.name}`); continue; }

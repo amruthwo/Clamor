@@ -415,7 +415,7 @@ fn a_model_on_one_device_is_shared_with_the_others() {
     let coord = spawn_env(&dir, "coordinator", &["coordinator", "--passphrase", "tiny-test-words", "--id", "coord", "--bind", &ctrl_s, "--portal", &portal_s, "--models", &coord_models, "--cache-dir", &coord_cache, "--data-port", &data_s, "--quick-bench", "--no-update-check", "--config-dir", &cfg_dir(&dir, "coordinator"), "--participation", "full", "--allow-battery", "--priority", "normal"], PIECES);
     wait_for("the portal", Duration::from_secs(120), &[&coord], || TcpStream::connect(("127.0.0.1", portal)).is_ok());
     let a = spawn_env(&dir, "member-a", &["join", &ctrl_s, "--passphrase", "tiny-test-words", "--id", "a", "--models", &a_models, "--cache-dir", &a_cache, "--no-update-check", "--config-dir", &cfg_dir(&dir, "member-a"), "--participation", "full", "--allow-battery", "--priority", "normal"], PIECES);
-    let b = spawn(&dir, "member-b", &["join", &ctrl_s, "--passphrase", "tiny-test-words", "--id", "b", "--models", &b_models, "--cache-dir", &b_cache, "--no-update-check", "--config-dir", &cfg_dir(&dir, "member-b"), "--participation", "full", "--allow-battery", "--priority", "normal"]);
+    let b = spawn_env(&dir, "member-b", &["join", &ctrl_s, "--passphrase", "tiny-test-words", "--id", "b", "--models", &b_models, "--cache-dir", &b_cache, "--no-update-check", "--config-dir", &cfg_dir(&dir, "member-b"), "--participation", "full", "--allow-battery", "--priority", "normal"], HOLDER);
     let all = [&coord, &a, &b];
     let mut b_share = 0;
     wait_for("members to finish the muster", Duration::from_secs(120), &all, || {
@@ -1362,7 +1362,11 @@ fn a_leaving_device_hands_over_its_only_copy() {
 
 /// Downloads in odd-sized pieces over several connections (real pieces are 32 MB: bigger than a
 /// whole test model).
-const PIECES: &[(&str, &str)] = &[("CLAMOR_TEST_PIECE_BYTES", "4099")];
+/// Each piece also waits a moment, so a download outlasts the holder's signature window (see
+/// HOLDER): every piece must carry its own fresh signature.
+const PIECES: &[(&str, &str)] = &[("CLAMOR_TEST_PIECE_BYTES", "4099"), ("CLAMOR_TEST_PIECE_DELAY_MS", "400")];
+/// The device holding the model accepts a signed request for 2 s only (5 minutes for real).
+const HOLDER: &[(&str, &str)] = &[("CLAMOR_TEST_SHARE_WINDOW_SECS", "2")];
 
 /// A coordinator and one member for the ring-linking tests, the member started with `member_env`.
 /// Returns the processes and the portal port, once the member has finished the muster.

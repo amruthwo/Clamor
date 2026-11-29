@@ -46,7 +46,7 @@ files. The model reads their text with your message; the chat shows each as a ch
 - A long document fills the model's context quickly: a model started with a longer context
   (Models) can take more of it.
 
-**How the model answers you** (Settings → Preferences):
+**How the model answers you** (the **Models** tab, under the running model; just for you):
 - **Answers: Precise, Balanced or Creative.** Balanced (the default) uses the model makers'
   recommended settings; Precise sticks to the most likely words (steady answers, good for facts and
   code); Creative chooses more freely (stories, ideas).
@@ -54,8 +54,12 @@ files. The model reads their text with your message; the chat shows each as a ch
   better for hard questions but slower. Turn it off for quick answers. DeepSeek R1 models always
   think. Thinking models no longer pick only the single most likely word, which made them go round
   in circles.
-- Both need every device in the swarm on Clamor 0.8.3 or later, and do not apply to private chats
-  yet.
+- The chat box has a shortcut for thinking (the head button next to **+**) when the running model
+  can switch it: lit means the model thinks first. The card on the Models tab says when a model
+  can't switch (Llama doesn't think; DeepSeek R1 always does).
+- **Online mode** is on the same card ([Online mode](online-mode.md)).
+- Answers and thinking need every device in the swarm on Clamor 0.9.0 or later, and do not apply to
+  private chats yet.
 
 Replies appear **as the model writes them**. If you prefer to read a reply only once it is
 finished, choose **All at once** in **Settings → Preferences**; you then see how far it has got ("Writing… 120 words so far"). Either way, **Stop**

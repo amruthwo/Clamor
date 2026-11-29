@@ -1618,7 +1618,13 @@ async fn overview(State(shared): State<Shared>, Extension(caller): Extension<Cal
     }
     let model = sw.pipeline.as_ref().map(|p| {
         let state = if p.failure().is_some() { "failed" } else if p.ready() { "ready" } else { "loading" };
-        json!({ "name": p.model, "state": state, "failure": p.failure(), "devices": p.stages.iter().map(|s| s.node.0.clone()).collect::<Vec<_>>(), "need_bytes": p.stages.iter().map(|s| s.need_bytes).sum::<u64>() })
+        // What the person's answer settings can do with this model.
+        let tok = p.tokenizer.as_deref();
+        json!({ "name": p.model, "state": state, "failure": p.failure(), "devices": p.stages.iter().map(|s| s.node.0.clone()).collect::<Vec<_>>(), "need_bytes": p.stages.iter().map(|s| s.need_bytes).sum::<u64>(),
+            "can_skip_thinking": tok.is_some_and(clamor_engine_ggml::template_can_skip_thinking),
+            "thinks": tok.is_some_and(|t| t.chat_template.as_deref().is_some_and(|c| c.contains("<think>"))),
+            "uses_tools": tok.is_some_and(clamor_engine_ggml::template_supports_tools),
+            "request_settings": p.request_settings })
     });
     let status = match sw.pipeline.as_ref() {
         Some(p) if p.failure().is_some() => "problem",

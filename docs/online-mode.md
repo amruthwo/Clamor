@@ -3,7 +3,7 @@
 With online mode on, the model may search the web while it answers you, then answers from what
 it found and lists its sources as links under the reply.
 
-**Turn it on:** Settings → Preferences → **Online mode**. It is your own choice: it applies to the
+**Turn it on:** the **Models** tab → How the model answers you → **Online mode**. It is your own choice: it applies to the
 replies to your messages, in your chats and in the group chat, and is off until you turn it on.
 
 ## How it works

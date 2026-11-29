@@ -533,6 +533,10 @@ pub enum Message {
         /// the CPU. Older nodes ignore it and use the CPU.
         #[serde(default)]
         device: Option<String>,
+        /// Keep the stages of other running models (a coordinator that runs several at once).
+        /// Older coordinators leave it out: a new assignment replaces whatever ran before.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_others: bool,
     },
     /// Download progress of a stage's slice.
     ShardProgress {
@@ -785,6 +789,7 @@ mod tests {
             max_requests: Some(4),
             need_bytes: Some(1 << 30),
             device: Some("Vulkan0".into()),
+            keep_others: true,
         };
         let mut buf = Vec::new();
         write_frame(&mut buf, &msg).unwrap();

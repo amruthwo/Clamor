@@ -190,7 +190,7 @@ fn coordinator_and_two_members_generate_through_the_api() {
     std::fs::create_dir_all(&dir).unwrap();
     let Some(greedy) = python_fixture(&dir) else { return };
     let models = dir.display().to_string();
-    let (ctrl, portal, data) = (free_port(), free_port(), free_port_run(3));
+    let (ctrl, portal, data) = (free_port(), free_port(), free_port_run(6));
     let (ctrl_s, portal_s, data_s) = (format!("127.0.0.1:{ctrl}"), format!("127.0.0.1:{portal}"), data.to_string());
 
     let coord = spawn(&dir, "coordinator", &["coordinator", "--swarm", "t", "--passphrase", "tiny-test-words", "--id", "coord", "--bind", &ctrl_s, "--portal", &portal_s, "--models", &models, "--data-port", &data_s, "--quick-bench", "--no-update-check", "--config-dir", &cfg_dir(&dir, "coordinator"), "--participation", "full", "--allow-battery", "--priority", "normal"]);
@@ -289,6 +289,34 @@ fn coordinator_and_two_members_generate_through_the_api() {
     assert!(imp["model"]["fits_without"].is_boolean() && imp["only_copies"].is_array(), "{imp}");
     assert_eq!(http(portal, "GET", "/api/nodes/ghost/impact", None).0, 404);
     assert_eq!(http(portal, "POST", "/api/chats/group/messages", Some(json!({ "content": "  " }))).0, 400);
+
+    // Several models at once: another copy runs alongside (add), a holding a stage of each.
+    let epoch_main = p2["pipeline"]["epoch"].as_u64().unwrap();
+    let (st, r) = http(portal, "POST", "/api/pipeline", Some(json!({ "model": "tiny.gguf", "ctx": 64, "add": true, "stages": [{ "node": "coord", "layers": [0, 2] }, { "node": "a", "layers": [2, 4] }] })));
+    assert_eq!(st, 200, "{r}");
+    let epoch_added = r["pipeline"]["epoch"].as_u64().unwrap();
+    wait_for("both models", Duration::from_secs(120), &all, || {
+        let (_, r) = http(portal, "GET", "/api/pipeline", None);
+        let ps = r["pipelines"].as_array().cloned().unwrap_or_default();
+        assert!(ps.iter().all(|p| p["failure"].is_null()), "{r}");
+        ps.len() == 2 && ps.iter().all(|p| p["ready"] == true)
+    });
+    let (_, r) = http(portal, "GET", "/api/pipeline", None);
+    let ports: std::collections::HashSet<&str> = r["pipelines"].as_array().unwrap().iter().flat_map(|p| p["pipeline"]["stages"].as_array().unwrap()).map(|s| s["addr"].as_str().unwrap().rsplit(':').next().unwrap()).collect();
+    assert_eq!(ports.len(), 5, "every stage of both models has its own port: {r}");
+    assert_eq!(r["pipeline"]["epoch"].as_u64(), Some(epoch_main), "the first is still the main one");
+    assert_eq!(generate(), greedy, "the first model, with another running alongside");
+    // Stopping one leaves the other: a's stage of the added model survives the release.
+    let (st, r) = http(portal, "DELETE", &format!("/api/pipeline?epoch={epoch_main}"), None);
+    assert_eq!((st, &r["released"]), (200, &json!([epoch_main])), "{r}");
+    let (_, r) = http(portal, "GET", "/api/pipeline", None);
+    assert_eq!((r["pipelines"].as_array().map(|p| p.len()), r["pipeline"]["epoch"].as_u64(), r["ready"].as_bool()), (Some(1), Some(epoch_added), Some(true)), "{r}");
+    assert_eq!(generate(), greedy, "the added model on its own");
+    // Back to one model for the rest of the test (a start without "add" replaces every model).
+    let p2 = start(json!([{ "node": "coord", "layers": [0, 1] }, { "node": "a", "layers": [1, 3] }, { "node": "b", "layers": [3, 4] }]));
+    let (_, r) = http(portal, "GET", "/api/pipeline", None);
+    assert_eq!(r["pipelines"].as_array().map(|p| p.len()), Some(1), "{r}");
+    let _ = p2;
 
     // Limits: a at the smallest RAM share (5%), asked for a 16M-token context (~8 GB of KV cache
     // per request for its two layers): refused up front with the numbers, not loaded until the

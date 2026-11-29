@@ -39,7 +39,7 @@ pub fn error(status: StatusCode, message: &str, code: &str) -> Response {
 /// The running model's name, as the API calls it.
 fn model_name(shared: &Shared) -> Option<String> {
     let sw = shared.lock().unwrap();
-    sw.pipeline.as_ref().map(|p| p.model.trim_end_matches(".gguf").to_string())
+    sw.pipeline().map(|p| p.model.trim_end_matches(".gguf").to_string())
 }
 
 pub async fn models(State(shared): State<Shared>) -> Json<Value> {
@@ -99,7 +99,7 @@ fn sampling_of(shared: &Shared, f: &SamplingFields, thinking: bool) -> Option<cl
     if f.temperature.is_none() && f.top_p.is_none() && f.top_k.is_none() && f.seed.is_none() && f.presence_penalty.is_none() && f.frequency_penalty.is_none() {
         return None;
     }
-    let model = shared.lock().unwrap().pipeline.as_ref().filter(|p| p.request_settings).map(|p| p.model.clone())?;
+    let model = shared.lock().unwrap().pipeline().filter(|p| p.request_settings).map(|p| p.model.clone())?;
     let mut s = crate::generate::chat_sampling(&model, "balanced", thinking);
     if let Some(t) = f.temperature {
         s.temperature = t.clamp(0.0, 2.0);

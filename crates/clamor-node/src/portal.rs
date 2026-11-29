@@ -344,7 +344,7 @@ struct DeleteReq {
 async fn delete_model(State(shared): State<Shared>, Json(req): Json<DeleteReq>) -> ApiResult {
     let (local, deleted, skipped, name) = {
         let sw = shared.lock().unwrap();
-        let running = sw.pipeline.as_ref().is_some_and(|p| p.model_id.as_deref() == Some(req.id.as_str()) || sw.nodes.values().any(|e| e.models.iter().any(|m| m.id == req.id && m.name == p.model)));
+        let running = sw.pipeline().is_some_and(|p| p.model_id.as_deref() == Some(req.id.as_str()) || sw.nodes.values().any(|e| e.models.iter().any(|m| m.id == req.id && m.name == p.model)));
         if running {
             return Err((StatusCode::CONFLICT, "that model is running: stop it first".into()));
         }
@@ -598,7 +598,7 @@ async fn remove(State(shared): State<Shared>, Path(id): Path<String>, body: axum
 /// handovers, downloads), with progress.
 async fn swarm_map(State(shared): State<Shared>) -> Json<Value> {
     let sw = shared.lock().unwrap();
-    let model = sw.pipeline.as_ref().map(|p| {
+    let model = sw.pipeline().map(|p| {
         json!({
             "name": p.model, "n_layer": p.n_layer, "ready": p.ready(), "failure": p.failure(),
             "stages": p.stages.iter().map(|s| json!({ "node": s.node, "layers": [s.layer_start, s.layer_end], "status": s.status, "need_bytes": s.need_bytes, "device": s.device })).collect::<Vec<_>>(),
@@ -618,7 +618,7 @@ async fn swarm_map(State(shared): State<Shared>) -> Json<Value> {
         })
         .collect();
     let mut transfers: Vec<Value> = Vec::new();
-    if let Some(p) = &sw.pipeline {
+    if let Some(p) = sw.pipeline() {
         for s in &p.stages {
             if let pipeline::StageStatus::Fetching { done_bytes, total_bytes } = s.status {
                 transfers.push(json!({ "kind": "part", "to": s.node, "what": p.model, "layers": [s.layer_start, s.layer_end], "done": done_bytes, "total": total_bytes }));
@@ -643,7 +643,7 @@ async fn device_impact(State(shared): State<Shared>, Path(id): Path<String>) -> 
     let only: Vec<Value> = crate::handover::only_copies(&sw, &id).into_iter().map(|m| json!({ "name": m.name, "size": m.size })).collect();
     let budget = crate::neighbour::ram_budget(&e.report.policy, e.report.info.ram_available_bytes, e.report.info.ram_total_bytes);
     let mut model = Value::Null;
-    if let Some(p) = &sw.pipeline {
+    if let Some(p) = sw.pipeline() {
         let stage = p.stages.iter().find(|s| s.node == id).map(|s| json!({ "layers": [s.layer_start, s.layer_end], "of": p.n_layer, "need_bytes": s.need_bytes }));
         let reports = |skip: Option<&NodeId>| -> Vec<NodeReport> {
             sw.nodes.iter().filter(|(n, x)| Some(*n) != skip && (x.tx.is_some() || **n == sw.coordinator) && x.paused.is_none()).map(|(_, x)| x.report.clone()).collect()
@@ -774,9 +774,12 @@ fn pipeline_json(p: &pipeline::Pipeline) -> Value {
     json!({ "pipeline": p, "ready": p.ready(), "failure": p.failure() })
 }
 
+/// The first running model (as before), and every running model in "pipelines".
 async fn pipeline_status(State(shared): State<Shared>) -> Json<Value> {
     let sw = shared.lock().unwrap();
-    Json(sw.pipeline.as_ref().map(pipeline_json).unwrap_or(json!({ "pipeline": null, "ready": false })))
+    let mut v = sw.pipeline().map(pipeline_json).unwrap_or(json!({ "pipeline": null, "ready": false }));
+    v["pipelines"] = json!(sw.pipelines.iter().map(pipeline_json).collect::<Vec<_>>());
+    Json(v)
 }
 
 /// Set up a pipeline: `{"model": "x.gguf", "stages": [{"node": "a", "layers": [0, 16]}, ...]}`.
@@ -785,17 +788,31 @@ async fn pipeline_status(State(shared): State<Shared>) -> Json<Value> {
 async fn pipeline_start(State(shared): State<Shared>, Json(req): Json<PipelineRequest>) -> ApiResult {
     pipeline::start(&shared, req).await.map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
     let sw = shared.lock().unwrap();
-    Ok(Json(sw.pipeline.as_ref().map(pipeline_json).unwrap_or(Value::Null)))
+    // The one just started (the newest).
+    Ok(Json(sw.pipelines.last().map(pipeline_json).unwrap_or(Value::Null)))
 }
 
-async fn pipeline_stop(State(shared): State<Shared>) -> Json<Value> {
+#[derive(Deserialize)]
+struct StopQuery {
+    /// Stop only this running model; without it, every one.
+    epoch: Option<u32>,
+}
+
+async fn pipeline_stop(State(shared): State<Shared>, Query(q): Query<StopQuery>) -> Json<Value> {
     let mut sw = shared.lock().unwrap();
-    let released = sw.pipeline.take().map(|p| {
-        let epoch = p.epoch;
+    let gone: Vec<pipeline::Pipeline> = match q.epoch {
+        Some(e) => {
+            let (gone, keep) = std::mem::take(&mut sw.pipelines).into_iter().partition(|p| p.epoch == e);
+            sw.pipelines = keep;
+            gone
+        }
+        None => std::mem::take(&mut sw.pipelines),
+    };
+    let epochs: Vec<u32> = gone.iter().map(|p| p.epoch).collect();
+    for p in gone {
         pipeline::release(&mut sw, p);
-        epoch
-    });
-    Json(json!({ "released_epoch": released }))
+    }
+    Json(json!({ "released_epoch": epochs.first(), "released": epochs }))
 }
 
 #[derive(Deserialize)]
@@ -839,7 +856,7 @@ fn loading_message(sw: &crate::coordinator::Swarm, p: &crate::pipeline::Pipeline
 
 pub(crate) fn ready_pipeline(shared: &Shared) -> Result<(HeadHandle, u32, u32, Option<Arc<Tokenizer>>), (StatusCode, String)> {
     let sw = shared.lock().unwrap();
-    let p = sw.pipeline.as_ref().ok_or((StatusCode::SERVICE_UNAVAILABLE, "no pipeline: POST /api/pipeline first".to_string()))?;
+    let p = sw.pipeline().ok_or((StatusCode::SERVICE_UNAVAILABLE, "no pipeline: POST /api/pipeline first".to_string()))?;
     if let Some(f) = p.failure() {
         return Err((StatusCode::SERVICE_UNAVAILABLE, format!("pipeline failed: {f}")));
     }
@@ -1312,7 +1329,7 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
             let sampling = {
                 let sw = shared.lock().unwrap();
                 let style = sw.auth.profile.person(&caller.person).and_then(|p| p.answer_style.clone()).unwrap_or_else(|| "balanced".into());
-                sw.pipeline.as_ref().filter(|p| p.request_settings).map(|p| chat_sampling(&p.model, &style, thinking != Some(false)))
+                sw.pipeline().filter(|p| p.request_settings).map(|p| chat_sampling(&p.model, &style, thinking != Some(false)))
             };
             let approval: crate::generate::Approval = Default::default();
             let (online, servers, manager) = {
@@ -1613,11 +1630,11 @@ async fn overview(State(shared): State<Shared>, Extension(caller): Extension<Cal
             }
         }
         if person.as_deref() == Some(caller.person.as_str()) {
-            let in_model = sw.pipeline.as_ref().is_some_and(|p| p.stages.iter().any(|s| &s.node == id));
+            let in_model = sw.pipeline().is_some_and(|p| p.stages.iter().any(|s| &s.node == id));
             mine.push(json!({ "id": id, "state": e.state, "paused": e.paused, "in_model": in_model, "policy": e.report.policy }));
         }
     }
-    let model = sw.pipeline.as_ref().map(|p| {
+    let model = sw.pipeline().map(|p| {
         let state = if p.failure().is_some() { "failed" } else if p.ready() { "ready" } else { "loading" };
         // What the person's answer settings can do with this model.
         let tok = p.tokenizer.as_deref();
@@ -1627,7 +1644,7 @@ async fn overview(State(shared): State<Shared>, Extension(caller): Extension<Cal
             "uses_tools": tok.is_some_and(clamor_engine_ggml::template_supports_tools),
             "request_settings": p.request_settings })
     });
-    let status = match sw.pipeline.as_ref() {
+    let status = match sw.pipeline() {
         Some(p) if p.failure().is_some() => "problem",
         _ if up == 0 => "problem",
         _ if paused > 0 || up < total => "partly",

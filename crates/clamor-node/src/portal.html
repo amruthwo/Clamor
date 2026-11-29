@@ -291,6 +291,20 @@ details.think summary::-webkit-details-marker { display:none; }
 
 /* Swarm */
 .health { display:flex; gap:20px; align-items:center; }
+/* Where things are: one ring per device (its share of the running model), transfers below. */
+.map-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(150px, 1fr)); gap:12px; }
+.map-dev { display:flex; flex-direction:column; align-items:center; gap:6px; padding:12px 8px; border-radius:16px; background:var(--surface-container-low); border:0; color:inherit; font:inherit; cursor:pointer; text-align:center; }
+.map-dev:hover { background:var(--surface-container); }
+.map-dev.away { opacity:.55; }
+.map-ring { width:72px; height:72px; position:relative; }
+.map-ring b { position:absolute; inset:0; display:grid; place-items:center; font-size:14px; }
+.map-dev .nm { font-weight:600; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.map-dev .files { display:flex; flex-wrap:wrap; gap:4px; justify-content:center; }
+.map-dev .files span { font-size:11px; padding:1px 6px; border-radius:8px; background:var(--surface-container-high); }
+.map-dev .files span.only { background:var(--warn-container, #5c4300); color:var(--on-warn-container, #ffdf9e); }
+.layerbar { display:flex; height:10px; border-radius:5px; overflow:hidden; background:var(--surface-container-highest); margin:8px 0 14px; }
+.transfer { display:grid; gap:4px; padding:10px 0; border-top:1px solid var(--outline-variant); }
+.transfer:first-child { border-top:0; }
 .ring { width:88px; height:88px; flex:none; position:relative; }
 .ring svg { width:100%; height:100%; }
 .ring b { position:absolute; inset:0; display:grid; place-items:center; font-size:20px; font-weight:500; }
@@ -408,6 +422,7 @@ pre.log { margin:0; padding:12px 14px; border-radius:12px; background:var(--surf
       <div class="scroll"><div class="wrap">
         <div id="banners-swarm"></div>
         <div class="card hero" id="health-card"></div>
+        <div id="map-wrap" hidden><div class="section-title">Where things are</div><div class="card" id="swarm-map"></div></div>
         <div><div class="section-title">Your devices</div><div class="list" id="my-devices"></div></div>
         <div><div class="section-title">All devices</div><div class="list" id="all-devices"></div></div>
         <div><div class="section-title">People</div><div class="list" id="people-list"></div></div>
@@ -777,6 +792,66 @@ function healthText() {
   if (h.status === 'problem') return ['Needs attention', o.model?.failure || 'the model stopped'];
   return [h.paused ? `${h.paused} paused` : `${away} away`, [h.online - h.paused && `${h.online - h.paused} working`, h.paused && `${h.paused} paused`, away && `${away} away`].filter(Boolean).join(' · ')];
 }
+// ------------------------------------------------------------------ Where things are
+let map = null;
+// A device's ring: its share of the running model's layers, in its colour; an outer arc while
+// something is copied to it.
+function mapRing(share, color, progress) {
+  const C = 97.4;
+  return `<svg viewBox="0 0 36 36" style="transform:rotate(-90deg)"><circle cx="18" cy="18" r="14" fill="none" stroke="var(--surface-container-highest)" stroke-width="5"/>
+    ${share > 0 ? `<circle cx="18" cy="18" r="14" fill="none" stroke="${color}" stroke-width="5" stroke-dasharray="${share * C} ${C}" pathLength="${C}"/>` : ''}
+    ${progress != null ? `<circle cx="18" cy="18" r="17.2" fill="none" stroke="var(--outline-variant)" stroke-width="1.4"/><circle cx="18" cy="18" r="17.2" fill="none" stroke="var(--primary)" stroke-width="1.4" stroke-linecap="round" stroke-dasharray="${progress * C} ${C}" pathLength="${C}"/>` : ''}</svg>`;
+}
+function renderMap() {
+  if (!map) { $('map-wrap').hidden = true; return; }
+  const m = map.model, devs = map.devices, tr = map.transfers;
+  $('map-wrap').hidden = !m && !tr.length && !devs.some(d => d.models.length);
+  const stageOf = id => m?.stages.find(s => s.node === id);
+  const inbound = id => tr.find(t => t.to === id && t.total > 0);
+  const order = [...devs].sort((a, b) => (stageOf(a.id)?.layers[0] ?? 1e9) - (stageOf(b.id)?.layers[0] ?? 1e9) || dn(a.id).localeCompare(dn(b.id)));
+  const head = m ? `<div class="row" style="gap:8px"><b>${esc(modelName(m.name))}</b><span class="muted body-s">${plural(m.n_layer, 'layer')}, split across ${plural(m.stages.filter(s => s.layers[1] > s.layers[0]).length, 'device')}</span></div>
+    <div class="layerbar" title="Which device runs which layers">${m.stages.filter(s => s.layers[1] > s.layers[0]).map(s => `<i title="${esc(dn(s.node))}: layers ${s.layers[0]}–${s.layers[1] - 1}" style="flex:${s.layers[1] - s.layers[0]};background:${colorOf(s.node)}"></i>`).join('')}</div>`
+    : `<p class="muted body-s" style="margin:0 0 12px">No model is running. Each device's files are below.</p>`;
+  const tiles = order.map(d => {
+    const s = stageOf(d.id), n = s ? s.layers[1] - s.layers[0] : 0, share = m && n ? n / m.n_layer : 0, t = inbound(d.id);
+    const what = s && n ? `Layers ${s.layers[0]}–${s.layers[1] - 1}${s.device ? ' · GPU' : ''}` : s ? 'Starts each reply' : m ? 'Not in the model' : '';
+    const files = d.models.map(f => `<span class="${f.only_copy ? 'only' : ''}" title="${esc(f.name)} · ${gb(f.size)}${f.only_copy ? ' · the only copy in the swarm' : ''}">${esc(modelName(f.name).slice(0, 22))}</span>`).join('');
+    return `<button class="map-dev st${d.online ? '' : ' away'}" onclick='impactSheet(${js(d.id)})'><div class="map-ring">${mapRing(share, colorOf(d.id), t ? t.done / t.total : null)}<b>${share ? Math.round(share * 100) + '%' : '–'}</b></div>
+      <span class="nm">${esc(dn(d.id))}</span><span class="body-s muted">${esc(d.online ? what : 'Away')}</span>${files ? `<div class="files">${files}</div>` : ''}</button>`;
+  }).join('');
+  const what = t => t.kind === 'part' ? `Part of ${modelName(t.what)} → ${dn(t.to)}` : t.kind === 'handover' ? `${modelName(t.what)}: ${dn(t.from)} → ${dn(t.to)} (before it leaves)` : `Downloading ${modelName(t.what)} → ${dn(t.to)}`;
+  const transfers = tr.length ? `<div class="section-title" style="margin:16px 0 4px">Copying now</div>${tr.map(t => {
+    const f = t.total ? t.done / t.total : 0;
+    return `<div class="transfer"><div class="row" style="gap:8px">${ic(t.kind === 'download' ? 'download' : 'swap_horiz', 's18')}<span style="flex:1;min-width:0">${esc(what(t))}</span><span class="body-s muted">${t.total ? Math.round(f * 100) + '%' : ''}</span></div>
+      <div class="meter"><i style="width:${(f * 100).toFixed(1)}%"></i></div><span class="body-s muted">${gib(t.done)} of ${t.total ? gib(t.total) : '?'} GB${t.state === 'verifying' ? ' · checking' : ''}</span></div>`;
+  }).join('')}` : '';
+  $('swarm-map').innerHTML = head + `<div class="map-grid">${tiles}</div>` + transfers + `<p class="body-s muted" style="margin:12px 0 0">Tap a device to see what the swarm would lose without it.${devs.some(d => d.models.some(f => f.only_copy)) ? ' Highlighted files exist on that device only.' : ''}</p>`;
+}
+// What the swarm would lose without a device.
+window.impactSheet = async id => {
+  let r;
+  try { r = await api('/api/nodes/' + encodeURIComponent(id) + '/impact'); } catch (e) { snack(String(e.message || e)); return; }
+  const items = [];
+  if (r.is_coordinator) items.push([ic('crab', 'lead-icon'), 'It coordinates the swarm', 'Without it, nothing runs until it is back. (Moving the coordinator to another device is planned.)']);
+  const m = r.model;
+  if (m) {
+    if (!m.stage) items.push([ic('neurology', 'lead-icon'), `Not part of ${esc(modelName(m.name))}`, 'The running model would not notice.']);
+    else {
+      const n = m.stage.layers[1] - m.stage.layers[0];
+      const now = m.tok_s_now ? ` (about ${m.tok_s_now.toFixed(0)} tok/s now)` : '';
+      const after = m.fits_without ? `The rest of the swarm can run it: about ${m.tok_s_without.toFixed(0)} tok/s on ${plural(m.devices_without, 'device')}${now}. Clamor would plan it again.` : `The others don't have room for it: the model would stop${now}.`;
+      items.push([ic('neurology', 'lead-icon'), n ? `Runs ${n} of ${m.stage.of} layers` : 'Starts each reply', `Of ${esc(modelName(m.name))}. ${after}`]);
+    }
+  }
+  items.push(r.only_copies.length
+    ? [ic('warning', 'lead-icon'), `Only copy of ${plural(r.only_copies.length, 'model')}`, `${r.only_copies.map(f => `${esc(modelName(f.name))} (${gb(f.size)})`).join(', ')}. When it leaves through Clamor, it copies them to another device first.`]
+    : [ic('check_circle', 'lead-icon'), 'Holds no only copies', 'Every model file on it is also on another device.']);
+  items.push([ic('memory', 'lead-icon'), `Lends up to ${gb(r.budget_bytes)}`, 'Memory the swarm would no longer have.']);
+  overlay(`<h2>If ${esc(dn(id))} leaves</h2><div class="body">${r.online ? '' : '<p class="muted" style="margin:0">It is away right now.</p>'}
+    <div class="list">${items.map(([i, h, s]) => `<div class="item">${i}<div class="text"><span class="h">${h}</span><span class="s">${s}</span></div></div>`).join('')}</div></div>
+    <div class="acts"><button class="btn filled st" onclick="closeOverlay()">Done</button></div>`);
+};
+
 function renderSwarm() {
   const h = o.health, [head, sub] = healthText(), last = o.speeds.length ? o.speeds[o.speeds.length - 1] : null;
   const used = o.model ? o.model.need_bytes : 0, pooled = Math.max(o.memory.pooled_bytes, used, 1);
@@ -1527,8 +1602,9 @@ async function refresh() {
     if (!await checkMe()) return;
     const q = new URLSearchParams({ quant: $('quant').value, ctx: $('ctx').value, target: $('target').value, topology: $('topology').value });
     const wantPlan = !plan || Date.now() - lastPlan > 15000 || screen === 'models';
-    const [ov, ro, ppl, pend, jn, pl] = await Promise.all([
+    const [ov, ro, ppl, pend, , jn, pl] = await Promise.all([
       api('/api/overview'), api('/api/roster'), api('/api/people'), api('/api/login/pending'),
+      screen === 'swarm' ? api('/api/swarm/map').then(m => { map = m; }).catch(() => {}) : null,
       me.role === 'member' ? { joins: [] } : api('/api/joins').catch(() => ({ joins: [] })),
       wantPlan ? api('/api/plan?' + q).catch(() => null) : null]);
     handovers = (await api('/api/handovers').catch(() => ({ handovers: [] }))).handovers || [];
@@ -1540,7 +1616,7 @@ async function refresh() {
     if (knownNodes) for (const id of ids) if (!knownNodes.has(id)) celebrate(`${dn(id)} joined the swarm 🎉`);
     knownNodes = ids;
     route();
-    renderChatHeader(); renderSwarm(); renderModels(); renderPlan(); renderSettings(); renderBanners();
+    renderChatHeader(); renderSwarm(); renderMap(); renderModels(); renderPlan(); renderSettings(); renderBanners();
     if (screen === 'models') loadCatalog(false);
     if (me.role !== 'member') renderCoord();
     if (!chatList) await loadChats();

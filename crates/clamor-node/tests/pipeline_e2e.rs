@@ -268,6 +268,16 @@ fn coordinator_and_two_members_generate_through_the_api() {
     let (_, o) = http(portal, "GET", "/api/overview", None);
     assert_eq!((o["model"]["state"].as_str(), o["health"]["online"].as_u64(), o["health"]["status"].as_str()), (Some("ready"), Some(3), Some("good")), "{o}");
     assert_eq!(o["speeds"].as_array().map(|s| s.len()), Some(1), "{o}");
+    // Where things are: each device's part of the model, and what the swarm loses without one.
+    let (_, map) = http(portal, "GET", "/api/swarm/map", None);
+    let stages = map["model"]["stages"].as_array().unwrap();
+    assert_eq!(stages.len(), 3, "{map}");
+    assert!(map["devices"].as_array().unwrap().iter().any(|d| d["id"] == "a" && d["online"] == true), "{map}");
+    let (st, imp) = http(portal, "GET", "/api/nodes/a/impact", None);
+    assert_eq!(st, 200, "{imp}");
+    assert_eq!(imp["model"]["stage"]["of"], 4, "{imp}");
+    assert!(imp["model"]["fits_without"].is_boolean() && imp["only_copies"].is_array(), "{imp}");
+    assert_eq!(http(portal, "GET", "/api/nodes/ghost/impact", None).0, 404);
     assert_eq!(http(portal, "POST", "/api/chats/group/messages", Some(json!({ "content": "  " }))).0, 400);
 
     // Limits: a at the smallest RAM share (5%), asked for a 16M-token context (~8 GB of KV cache

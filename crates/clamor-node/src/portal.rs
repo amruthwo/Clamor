@@ -597,7 +597,7 @@ async fn remove(State(shared): State<Shared>, Path(id): Path<String>, body: axum
 /// which it alone has), and everything being copied right now (parts of the running model,
 /// handovers, downloads), with progress.
 async fn swarm_map(State(shared): State<Shared>) -> Json<Value> {
-    let sw = shared.lock().unwrap();
+    let mut sw = shared.lock().unwrap();
     let model = sw.pipeline.as_ref().map(|p| {
         json!({
             "name": p.model, "n_layer": p.n_layer, "ready": p.ready(), "failure": p.failure(),
@@ -621,15 +621,23 @@ async fn swarm_map(State(shared): State<Shared>) -> Json<Value> {
     if let Some(p) = &sw.pipeline {
         for s in &p.stages {
             if let pipeline::StageStatus::Fetching { done_bytes, total_bytes } = s.status {
-                transfers.push(json!({ "kind": "part", "to": s.node, "what": p.model, "layers": [s.layer_start, s.layer_end], "done": done_bytes, "total": total_bytes }));
+                transfers.push(json!({ "kind": "part", "key": format!("part:{}:{}", p.epoch, s.node), "to": s.node, "what": p.model, "layers": [s.layer_start, s.layer_end], "done": done_bytes, "total": total_bytes }));
             }
         }
     }
     for h in sw.handovers.iter().filter(|h| h.state == "copying") {
-        transfers.push(json!({ "kind": "handover", "from": h.from, "to": h.to, "what": h.name, "done": h.done, "total": h.size }));
+        transfers.push(json!({ "kind": "handover", "key": format!("handover:{}:{}:{}", h.from, h.to, h.name), "from": h.from, "to": h.to, "what": h.name, "done": h.done, "total": h.size }));
     }
     for d in crate::models::downloads().into_iter().filter(|d| d.state == "downloading" || d.state == "verifying") {
-        transfers.push(json!({ "kind": "download", "to": sw.coordinator, "what": d.file, "done": d.done, "total": d.total, "state": d.state }));
+        transfers.push(json!({ "kind": "download", "key": format!("download:{}", d.file), "to": sw.coordinator, "what": d.file, "done": d.done, "total": d.total, "state": d.state }));
+    }
+    // How fast each is going (bytes per second), and the seconds left at that speed.
+    for t in transfers.iter_mut() {
+        let (done, total) = (t["done"].as_u64().unwrap_or(0), t["total"].as_u64().unwrap_or(0));
+        if let Some(r) = sw.rates.sample(t["key"].as_str().unwrap_or(""), done).filter(|r| *r > 0.0) {
+            t["bytes_per_s"] = json!(r.round());
+            t["secs_left"] = json!((total.saturating_sub(done) as f64 / r).round());
+        }
     }
     Json(json!({ "model": model, "devices": devices, "transfers": transfers }))
 }
@@ -818,11 +826,12 @@ fn loading_message(sw: &crate::coordinator::Swarm, p: &crate::pipeline::Pipeline
     for s in &p.stages {
         match &s.status {
             StageStatus::Fetching { done_bytes, total_bytes } if *total_bytes > 0 => parts.push(format!(
-                "{} is downloading its part ({}%, {:.1} of {:.1} GB)",
+                "{} is downloading its part ({}%, {:.1} of {:.1} GB{})",
                 name(&s.node),
                 done_bytes * 100 / total_bytes,
                 *done_bytes as f64 / 1e9,
-                *total_bytes as f64 / 1e9
+                *total_bytes as f64 / 1e9,
+                sw.rates.rate(&format!("part:{}:{}", p.epoch, s.node)).filter(|r| *r > 0.0).map(|r| format!(", {}", crate::rates::describe(r, total_bytes - done_bytes))).unwrap_or_default()
             )),
             StageStatus::Fetching { .. } => parts.push(format!("{} is downloading its part", name(&s.node))),
             StageStatus::Loading => parts.push(format!("{} is loading its part", name(&s.node))),

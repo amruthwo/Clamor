@@ -540,6 +540,8 @@ pre.log { margin:0; padding:12px 14px; border-radius:12px; background:var(--surf
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const js = v => esc(JSON.stringify(v));
+// "18 MB/s · about 3 min left"
+const speedText = (bps, left) => `${(bps / 1e6).toFixed(bps < 1e7 ? 1 : 0)} MB/s` + (left == null ? '' : left < 60 ? ' · under a minute left' : ` · about ${Math.ceil(left / 60)} min left`);
 const ic = (name, cls = '') => `<svg class="i ${cls}"><use href="#i-${name}"/></svg>`;
 const gib = b => (b / 2**30).toFixed(1);
 const gb = b => b >= 10 * 2**30 ? Math.round(b / 2**30) + ' GB' : (b / 2**30).toFixed(1) + ' GB';
@@ -836,7 +838,7 @@ function renderMap() {
   const transfers = tr.length ? `<div class="section-title" style="margin:16px 0 4px">Copying now</div>${tr.map(t => {
     const f = t.total ? t.done / t.total : 0;
     return `<div class="transfer"><div class="row" style="gap:8px">${ic(t.kind === 'download' ? 'download' : 'swap_horiz', 's18')}<span style="flex:1;min-width:0">${esc(what(t))}</span><span class="body-s muted">${t.total ? Math.round(f * 100) + '%' : ''}</span></div>
-      <div class="meter"><i style="width:${(f * 100).toFixed(1)}%"></i></div><span class="body-s muted">${gib(t.done)} of ${t.total ? gib(t.total) : '?'} GB${t.state === 'verifying' ? ' · checking' : ''}</span></div>`;
+      <div class="meter"><i style="width:${(f * 100).toFixed(1)}%"></i></div><span class="body-s muted">${gib(t.done)} of ${t.total ? gib(t.total) : '?'} GB${t.state === 'verifying' ? ' · checking' : t.bytes_per_s ? ' · ' + speedText(t.bytes_per_s, t.secs_left) : ''}</span></div>`;
   }).join('')}` : '';
   $('swarm-map').innerHTML = head + `<div class="map-grid">${tiles}</div>` + transfers + `<p class="body-s muted" style="margin:12px 0 0">Tap a device to see what the swarm would lose without it.${devs.some(d => d.models.some(f => f.only_copy)) ? ' Highlighted files exist on that device only.' : ''}</p>`;
 }

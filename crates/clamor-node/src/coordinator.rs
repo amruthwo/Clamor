@@ -192,6 +192,8 @@ pub struct Swarm {
     pub chats: crate::chats::Chats,
     /// Tool servers (MCP) the swarm's admins added, and their connections.
     pub mcp: Arc<std::sync::Mutex<crate::mcp::Manager>>,
+    /// How fast each copy (a model's part, a handover, a download) is going.
+    pub rates: crate::rates::RateMeter,
     /// Conversations the model is answering right now.
     pub generating: std::collections::HashMap<String, crate::generate::Generation>,
     /// Private rings handed out so far (their ids).
@@ -221,7 +223,7 @@ impl Swarm {
         engine.tls = Some(tls.clone());
         Swarm {
             tls,
-            tls_server, name, auth, invite: None, join_hint: String::new(), portal_tls_port: None, joins: Vec::new(), handovers: Vec::new(), chats, mcp, generating: Default::default(), next_ring: 0, speeds: Default::default(), coordinator, nodes: BTreeMap::new(), next_generation: 1, engine, data_port, quick_bench, pipeline: None, next_epoch: 1, share_port }
+            tls_server, name, auth, invite: None, join_hint: String::new(), portal_tls_port: None, joins: Vec::new(), handovers: Vec::new(), chats, mcp, rates: Default::default(), generating: Default::default(), next_ring: 0, speeds: Default::default(), coordinator, nodes: BTreeMap::new(), next_generation: 1, engine, data_port, quick_bench, pipeline: None, next_epoch: 1, share_port }
     }
 
     /// A node that held a pipeline stage is gone: that pipeline cannot run any more.
@@ -695,8 +697,12 @@ async fn handle_conn(stream: TcpStream, addr: SocketAddr, shared: Shared) -> Res
                 }
             }
             Message::ShardProgress { epoch, stage_index, done_bytes, total_bytes } => {
-                if let Some(p) = shared.lock().unwrap().pipeline.as_mut() {
+                let mut sw = shared.lock().unwrap();
+                if let Some(p) = sw.pipeline.as_mut().filter(|p| p.epoch == epoch) {
                     p.mark_progress(epoch, stage_index, Some(&id), done_bytes, total_bytes);
+                    // The same key the Swarm tab uses: speed shown there and in chat.
+                    let key = format!("part:{epoch}:{id}");
+                    sw.rates.sample(&key, done_bytes);
                 }
             }
             Message::ShardReady { epoch, stage_index, load_ms, linked, .. } => {

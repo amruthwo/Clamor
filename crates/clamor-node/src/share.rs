@@ -313,10 +313,16 @@ pub fn fetch_slice(source: &str, name: &str, model_id: &str, layers: std::ops::R
     }
     let url = format!("{}/models/{}/slice?start={}&end={}&embed={}", source.trim_end_matches('/'), url_escape(name), layers.start, layers.end, embed);
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(10))).timeout_recv_body(Some(Duration::from_secs(120))).http_status_as_error(false).build().into();
-    let auth = sign(key, &url);
+    // Test hook: a pause before each piece (a slow download).
+    let pause = std::env::var("CLAMOR_TEST_PIECE_DELAY_MS").ok().and_then(|v| v.parse().ok()).map(Duration::from_millis);
     let get = |range: Option<(u64, u64)>| -> Result<ureq::http::Response<ureq::Body>> {
+        if let Some(p) = pause {
+            std::thread::sleep(p);
+        }
         let mut req = agent.get(&url);
-        if let Some(h) = &auth {
+        // Signed now, for this request: a signature is valid for 5 minutes, and a big download
+        // takes longer (one signature for every piece made pieces after 5 minutes fail: 403).
+        if let Some(h) = sign(key, &url) {
             req = req.header(crate::auth::SHARE_AUTH_HEADER, h);
         }
         if let Some((a, n)) = range {

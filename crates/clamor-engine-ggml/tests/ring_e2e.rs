@@ -289,6 +289,37 @@ async fn cancel_frees_every_stage() {
     ring.assert_all_released().await;
 }
 
+/// One stage (the whole model on one device): Stop takes effect between tokens. The head used to
+/// write the whole reply in one go there, hearing the cancel only afterwards (the chat's Stop
+/// button did nothing). Two requests also take turns rather than one waiting for the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn cancel_works_on_a_one_stage_ring() {
+    let Some(f) = fixture() else { return };
+    let ring = spawn_ring(executors(f, &[0, 4], &opts(DType::F16, 4096)), 4).await;
+    let (req, mut rx) = ring.head().submit(PROMPT.to_vec(), 3000);
+    for _ in 0..3 {
+        assert!(matches!(rx.recv().await, Some(Event::Token { .. })));
+    }
+    ring.head().cancel(req);
+    let (toks, reason) = collect(rx).await;
+    assert_eq!(reason, DoneReason::Cancelled);
+    assert!(toks.len() < 100, "stopped promptly, not after {} more tokens", toks.len());
+    // Two at once: they take turns, so the second's first token comes after only a few of the
+    // first's (it used to wait for all 400).
+    let (_, mut a) = ring.head().submit(PROMPT.to_vec(), 400);
+    let (_, mut b) = ring.head().submit(vec![3, 4], 400);
+    let first_b = tokio::time::timeout(std::time::Duration::from_secs(30), b.recv()).await.expect("b got a token");
+    assert!(matches!(first_b, Some(Event::Token { .. })));
+    let mut a_so_far = 0;
+    while let Ok(e) = a.try_recv() {
+        assert!(matches!(e, Event::Token { .. }), "a finished before b started");
+        a_so_far += 1;
+    }
+    assert!(a_so_far < 50, "a wrote {a_so_far} tokens before b's first");
+    let _ = (collect(a).await, collect(b).await);
+    ring.assert_all_released().await;
+}
+
 /// A request that outgrows its KV cache fails on its own; the ring keeps serving.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn context_overflow_fails_only_that_request() {

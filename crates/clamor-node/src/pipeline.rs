@@ -178,6 +178,44 @@ pub struct PipelineRequest {
     /// Skip the memory check (for experiments: the device may swap and become unresponsive).
     #[serde(default)]
     pub ignore_limits: bool,
+    /// Run it alongside the models already running (each device within its memory budget),
+    /// instead of replacing them.
+    #[serde(default)]
+    pub add: bool,
+}
+
+/// Ports stages listen on: data_port + 0..PIPELINE_PORTS, each used by one stage of one running
+/// model at a time, swarm-wide (simple, and right when several "devices" share one machine, as in
+/// tests). Private rings use the ports above (`ring_port`).
+pub const PIPELINE_PORTS: u16 = 32;
+
+/// What other running models already take on `node` and are not yet in its measured free
+/// memory (stages still downloading or loading), and on each GPU (all of it: GPU free memory is
+/// measured once, at the muster).
+fn pending_use(pipelines: &[Pipeline], node: &NodeId) -> (u64, HashMap<String, u64>) {
+    let mut ram = 0;
+    let mut gpu: HashMap<String, u64> = HashMap::new();
+    for s in pipelines.iter().flat_map(|p| &p.stages).filter(|s| &s.node == node) {
+        match &s.device {
+            Some(d) => *gpu.entry(d.clone()).or_default() += s.need_bytes,
+            None if matches!(s.status, StageStatus::Loading | StageStatus::Fetching { .. }) => ram += s.need_bytes,
+            None => {}
+        }
+    }
+    (ram, gpu)
+}
+
+/// Whether `node` can run a stage of one more model: devices without "multislot" (0.9.1 and
+/// older) hold one stage at most.
+fn has_room_for_another(sw: &crate::coordinator::Swarm, node: &NodeId) -> bool {
+    let busy = sw.pipelines.iter().any(|p| p.stages.iter().any(|s| &s.node == node));
+    !busy || *node == sw.coordinator || sw.nodes.get(node).and_then(|e| e.build.as_ref()).is_some_and(|b| b.features.iter().any(|f| f == "multislot"))
+}
+
+/// A data port no running model's stage uses (nor `taken_now`, this model's stages so far).
+fn free_port(pipelines: &[Pipeline], data_port: u16, taken_now: &[u16]) -> Result<u16> {
+    let used: Vec<u16> = pipelines.iter().flat_map(|p| &p.stages).filter_map(|s| s.addr.rsplit(':').next()?.parse().ok()).chain(taken_now.iter().copied()).collect();
+    (data_port..data_port + PIPELINE_PORTS).find(|p| !used.contains(p)).ok_or_else(|| anyhow!("too many models are running: stop one first"))
 }
 
 /// Fixed working memory per stage, besides weights, KV caches and attention scratch.
@@ -400,7 +438,21 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
                         .filter(|e| matches!(e.state, NodeState::Ready | NodeState::Busy) && e.paused.is_none())
                         .map(|e| e.report.clone())
                         .collect();
-                    planner_nodes = Some(plan::plan_nodes(&reports, Some(&sw.coordinator)));
+                    let mut nodes = plan::plan_nodes(&reports, Some(&sw.coordinator));
+                    if req.add {
+                        // Alongside the running models: devices that can hold no more stages
+                        // are left out, and memory already promised to other models is taken off.
+                        nodes.retain(|n| has_room_for_another(&sw, &n.id));
+                        for n in nodes.iter_mut() {
+                            let (ram, gpu) = pending_use(&sw.pipelines, &n.id);
+                            let taken = match &n.accel_device {
+                                Some(d) => gpu.get(d).copied().unwrap_or(0),
+                                None => ram,
+                            };
+                            n.mem_budget_bytes = (n.mem_budget_bytes - taken as f64).max(0.0);
+                        }
+                    }
+                    planner_nodes = Some(nodes);
                 }
                 let p = plan::plan_model_with(&model_spec(&req.model, info.size, &hp), n_ctx, planner_nodes.as_ref().unwrap(), plan::Topology::Ring);
                 if !p.feasible {
@@ -422,13 +474,19 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
             for (i, (node, a, b)) in layout.iter().enumerate() {
                 let m = stage_memory(sizes, &hp, *a..*b, i == 0, n_ctx)?;
                 let e = sw.nodes.get(node).ok_or_else(|| anyhow!("unknown node {node}"))?;
-                // Memory this node's stage in the pipeline being replaced will give back.
-                let freed: u64 = sw.pipeline.as_ref().map(|p| p.stages.iter().filter(|s| &s.node == node).map(|s| s.need_bytes).sum()).unwrap_or(0);
+                // Replacing: the running models' stages here give their memory back. Adding:
+                // what other models still load here is not free.
+                let here: u64 = sw.pipelines.iter().flat_map(|p| &p.stages).filter(|s| &s.node == node && s.device.is_none()).map(|s| s.need_bytes).sum();
+                let (pending, pending_gpu) = pending_use(&sw.pipelines, node);
+                let available = if req.add { e.report.info.ram_available_bytes.saturating_sub(pending) } else { e.report.info.ram_available_bytes + here };
                 // A stage on a dedicated GPU lives in the GPU's own memory.
                 let gpu = devices.get(node).and_then(|_| e.report.bench.as_ref()?.accel.clone()).filter(|a| !a.unified);
                 let budget = match gpu {
-                    Some(a) => plan::ram_budget(e.report.policy.max_ram_fraction, a.mem_free_bytes, a.mem_total_bytes),
-                    None => crate::neighbour::ram_budget(&e.report.policy, e.report.info.ram_available_bytes + freed, e.report.info.ram_total_bytes),
+                    Some(a) => {
+                        let taken = if req.add { devices.get(node).and_then(|d| pending_gpu.get(d)).copied().unwrap_or(0) } else { 0 };
+                        plan::ram_budget(e.report.policy.max_ram_fraction, a.mem_free_bytes.saturating_sub(taken), a.mem_total_bytes)
+                    }
+                    None => crate::neighbour::ram_budget(&e.report.policy, available, e.report.info.ram_total_bytes),
                 };
                 v.push((node.clone(), m, budget));
             }
@@ -480,7 +538,16 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
             fps.push(e.tls_fp.clone().ok_or_else(|| anyhow!("{node} runs a Clamor without encryption: update it"))?);
             senders.push(Some(tx));
         }
-        let addr = |i: usize| format!("{}:{}", hosts[i], data_port + i as u16);
+        // Each stage listens on a port free on its own device (other models may run there too).
+        let others: &[Pipeline] = if req.add { &sw.pipelines } else { &[] };
+        let mut ports: Vec<u16> = Vec::new();
+        for (node, _, _) in layout.iter() {
+            if req.add && !has_room_for_another(&sw, node) {
+                bail!("{node} runs a Clamor that holds one model at a time and is busy: update it, or stop the other model");
+            }
+            ports.push(free_port(others, data_port, &ports)?);
+        }
+        let addr = |i: usize| format!("{}:{}", hosts[i], ports[i]);
         let fp_of = |i: usize| fps[i].clone();
         let epoch = sw.next_epoch;
         sw.next_epoch += 1;
@@ -497,7 +564,7 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
                 stage_count: n,
                 layer_start: *a,
                 layer_end: *b,
-                listen_port: data_port + i as u16,
+                listen_port: ports[i],
                 downstream: addr((i + 1) % n as usize),
                 act_dtype,
                 n_ctx,
@@ -522,11 +589,13 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
         if let Some((i, (node, _, _))) = layout.iter().enumerate().find(|(i, (node, _, _))| !holders.contains(node) && assigns[*i].source.is_none()) {
             bail!("stage {i} ({node}) has no copy of {} and no holder it can reach", req.model);
         }
-        let old = sw.pipeline.take();
-        if let Some(old) = old {
-            release(&mut sw, old);
+        if !req.add {
+            for old in std::mem::take(&mut sw.pipelines) {
+                release(&mut sw, old);
+            }
         }
-        sw.pipeline = Some(Pipeline {
+        let request_settings = layout.iter().all(|(n, _, _)| *n == sw.coordinator || sw.nodes.get(n).is_some_and(|e| e.build.as_ref().is_some_and(|b| b.features.iter().any(|f| f == "params"))));
+        sw.pipelines.push(Pipeline {
             model: req.model.clone(),
             epoch,
             n_ctx,
@@ -544,7 +613,7 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
             rings: Vec::new(),
             model_id: Some(info.id.clone()),
             spec: Some(model_spec(&req.model, info.size, &hp)),
-            request_settings: layout.iter().all(|(n, _, _)| *n == sw.coordinator || sw.nodes.get(n).is_some_and(|e| e.build.as_ref().is_some_and(|b| b.features.iter().any(|f| f == "params")))),
+            request_settings,
         });
         (epoch, assigns, senders)
     };
@@ -570,6 +639,7 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
                 max_requests: a.max_requests,
                 need_bytes: a.need_bytes,
                 device: a.device.clone(),
+                keep_others: true,
                 upstream_tls: a.upstream_tls.clone(),
                 downstream_tls: a.downstream_tls.clone(),
             });
@@ -587,7 +657,7 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
         let progress = {
             let shared = shared2.clone();
             move |done, total| {
-                if let Some(p) = shared.lock().unwrap().pipeline.as_mut() {
+                if let Some(p) = shared.lock().unwrap().pipeline_at(epoch) {
                     p.mark_progress(epoch, 0, None, done, total);
                 }
             }
@@ -596,8 +666,8 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
             Ok(s) => {
                 {
                     let mut sw = shared2.lock().unwrap();
-                    match sw.pipeline.as_mut() {
-                        Some(p) if p.epoch == epoch => {
+                    match sw.pipeline_at(epoch) {
+                        Some(p) => {
                             p.head = s.head;
                             p.local = Some(s.abort.clone());
                             p.local_exec = Some(s.exec.clone());
@@ -614,7 +684,7 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
                 let (stats, shared3, load_ms) = (s.stats.clone(), shared2.clone(), s.load_ms);
                 let linked = tokio::spawn(async move {
                     stats.wait_linked().await;
-                    if let Some(p) = shared3.lock().unwrap().pipeline.as_mut() {
+                    if let Some(p) = shared3.lock().unwrap().pipeline_at(epoch) {
                         p.mark_ready(epoch, 0, None, load_ms);
                     }
                 });
@@ -626,12 +696,12 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
                     Err(e) if e.is_cancelled() => return, // released
                     Err(e) => e.to_string(),
                 };
-                if let Some(p) = shared2.lock().unwrap().pipeline.as_mut() {
+                if let Some(p) = shared2.lock().unwrap().pipeline_at(epoch) {
                     p.mark_failed(epoch, 0, None, why, false);
                 }
             }
             Err(e) => {
-                if let Some(p) = shared2.lock().unwrap().pipeline.as_mut() {
+                if let Some(p) = shared2.lock().unwrap().pipeline_at(epoch) {
                     p.mark_failed(epoch, 0, None, format!("{e:#}"), true);
                 }
             }
@@ -655,7 +725,7 @@ async fn watch_links(shared: Shared, epoch: u32) {
     loop {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let mut sw = shared.lock().unwrap();
-        let Some(p) = sw.pipeline.as_mut().filter(|p| p.epoch == epoch) else { return };
+        let Some(p) = sw.pipeline_at(epoch) else { return };
         if p.failure().is_some() || p.ready() {
             return;
         }
@@ -851,14 +921,12 @@ pub fn end_ring(sw: &mut crate::coordinator::Swarm, r: PrivateRing, why: Option<
 
 /// The asker's private ring ends (it closed it, or left the swarm).
 pub fn close_private(sw: &mut crate::coordinator::Swarm, asker: &NodeId) {
-    let rings = match sw.pipeline.as_mut() {
-        Some(p) => {
-            let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut p.rings).into_iter().partition(|r| &r.asker == asker);
-            p.rings = keep;
-            gone
-        }
-        None => Vec::new(),
-    };
+    let mut rings = Vec::new();
+    for p in sw.pipelines.iter_mut() {
+        let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut p.rings).into_iter().partition(|r| &r.asker == asker);
+        p.rings = keep;
+        rings.extend(gone);
+    }
     for r in rings {
         end_ring(sw, r, None);
     }
@@ -880,7 +948,7 @@ pub fn open_private(shared: &Shared, engine: &crate::stage::EngineConfig, asker:
     };
     let coordinator = sw.coordinator.clone();
     let data_port = sw.data_port;
-    let p = sw.pipeline.as_ref().ok_or_else(|| anyhow!("no model is running"))?;
+    let p = sw.pipeline().ok_or_else(|| anyhow!("no model is running"))?;
     if !p.ready() || p.failure().is_some() {
         bail!("the model is not ready");
     }
@@ -998,7 +1066,7 @@ pub fn open_private(shared: &Shared, engine: &crate::stage::EngineConfig, asker:
         tail_upstream_tls: fp_of(last_mid)?,
     });
     println!("private ring {ring} for {asker}: its device runs layers 0..{k} and {}..{n_layer}; {} device(s) run the middle", n_layer - k, parts.len());
-    if let Some(p) = sw.pipeline.as_mut() {
+    if let Some(p) = sw.pipeline_mut() {
         p.rings.push(PrivateRing { ring, asker: asker.clone(), members, local: local_part });
     }
     Ok(())

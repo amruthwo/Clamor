@@ -208,7 +208,9 @@ pub struct Swarm {
     pub data_port: u16,
     /// Ask joining nodes for the quick benchmark instead of the standard one.
     pub quick_bench: bool,
-    pub pipeline: Option<Pipeline>,
+    /// The running models (each a ring of stages), oldest first. The first is "the model" where
+    /// only one is meant (chat and the API until they pick a model per request).
+    pub pipelines: Vec<Pipeline>,
     pub next_epoch: u32,
     /// Port the coordinator shares its own models on.
     pub share_port: Option<u16>,
@@ -223,25 +225,37 @@ impl Swarm {
         engine.tls = Some(tls.clone());
         Swarm {
             tls,
-            tls_server, name, auth, invite: None, join_hint: String::new(), portal_tls_port: None, joins: Vec::new(), handovers: Vec::new(), chats, mcp, rates: Default::default(), generating: Default::default(), next_ring: 0, speeds: Default::default(), coordinator, nodes: BTreeMap::new(), next_generation: 1, engine, data_port, quick_bench, pipeline: None, next_epoch: 1, share_port }
+            tls_server, name, auth, invite: None, join_hint: String::new(), portal_tls_port: None, joins: Vec::new(), handovers: Vec::new(), chats, mcp, rates: Default::default(), generating: Default::default(), next_ring: 0, speeds: Default::default(), coordinator, nodes: BTreeMap::new(), next_generation: 1, engine, data_port, quick_bench, pipelines: Vec::new(), next_epoch: 1, share_port }
     }
 
-    /// A node that held a pipeline stage is gone: that pipeline cannot run any more.
+    /// "The model": the first running one (until chat and the API pick a model per request).
+    pub fn pipeline(&self) -> Option<&Pipeline> {
+        self.pipelines.first()
+    }
+
+    pub fn pipeline_mut(&mut self) -> Option<&mut Pipeline> {
+        self.pipelines.first_mut()
+    }
+
+    /// The running model started as `epoch`.
+    pub fn pipeline_at(&mut self, epoch: u32) -> Option<&mut Pipeline> {
+        self.pipelines.iter_mut().find(|p| p.epoch == epoch)
+    }
+
+    /// A node that held a pipeline stage is gone: every pipeline it was part of cannot run any more.
     pub fn node_lost(&mut self, id: &NodeId, why: &str) {
         // Its own private ring ends; rings it helped run cannot go on either.
         crate::pipeline::close_private(self, id);
-        let broken: Vec<crate::pipeline::PrivateRing> = match self.pipeline.as_mut() {
-            Some(p) => {
-                let (b, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut p.rings).into_iter().partition(|r| r.members.contains(id));
-                p.rings = keep;
-                b
-            }
-            None => Vec::new(),
-        };
+        let mut broken: Vec<crate::pipeline::PrivateRing> = Vec::new();
+        for p in self.pipelines.iter_mut() {
+            let (b, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut p.rings).into_iter().partition(|r| r.members.contains(id));
+            p.rings = keep;
+            broken.extend(b);
+        }
         for r in broken {
             crate::pipeline::end_ring(self, r, Some("a device running part of your private chat left the swarm"));
         }
-        if let Some(p) = self.pipeline.as_mut() {
+        for p in self.pipelines.iter_mut() {
             let epoch = p.epoch;
             if let Some(i) = p.stages.iter().position(|s| &s.node == id) {
                 p.mark_failed(epoch, i as u32, Some(id), why.to_string(), true);
@@ -698,7 +712,7 @@ async fn handle_conn(stream: TcpStream, addr: SocketAddr, shared: Shared) -> Res
             }
             Message::ShardProgress { epoch, stage_index, done_bytes, total_bytes } => {
                 let mut sw = shared.lock().unwrap();
-                if let Some(p) = sw.pipeline.as_mut().filter(|p| p.epoch == epoch) {
+                if let Some(p) = sw.pipeline_at(epoch) {
                     p.mark_progress(epoch, stage_index, Some(&id), done_bytes, total_bytes);
                     // The same key the Swarm tab uses: speed shown there and in chat.
                     let key = format!("part:{epoch}:{id}");
@@ -710,7 +724,7 @@ async fn handle_conn(stream: TcpStream, addr: SocketAddr, shared: Shared) -> Res
                 // Devices that report their links ("ringwait") are ready once linked; older ones
                 // once loaded.
                 let reports_links = sw.nodes.get(&id).and_then(|e| e.build.as_ref()).is_some_and(|b| b.features.iter().any(|f| f == "ringwait"));
-                if let Some(p) = sw.pipeline.as_mut() {
+                if let Some(p) = sw.pipeline_at(epoch) {
                     if linked || !reports_links {
                         println!("{id}: stage {stage_index} ready (epoch {epoch}, loaded in {load_ms} ms)");
                         p.mark_ready(epoch, stage_index, Some(&id), load_ms);
@@ -722,7 +736,7 @@ async fn handle_conn(stream: TcpStream, addr: SocketAddr, shared: Shared) -> Res
             }
             Message::ShardFailed { epoch, stage_index, error, stopped, .. } => {
                 eprintln!("{id}: stage {stage_index} failed (epoch {epoch}): {error}");
-                if let Some(p) = shared.lock().unwrap().pipeline.as_mut() {
+                if let Some(p) = shared.lock().unwrap().pipeline_at(epoch) {
                     p.mark_failed(epoch, stage_index, Some(&id), error, !stopped);
                 }
             }
@@ -787,7 +801,7 @@ pub async fn updates(shared: Shared, policy: crate::update::Policy) {
             if let Some(e) = sw.nodes.get_mut(&me) {
                 e.update_available = available.clone();
             }
-            sw.pipeline.is_none()
+            sw.pipelines.is_empty()
         };
         if policy.auto && available.is_some() && idle {
             if let Err(e) = crate::update::update_and_restart().await {

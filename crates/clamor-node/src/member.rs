@@ -35,24 +35,25 @@ struct Slot {
     /// Private rings this stage helps run (their middle), by ring id.
     rings: std::collections::HashMap<u32, AbortHandle>,
 }
-impl Slot {
-    /// Tell the phone app what this device is doing (CLAMOR_BUSY_FILE, set by the Android app):
-    /// "<starting 0/1> <running 0/1>". It keeps Wi-Fi at full speed while either is 1, and the
-    /// phone awake while a part is starting (downloading or loading), so a download with the
-    /// screen off is not slowed by Wi-Fi power saving.
-    fn tell_device(&self) {
-        if let Some(f) = std::env::var_os("CLAMOR_BUSY_FILE") {
-            let _ = std::fs::write(f, format!("{} {}\n", u8::from(self.loading.is_some()), u8::from(self.running.is_some())));
-        }
+/// Tell the phone app what this device is doing (CLAMOR_BUSY_FILE, set by the Android app):
+/// "<starting 0/1> <running 0/1>", over every model it helps with. It keeps Wi-Fi at full speed
+/// while either is 1, and the phone awake while a part is starting (downloading or loading), so a
+/// download with the screen off is not slowed by Wi-Fi power saving.
+fn tell_device(slots: &std::collections::HashMap<u32, Slot>) {
+    if let Some(f) = std::env::var_os("CLAMOR_BUSY_FILE") {
+        let starting = slots.values().any(|s| s.loading.is_some());
+        let running = slots.values().any(|s| s.running.is_some());
+        let _ = std::fs::write(f, format!("{} {}\n", u8::from(starting), u8::from(running)));
     }
+}
 
+impl Slot {
     fn stop(&mut self) {
         for h in [self.loading.take(), self.running.take()].into_iter().flatten().chain(self.rings.drain().map(|(_, h)| h)) {
             h.abort();
         }
         self.exec = None;
         self.epoch = None;
-        self.tell_device();
     }
 }
 impl Drop for Slot {
@@ -324,7 +325,8 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
     let settings_note: Option<String> = None;
     let (stx, mut srx) = unbounded_channel::<StageEvent>();
     let (btx, mut brx) = unbounded_channel::<BenchReport>();
-    let mut slot = Slot::default();
+    // One slot per running model this device helps with, by epoch.
+    let mut slots: std::collections::HashMap<u32, Slot> = std::collections::HashMap::new();
 
     let joined_at = std::time::Instant::now();
     loop {
@@ -341,32 +343,32 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
             }
             Some(ev) = srx.recv() => match ev {
                 StageEvent::Progress { epoch, stage_index, done, total } => {
-                    if slot.epoch == Some(epoch) {
+                    if slots.contains_key(&epoch) {
                         write_msg(&mut wr, &Message::ShardProgress { epoch, stage_index, done_bytes: done, total_bytes: total }).await?;
                     }
                 }
                 StageEvent::Loaded { model, epoch, stage_index, load_ms, abort, exec } => {
-                    if slot.epoch == Some(epoch) {
+                    if let Some(slot) = slots.get_mut(&epoch) {
                         println!("stage {stage_index} of {model} ready (epoch {epoch}, loaded in {load_ms} ms)");
                         slot.loading = None;
                         slot.running = Some(abort);
-                        slot.tell_device();
                         slot.exec = Some(exec);
+                        tell_device(&slots);
                         write_msg(&mut wr, &Message::ShardReady { model, epoch, stage_index, load_ms, linked: false }).await?;
                     } else {
                         abort.abort(); // superseded or released while loading
                     }
                 }
                 StageEvent::Linked { model, epoch, stage_index, load_ms } => {
-                    if slot.epoch == Some(epoch) {
+                    if slots.contains_key(&epoch) {
                         println!("stage {stage_index} of {model} connected to its neighbours");
                         write_msg(&mut wr, &Message::ShardReady { model, epoch, stage_index, load_ms, linked: true }).await?;
                     }
                 }
                 StageEvent::Failed { model, epoch, stage_index, error, stopped } => {
-                    if slot.epoch == Some(epoch) {
+                    if slots.remove(&epoch).is_some() {
+                        tell_device(&slots);
                         eprintln!("stage {stage_index} of {model} failed: {error}");
-                        slot.stop();
                         write_msg(&mut wr, &Message::ShardFailed { model, epoch, stage_index, error, stopped }).await?;
                     }
                 }
@@ -385,7 +387,7 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
                 let (cpu, ram) = (load.total, load.ram_available);
                 let update_available = update_flag.lock().unwrap().clone();
                 // Update only between pipelines, never under a running stage.
-                if auto_update && update_available.is_some() && slot.epoch.is_none() {
+                if auto_update && update_available.is_some() && slots.is_empty() {
                     println!("leaving the swarm to install clamor {}", update_available.unwrap_or_default());
                     let _ = write_msg(&mut wr, &Message::Leave).await;
                     return Ok(Exit::Update);
@@ -445,24 +447,28 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
                     Message::Ping { seq, sent_unix_ms } => {
                         write_msg(&mut wr, &Message::Pong { seq, sent_unix_ms }).await?;
                     }
-                    Message::ShardAssign { model, epoch, session, stage_index, stage_count, layer_start, layer_end, listen_port, downstream, act_dtype, n_ctx, embed, sampling, source, model_id, max_requests, need_bytes, upstream_tls, downstream_tls, device } => {
+                    Message::ShardAssign { model, epoch, session, stage_index, stage_count, layer_start, layer_end, listen_port, downstream, act_dtype, n_ctx, embed, sampling, source, model_id, max_requests, need_bytes, upstream_tls, downstream_tls, device, keep_others } => {
                         println!("assigned stage {stage_index}/{stage_count}: layers {layer_start}..{layer_end} of {model} (epoch {epoch})");
-                        slot.stop(); // a new epoch supersedes whatever ran before
+                        if !keep_others {
+                            slots.clear(); // an older coordinator: a new model replaces the old
+                        }
+                        slots.remove(&epoch); // assigned again: start afresh
                         if let Some(src) = &source {
                             println!("  fetching the slice from {src}");
                         }
                         let a = Assignment { model, epoch, session, stage_index, stage_count, layer_start, layer_end, listen_port, downstream, act_dtype, n_ctx, embed, sampling, source, model_id, max_requests, need_bytes, upstream_tls, downstream_tls, device, policy };
+                        let slot = slots.entry(epoch).or_default();
                         slot.epoch = Some(epoch);
                         slot.loading = Some(spawn_stage(engine.clone(), a, stx.clone()));
-                        slot.tell_device();
+                        tell_device(&slots);
                     }
                     Message::RingJoin { ring, epoch, session, stage_index, stage_count, layers, listen_port, downstream, upstream_tls, downstream_tls } => {
                         // Part of the stage this device already runs, in the middle of someone's
                         // private ring: no loading.
-                        match (&slot.exec, slot.epoch == Some(epoch)) {
-                            (Some(exec), true) => {
+                        match slots.get_mut(&epoch).and_then(|s| s.exec.clone().map(|e| (s, e))) {
+                            Some((slot, exec)) => {
                                 let part = stage::RingPart { ring, epoch, session, stage_index, stage_count, layers: layers[0]..layers[1], listen_port, downstream, upstream_tls, downstream_tls };
-                                let (engine, exec) = (engine.clone(), exec.clone());
+                                let engine = engine.clone();
                                 let h = tokio::spawn(async move {
                                     match stage::start_part(&engine, &exec, part).await {
                                         Ok(h) => {
@@ -480,8 +486,10 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
                         }
                     }
                     Message::RingLeave { ring } => {
-                        if let Some(h) = slot.rings.remove(&ring) {
-                            h.abort();
+                        for slot in slots.values_mut() {
+                            if let Some(h) = slot.rings.remove(&ring) {
+                                h.abort();
+                            }
                         }
                     }
                     Message::FetchModel { name, model_id, source } => {
@@ -533,13 +541,15 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
                         }
                     }
                     Message::ShardRelease { model, epoch } => {
-                        if slot.epoch.is_some_and(|e| e <= epoch) {
+                        // Exactly that model (dropping a slot stops it): others may run here too.
+                        if slots.remove(&epoch).is_some() {
                             println!("released {model} (epoch {epoch})");
-                            slot.stop();
+                            tell_device(&slots);
                         }
                     }
                     Message::Drain { grace_secs } => {
-                        slot.stop();
+                        slots.clear();
+                        tell_device(&slots);
                         println!("drain requested (grace {grace_secs}s); no work in flight, leaving");
                         // Leave even if the coordinator already closed the connection (a
                         // removed device's acknowledgement can arrive after it is gone).

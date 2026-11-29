@@ -35,6 +35,19 @@ pub struct ChatMsg {
     /// them ([1] is the first).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<crate::online::Source>,
+    /// Tools the model used for this reply (or was refused), as they really went: shown under
+    /// the answer, whatever the model says about them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ToolUse>,
+}
+
+/// One tool call in a reply.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ToolUse {
+    pub server: String,
+    pub tool: String,
+    /// "ran", "denied" or "failed".
+    pub outcome: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

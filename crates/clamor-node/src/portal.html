@@ -136,6 +136,8 @@ input[type=range] { width:100%; accent-color:var(--primary); margin:4px 0 0; }
 .field { position:relative; }
 .field input { width:100%; height:56px; padding:22px 16px 6px; border:0; border-radius:4px 4px 0 0; background:var(--surface-container-highest); border-bottom:1px solid var(--on-surface-variant); outline:none; font-size:16px; }
 .field input:focus { border-bottom:2px solid var(--primary); }
+.field textarea { width:100%; min-height:64px; padding:24px 16px 8px; border:0; border-radius:4px 4px 0 0; background:var(--surface-container-highest); border-bottom:1px solid var(--on-surface-variant); outline:none; font-size:14px; font-family:ui-monospace, monospace; resize:vertical; }
+.field textarea:focus { border-bottom:2px solid var(--primary); }
 .field label { position:absolute; left:16px; top:8px; font-size:12px; color:var(--on-surface-variant); pointer-events:none; }
 .select { height:40px; padding:0 32px 0 12px; border-radius:8px; border:1px solid var(--outline); background:var(--surface); appearance:none; background-image:linear-gradient(45deg, transparent 50%, currentColor 50%), linear-gradient(135deg, currentColor 50%, transparent 50%); background-position:calc(100% - 16px) 18px, calc(100% - 11px) 18px; background-size:5px 5px; background-repeat:no-repeat; }
 .num-in { height:40px; width:72px; padding:0 10px; border-radius:8px; border:1px solid var(--outline); background:var(--surface); }
@@ -236,6 +238,9 @@ table.data td.wrap { white-space:normal; min-width:180px; }
 details.think { margin:2px 0 8px; }
 details.think summary { cursor:pointer; color:var(--on-surface-variant); font-size:13px; display:inline-flex; align-items:center; gap:6px; list-style:none; padding:4px 10px; border-radius:16px; background:var(--surface-container-high); }
 details.think summary::-webkit-details-marker { display:none; }
+.tool-uses { display:flex; flex-wrap:wrap; gap:6px; margin:6px 0 2px; }
+.tool-ask { display:grid; gap:12px; margin:4px 0 8px; max-width:560px; }
+.tool-args { margin:0; padding:10px 12px; border-radius:12px; background:var(--surface-container-high); font-size:13px; overflow:auto; max-height:200px; white-space:pre-wrap; word-break:break-word; }
 .live-status { display:inline-flex; align-items:center; gap:8px; color:var(--on-surface-variant); font-size:14px; margin:2px 0 8px; }
 .sources { display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }
 .sources a { display:inline-flex; gap:6px; align-items:center; max-width:100%; padding:4px 10px; border-radius:14px; background:var(--surface-container-high); color:var(--on-surface); font-size:13px; text-decoration:none; }
@@ -483,6 +488,7 @@ pre.log { margin:0; padding:12px 14px; border-radius:12px; background:var(--surf
         <div id="needs-wrap"><div class="section-title">Needs you</div><div style="display:grid;gap:12px" id="needs"></div></div>
         <div><div class="section-title">People</div><div class="list" id="coord-people"></div></div>
         <div><div class="section-title">Devices</div><div class="list" id="coord-devices"></div></div>
+        <div><div class="section-title">Tools (MCP)</div><div class="list" id="coord-tools"></div></div>
         <div><div class="section-title">Swarm</div><div class="list">
           <div class="item"><svg class="i lead-icon"><use href="#i-badge"/></svg><div class="text"><span class="h" id="coord-name"></span><span class="s">The swarm's name</span></div></div>
           <div class="item" style="opacity:.55"><svg class="i lead-icon"><use href="#i-move_up"/></svg><div class="text"><span class="h">Move coordinator to…</span><span class="s">Coming later</span></div></div>
@@ -1042,7 +1048,62 @@ function renderCoord() {
     $('warnings').innerHTML = s.warnings.map(w => `<div class="banner warn" style="margin-top:4px">${ic('warning')}<div class="text">${esc(w.replace(/GiB/g, 'GB'))}</div></div>`).join('');
   }
   renderDeviceCards();
+  renderTools();
 }
+// Tool servers (MCP) the swarm's people may give the model.
+let mcpList = null, mcpAt = 0;
+async function renderTools(force) {
+  if (force || !mcpList || Date.now() - mcpAt > 15000) { mcpAt = Date.now(); try { mcpList = (await api('/api/mcp')).servers; } catch { return; } }
+  const box = $('coord-tools'); if (!box) return;
+  box.innerHTML = mcpList.map(s => `<button class="item st" onclick='toolServerSheet(${js(s.id)})'>${ic(s.kind === 'command' ? 'terminal' : 'lan', 'lead-icon')}<div class="text"><span class="h">${esc(s.name)}</span><span class="s">${s.error ? 'Not reachable: ' + esc(s.error) : s.connected ? plural(s.tools.length, 'tool') : 'Connects when first used'}</span></div>${ic('chevron_right', 'trail')}</button>`).join('')
+    + `<button class="item st" onclick="addToolServerSheet()">${ic('add', 'lead-icon')}<div class="text"><span class="h">Add a tool server</span><span class="s">Give the model tools: files, calendars, smart home, code… (Model Context Protocol)</span></div></button>`;
+}
+window.toolServerSheet = id => {
+  const s = mcpList.find(x => x.id === id); if (!s) return;
+  const how = s.kind === 'command' ? `Runs on the coordinator: <code>${esc([s.program, ...(s.args || [])].join(' '))}</code>` : `At <code>${esc(s.url)}</code>`;
+  overlay(`<h2>${esc(s.name)}</h2><div class="body"><div class="body-s muted">${how}</div>
+    ${s.error ? `<div class="banner warn">${ic('warning')}<div class="text">${esc(s.error)}</div></div>` : ''}
+    <div class="list">${s.tools.map(t => `<div class="item">${ic(t.read_only ? 'visibility' : 'edit', 'lead-icon')}<div class="text"><span class="h">${esc(t.name)}</span><span class="s">${esc(t.description || '')}${t.read_only ? '' : ' · asks first'}</span></div></div>`).join('') || '<div class="item"><div class="text"><span class="s">No tools listed yet.</span></div></div>'}</div>
+    <div class="acts"><button class="btn text st danger" onclick='removeToolServer(${js(id)})'>Remove</button><button class="btn text st" onclick='refreshToolServer(${js(id)})'>Reconnect</button><button class="btn filled st" onclick="closeOverlay()">Done</button></div></div>`);
+};
+window.refreshToolServer = async id => {
+  try { const r = await api('/api/mcp/' + encodeURIComponent(id) + '/refresh', 'POST'); snack(r.error ? 'Not reachable: ' + r.error : 'Connected: ' + plural(r.tools.length, 'tool')); } catch (e) { snack(String(e.message || e)); }
+  await renderTools(true); toolServerSheet(id);
+};
+window.removeToolServer = async id => {
+  try { await api('/api/mcp/' + encodeURIComponent(id), 'DELETE'); closeOverlay(); snack('Tool server removed'); } catch (e) { snack(String(e.message || e)); }
+  renderTools(true);
+};
+// "npx -y @scope/server /some path" -> words; "double quotes" keep spaces.
+const words_of = s => (s.match(/"[^"]*"|\S+/g) || []).map(w => w.replace(/^"|"$/g, ''));
+const pairs = (s, sep) => s.split('\n').map(l => l.trim()).filter(Boolean).map(l => { const i = l.indexOf(sep); return i < 0 ? [l, ''] : [l.slice(0, i).trim(), l.slice(i + 1).trim()]; });
+window.addToolServerSheet = () => {
+  const owner = me.role === 'owner';
+  overlay(`<h2>Add a tool server</h2><div class="body">
+    <div class="body-s muted">An MCP server gives the model tools. People choose which ones their own chats use (Settings → Preferences), and the model asks before anything that may change something.</div>
+    <div class="field"><input id="ts-name" placeholder=" " maxlength="40"><label>Name (like "Files" or "Home Assistant")</label></div>
+    <div class="seg" id="ts-kind"><button type="button" class="st" data-v="http" aria-pressed="true">Web address</button><button type="button" class="st" data-v="command" aria-pressed="false" ${owner ? '' : 'disabled title="Only the swarm\'s owner"'}>Program</button></div>
+    <div id="ts-http" style="display:grid;gap:12px"><div class="field"><input id="ts-url" placeholder=" " inputmode="url"><label>Address (https://…/mcp)</label></div>
+      <div class="field"><textarea id="ts-headers" rows="2" placeholder=" "></textarea><label>Headers, one per line (Authorization: Bearer …)</label></div></div>
+    <div id="ts-cmd" style="display:grid;gap:12px" hidden><div class="field"><input id="ts-program" placeholder=" " spellcheck="false"><label>Command (npx -y @modelcontextprotocol/server-filesystem ~/Shared)</label></div>
+      <div class="field"><textarea id="ts-env" rows="2" placeholder=" " spellcheck="false"></textarea><label>Environment, one per line (API_KEY=…)</label></div>
+      <div class="body-s muted">It runs on this swarm's coordinator, as you, with your files: add only programs you trust.${owner ? '' : ' Only the owner can add one.'}</div></div>
+    <div class="body-s muted">Keys you enter are kept on the coordinator and never shown again.</div>
+    <div class="acts"><button class="btn text st" onclick="closeOverlay()">Cancel</button><button class="btn filled st" id="ts-add">Add</button></div></div>`);
+  bindSegs($('overlays'));
+  $('ts-kind').addEventListener('change', () => { const c = segValue($('ts-kind')) === 'command'; $('ts-cmd').hidden = !c; $('ts-http').hidden = c; });
+  $('ts-add').onclick = async () => {
+    const cmd = segValue($('ts-kind')) === 'command', body = { name: $('ts-name').value.trim() };
+    if (cmd) { const w = words_of($('ts-program').value.trim()); body.program = w[0] || ''; body.args = w.slice(1); body.env = pairs($('ts-env').value, '='); }
+    else { body.url = $('ts-url').value.trim(); body.headers = pairs($('ts-headers').value, ':'); }
+    $('ts-add').disabled = true;
+    try {
+      const r = await api('/api/mcp', 'POST', body);
+      closeOverlay(); snack(r.error ? 'Added, but not reachable yet: ' + r.error : 'Added: ' + plural(r.tools.length, 'tool'));
+    } catch (e) { $('ts-add').disabled = false; snack(String(e.message || e)); }
+    renderTools(true);
+  };
+};
 // Diagnostics: one card per device, sortable (the table needed sideways scrolling everywhere).
 let devSort = 'capable';
 const mbit = v => v >= 1000 ? (v / 1000).toFixed(v >= 10000 ? 0 : 1) + ' Gbit/s' : v.toFixed(0) + ' Mbit/s';
@@ -1143,6 +1204,7 @@ window.prefsSheet = () => {
     <div class="list"><label class="item st">${ic('psychology', 'lead-icon')}<div class="text"><span class="h">Let the model think first</span><span class="s">Thinking models (Qwen3) work out an answer before giving it: better for hard questions, slower. Off: they answer straight away. (DeepSeek R1 models always think.)</span></div><span class="switch"><input type="checkbox" id="pf-thinking" ${me.thinking !== false ? 'checked' : ''}></span></label></div>
     <div><div class="title-s" style="margin-bottom:8px">Look</div><div class="seg" id="pf-theme"><button type="button" class="st" data-v="auto" aria-pressed="${theme === 'auto'}">${ic('brightness_auto', 's18')}Auto</button><button type="button" class="st" data-v="light" aria-pressed="${theme === 'light'}">${ic('light_mode', 's18')}Light</button><button type="button" class="st" data-v="dark" aria-pressed="${theme === 'dark'}">${ic('dark_mode', 's18')}Dark</button></div></div>
     <div class="list"><label class="item st">${ic('travel_explore', 'lead-icon')}<div class="text"><span class="h">Online mode</span><span class="s">The model may search the web while it answers you, and shows its sources. Your searches go to DuckDuckGo from the coordinator. Not in private chats, and only with models that use tools (Qwen3, Qwen2.5, Llama 3).</span></div><span class="switch"><input type="checkbox" id="pf-online" ${me.online ? 'checked' : ''}></span></label></div>
+    <div id="pf-tools"></div>
     <div class="list"><button class="item st" onclick="pinSheet()">${ic('pin', 'lead-icon')}<div class="text"><span class="h">${me.has_pin ? 'Change my PIN' : 'Set a PIN'}</span><span class="s">Sign in on any browser without someone approving a code</span></div>${ic('chevron_right', 'trail')}</button></div>
     <div class="acts"><button class="btn filled st" onclick="closeOverlay()">Done</button></div></div>`);
   bindSegs($('overlays'));
@@ -1162,6 +1224,17 @@ window.prefsSheet = () => {
     const on = e.target.checked;
     try { await api('/api/me/prefs', 'POST', { online: on }); me.online = on; snack(on ? 'Online mode on: the model may search the web' : 'Online mode off'); } catch (err) { e.target.checked = !on; snack(String(err.message || err)); }
   });
+  // The swarm's tool servers: each person picks which their chats may use.
+  api('/api/mcp').then(r => {
+    const box = $('pf-tools'); if (!box || !r.servers.length) return;
+    const on = new Set(me.mcp || []);
+    box.innerHTML = `<div class="title-s" style="margin-bottom:8px">Tools</div><div class="list">${r.servers.map(s => `<label class="item st">${ic('build', 'lead-icon')}<div class="text"><span class="h">${esc(s.name)}</span><span class="s">${s.tools.length ? esc(s.tools.map(t => t.name).join(', ')) : s.error ? 'Not reachable now' : 'Tools appear once it is used'}</span></div><span class="switch"><input type="checkbox" data-mcp="${esc(s.id)}" ${on.has(s.id) ? 'checked' : ''}></span></label>`).join('')}</div>
+      <div class="body-s muted" style="margin-top:8px">The model may use these tools while it answers you (models that use tools: Qwen3, Qwen2.5, Llama 3). It asks you first before anything that may change something. Not in private chats.</div>`;
+    box.querySelectorAll('[data-mcp]').forEach(cb => cb.addEventListener('change', async () => {
+      const ids = [...box.querySelectorAll('[data-mcp]:checked')].map(c => c.dataset.mcp);
+      try { await api('/api/me/prefs', 'POST', { mcp: ids }); me.mcp = ids; } catch (e) { cb.checked = !cb.checked; snack(String(e.message || e)); }
+    }));
+  }).catch(() => {});
   $('pf-theme').addEventListener('change', () => { try { localStorage.setItem('clamor-theme', segValue($('pf-theme'))); } catch {} applyTheme(); });
 };
 window.pinSheet = () => {
@@ -1363,7 +1436,7 @@ function msgHtml(m, i) {
     // Still thinking when the reply ended: the model never got to its answer.
     const cut = t.thinking;
     const note = cut && !m.stopped ? `<p class="muted" style="margin:4px 0 0">The model ran out of room before it finished thinking, so there is no answer. Ask again, or restart the model with a longer context (Models).</p>` : '';
-    return `<div class="m bot"><img class="bot-avatar" src="/icon.svg" alt=""><div class="body"><div class="who">Clamor${m.stopped ? ' · stopped' : ''}</div>${thinkHtml(t.think, false, false, 'm' + i, cut)}${note}<div class="md">${md(t.answer)}</div>${sourcesHtml(m.sources)}${m.tok_s ? `<span class="meta">${m.tok_s.toFixed(1)} tok/s</span>` : ''}<div class="msg-actions"><button type="button" class="icon-btn st" title="Copy" data-t="${esc(t.answer || m.content)}" onclick="copyText(this.dataset.t)">${ic('content_copy')}</button></div></div></div>`;
+    return `<div class="m bot"><img class="bot-avatar" src="/icon.svg" alt=""><div class="body"><div class="who">Clamor${m.stopped ? ' · stopped' : ''}</div>${thinkHtml(t.think, false, false, 'm' + i, cut)}${note}<div class="md">${md(t.answer)}</div>${sourcesHtml(m.sources)}${toolsHtml(m.tools)}${m.tok_s ? `<span class="meta">${m.tok_s.toFixed(1)} tok/s</span>` : ''}<div class="msg-actions"><button type="button" class="icon-btn st" title="Copy" data-t="${esc(t.answer || m.content)}" onclick="copyText(this.dataset.t)">${ic('content_copy')}</button></div></div></div>`;
   }
   const mine = chatId !== 'group' || !m.by || m.by === me.name;
   const f = splitFiles(m.content);
@@ -1427,8 +1500,26 @@ function sourcesHtml(list) {
   const host = u => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return u; } };
   return `<div class="sources">${list.map((s, i) => /^https?:\/\//.test(s.url) ? `<a href="${esc(s.url)}" target="_blank" rel="noopener noreferrer" title="${esc(s.title)}"><b>${i + 1}</b><span>${esc(s.title)}</span><span class="muted">${esc(host(s.url))}</span></a>` : '').join('')}</div>`;
 }
-function liveHtml(text, status) {
+// A tool that may change something, waiting for the asker's Allow or Deny (others just see it).
+function approvalHtml(a, asker) {
+  const args = a.arguments && Object.keys(a.arguments).length ? `<pre class="tool-args">${esc(JSON.stringify(a.arguments, null, 2))}</pre>` : '';
+  const mine = !asker || (me && asker === me.id);
+  return `<div class="card tool-ask"><div class="row" style="gap:12px;flex-wrap:nowrap">${ic('build', 'lead-icon')}<div style="flex:1;min-width:0"><div class="title-s">Use ${esc(a.server)}: ${esc(a.tool)}?</div>${a.description ? `<div class="body-s muted">${esc(a.description)}</div>` : ''}</div></div>${args}
+    ${mine ? `<div class="row" style="justify-content:flex-end;gap:8px"><button type="button" class="btn text st" onclick='approveTool(${js(a.id)}, false)'>Deny</button><button type="button" class="btn filled st" onclick='approveTool(${js(a.id)}, true)'>Allow</button></div>` : '<div class="body-s muted">Waiting for whoever asked to allow it.</div>'}</div>`;
+}
+window.approveTool = async (call, allow) => {
+  document.querySelectorAll('.tool-ask button').forEach(b => b.disabled = true);
+  try { await api(chatUrl(chatId) + '/approve', 'POST', { call, allow }); } catch (e) { snack(String(e.message || e)); }
+};
+// What the tools really did for this answer (whatever the model says about it).
+function toolsHtml(list) {
+  if (!list || !list.length) return '';
+  const look = { ran: ['check_circle', 'Used'], denied: ['do_not_disturb_on', 'Not allowed'], failed: ['error', 'Failed'] };
+  return `<div class="tool-uses">${list.map(u => { const [i, w] = look[u.outcome] || look.failed; return `<span class="badge ${u.outcome === 'ran' ? 'neutral' : 'warn'}">${ic(i, 's16')}${w}: ${esc(u.server)} · ${esc(u.tool)}</span>`; }).join('')}</div>`;
+}
+function liveHtml(text, status, approval, asker) {
   const whole = me && me.reply_style === 'whole';
+  if (approval) return `<div class="m bot" id="live"><img class="bot-avatar" src="/icon.svg" alt=""><div class="body"><div class="who">Clamor</div>${text ? `<div class="md">${md(splitThink(text).answer || '')}</div>` : ''}${approvalHtml(approval, asker)}</div></div>`;
   if (status && !text) return `<div class="m bot" id="live"><img class="bot-avatar thinking" src="/icon.svg" alt=""><div class="body"><div class="who">Clamor</div><div class="live-status"><span class="spinner sm"></span>${esc(status)}</div></div></div>`;
   const n = words(text || '');
   const t = splitThink(text);
@@ -1440,10 +1531,13 @@ function liveHtml(text, status) {
 // Follow new text only while the reader is at the bottom; reading further up stays put.
 const nearEnd = () => { const b = $('msgs'); return b.scrollHeight - b.scrollTop - b.clientHeight < 80; };
 const toEnd = () => { const b = $('msgs'); b.scrollTop = b.scrollHeight; };
-function setLive(text, status) {
+function setLive(text, status, approval) {
   const box = $('msgs'), atEnd = nearEnd();
   const el = $('live');
-  keepThinking(() => { if (el) el.outerHTML = liveHtml(text, status); else $('msgs-inner').insertAdjacentHTML('beforeend', liveHtml(text, status)); });
+  // The same question again: keep the card (and a press that is on its way).
+  if (el && approval && el.dataset.ask === approval.id) return;
+  keepThinking(() => { if (el) el.outerHTML = liveHtml(text, status, approval); else $('msgs-inner').insertAdjacentHTML('beforeend', liveHtml(text, status, approval)); });
+  if (approval) $('live').dataset.ask = approval.id;
   if (atEnd) box.scrollTop = box.scrollHeight;
 }
 function emptyHtml() {
@@ -1479,8 +1573,8 @@ async function loadThread(force) {
   $('private-note').hidden = !isPrivate(chatId);
   $('chat-more').hidden = false;
   const [title, sub] = chatMeta(); $('chat-title').textContent = title; $('chat-sub').textContent = sub;
-  const live = c.live ? c.live.text : null, liveStatus = c.live ? c.live.status : null;
-  const key = chatId + '|' + c.messages.length + '|' + live + '|' + liveStatus + '|' + panel + '|' + (me?.reply_style);
+  const live = c.live ? c.live.text : null, liveStatus = c.live ? c.live.status : null, liveAsk = c.live ? c.live.approval : null;
+  const key = chatId + '|' + c.messages.length + '|' + live + '|' + liveStatus + '|' + (liveAsk ? liveAsk.id : '') + '|' + panel + '|' + (me?.reply_style);
   if (!force && key === shownKey) return;
   const sameChat = shownKey.split('|')[0] === chatId, wasEnd = nearEnd(), keep = $('msgs').scrollTop;
   shownKey = key;
@@ -1489,7 +1583,7 @@ async function loadThread(force) {
     const lastTopic = c.messages.map(m => m.role).lastIndexOf('topic');
     const html = c.messages.map((m, i) => { const h = msgHtml(m, i); return i < lastTopic ? h.replace('class="m ', 'class="m old ') : h; }).join('');
     $('msgs-inner').innerHTML = (c.messages.length ? html : (live !== null || panel ? '' : emptyHtml())) + panel;
-    if (live !== null) $('msgs-inner').insertAdjacentHTML('beforeend', liveHtml(live, liveStatus));
+    if (live !== null) $('msgs-inner').insertAdjacentHTML('beforeend', liveHtml(live, liveStatus, liveAsk, c.live.asker));
   });
   if (!sameChat || wasEnd) toEnd(); else $('msgs').scrollTop = keep;
 }
@@ -1589,7 +1683,7 @@ $('composer').onsubmit = async e => {
           if (wasOpen) { const d = $('msgs-inner').lastElementChild.querySelector('details.think'); if (d) d.open = true; }
           if (e) toEnd();
         }
-        else setLive(p.text, p.status);
+        else setLive(p.text, p.status, p.approval);
       }
     }
   } catch (err) { $('live')?.remove(); $('msgs-inner').insertAdjacentHTML('beforeend', msgHtml({ role: 'assistant', error: String(err.message || err) })); }

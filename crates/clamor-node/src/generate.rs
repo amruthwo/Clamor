@@ -98,6 +98,9 @@ pub struct Progress {
     /// Online mode: the pages found so far.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<crate::online::Source>,
+    /// A tool the model wants to use that changes something: waiting for Allow or Deny.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<serde_json::Value>,
 }
 
 /// A conversation the model is answering right now.
@@ -106,7 +109,11 @@ pub struct Generation {
     pub asker: String,
     pub stop: Arc<tokio::sync::Notify>,
     pub progress: tokio::sync::watch::Receiver<Progress>,
+    /// A tool call waiting for the asker's Allow or Deny: its id, and where to send the answer.
+    pub approval: Approval,
 }
+
+pub type Approval = Arc<std::sync::Mutex<Option<(String, tokio::sync::oneshot::Sender<bool>)>>>;
 
 /// Context kept free for the reply when old messages are dropped to fit.
 pub const REPLY_ROOM: u32 = 2048;
@@ -212,9 +219,47 @@ pub fn spawn_reply(
     });
 }
 
-/// `spawn_reply` in online mode: the model may call web_search (up to MAX_SEARCHES times);
-/// each search's results go back to it as a tool result, and it carries on. The finished
-/// message carries the sources. While searching, `Progress.status` says what for.
+/// Tools a reply may use: web search (online mode) and the tools of the person's MCP servers.
+pub struct ReplyTools {
+    pub online: bool,
+    /// The MCP servers' tools, and the manager that calls them.
+    pub mcp: Vec<crate::mcp::ToolInfo>,
+    pub mcp_names: std::collections::HashMap<String, String>,
+    pub manager: Option<Arc<std::sync::Mutex<crate::mcp::Manager>>>,
+    /// Where an Allow or Deny for a tool that changes something arrives.
+    pub approval: Approval,
+}
+
+/// Tool rounds one reply may take (each round: the model writes, its calls run).
+pub const MAX_TOOL_ROUNDS: usize = 8;
+/// How long a tool call waits for the asker's Allow or Deny.
+const APPROVAL_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// What the model is told about the servers' tools.
+const MCP_NOTE: &str = "You can use the tools you are given to act for the person or look things up. Call a tool only when it helps with what they asked; tell them what you did and what came back.";
+
+/// The tools of the servers a person turned on, connecting to each as needed (a server that
+/// cannot be reached is left out). Returns the tools and the servers' names by id.
+pub async fn mcp_tools(manager: &std::sync::Mutex<crate::mcp::Manager>, ids: &[String]) -> (Vec<crate::mcp::ToolInfo>, std::collections::HashMap<String, String>) {
+    let mut tools = Vec::new();
+    let mut names = std::collections::HashMap::new();
+    for id in ids {
+        let Some(cfg) = manager.lock().unwrap().config(id) else { continue };
+        match crate::mcp::conn(manager, id).await {
+            Ok(c) => {
+                tools.extend(c.tools().iter().cloned());
+                names.insert(id.clone(), cfg.name);
+            }
+            Err(e) => eprintln!("tool server {id} not reachable: {e}"),
+        }
+    }
+    (tools, names)
+}
+
+/// `spawn_reply` with tools: the model may call web_search (online mode, up to MAX_SEARCHES
+/// times) and the person's MCP tools; each result goes back to it and it carries on. A tool that
+/// may change something waits for the asker's Allow (`Progress.approval`). The finished message
+/// carries the sources. While a tool runs, `Progress.status` says what it does.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_reply_online(
     head: HeadHandle,
@@ -222,6 +267,7 @@ pub fn spawn_reply_online(
     n_ctx: u32,
     conv: crate::chats::Conversation,
     stop: Arc<tokio::sync::Notify>,
+    rt: ReplyTools,
     sampling: Option<Sampling>,
     thinking: Option<bool>,
     tx: tokio::sync::watch::Sender<Progress>,
@@ -229,14 +275,28 @@ pub fn spawn_reply_online(
 ) {
     use crate::online::{self, Source};
     tokio::spawn(async move {
-        let tools = online::tools();
+        let mut list: Vec<serde_json::Value> = if rt.online { online::tools().as_array().cloned().unwrap_or_default() } else { Vec::new() };
+        list.extend(rt.mcp.iter().map(|t| t.openai()));
+        let tools = serde_json::Value::Array(list);
+        let mut note = String::new();
+        if rt.online {
+            note.push_str(&online::system_note());
+        }
+        if !rt.mcp.is_empty() {
+            if !note.is_empty() {
+                note.push_str("\n\n");
+            }
+            note.push_str(MCP_NOTE);
+        }
         let mut msgs = crate::chats::model_messages(&conv);
         match msgs.first_mut() {
-            Some(m) if m.role == "system" => m.content = format!("{}\n\n{}", m.content, online::system_note()),
-            _ => msgs.insert(0, ChatMessage::new("system", &online::system_note())),
+            Some(m) if m.role == "system" => m.content = format!("{}\n\n{}", m.content, note),
+            _ => msgs.insert(0, ChatMessage::new("system", &note)),
         }
         let mut sources: Vec<Source> = Vec::new();
+        let mut used: Vec<crate::chats::ToolUse> = Vec::new();
         let mut searches = 0;
+        let mut rounds = 0;
         let mut total_tokens = 0u32;
         let msg = loop {
             let prompt = match fit_prompt(&tok, msgs.clone(), &ChatOptions { tools: Some(tools.clone()), enable_thinking: thinking }, n_ctx) {
@@ -245,7 +305,9 @@ pub fn spawn_reply_online(
             };
             let room = n_ctx.saturating_sub(prompt.len() as u32).max(1);
             let (tx2, tok2, conv2, srcs) = (tx.clone(), tok.clone(), conv.clone(), sources.clone());
-            let r = run_with(head.clone(), prompt, room, Some(stop.clone()), sampling, move |tokens| {
+            let prompt_again = prompt.clone();
+            let (tx3, tok3, conv3, srcs3) = (tx.clone(), tok.clone(), conv.clone(), sources.clone());
+            let mut r = run_with(head.clone(), prompt, room, Some(stop.clone()), sampling, move |tokens| {
                 let text = tok2.decode(tokens, true);
                 // A tool call is never shown as text.
                 let visible = &text[..tool_parse::text_len_before_calls(&text)];
@@ -253,20 +315,44 @@ pub fn spawn_reply_online(
             })
             .await;
             total_tokens += r.tokens.len() as u32;
-            let text = tok.decode(&r.tokens, true);
+            let mut text = tok.decode(&r.tokens, true);
+            // Small thinking models sometimes end their turn halfway through thinking (seen after a
+            // tool result): close the thinking for them and let them write the answer.
+            if r.done == "eos" && r.error.is_none() && unfinished_thinking(&text) {
+                let close = "\n</think>\n\n";
+                let mut again = prompt_again;
+                again.extend_from_slice(&r.tokens);
+                again.extend(tok.encode(close, true));
+                let room = n_ctx.saturating_sub(again.len() as u32);
+                if room > 16 {
+                    let before = format!("{text}{close}");
+                    let b2 = before.clone();
+                    let more = run_with(head.clone(), again, room, Some(stop.clone()), sampling, move |tokens| {
+                        let t = format!("{b2}{}", tok3.decode(tokens, true));
+                        let visible = &t[..tool_parse::text_len_before_calls(&t)];
+                        tx3.send_replace(Progress { text: crate::chats::tidy_reply(&conv3, visible), tokens: tokens.len() as u32, sources: srcs3.clone(), ..Default::default() });
+                    })
+                    .await;
+                    total_tokens += more.tokens.len() as u32;
+                    text = format!("{before}{}", tok.decode(&more.tokens, true));
+                    r = more;
+                }
+            }
             let parsed = tool_parse::parse(&text);
-            let calls: Vec<_> = parsed.calls.into_iter().filter(|c| c.name == "web_search").collect();
+            // Every call gets an answer: small models sometimes drop the server prefix (resolved when
+            // unambiguous) or make a name up (told which tools there are).
+            let calls: Vec<_> = if rt.online || !rt.mcp.is_empty() { parsed.calls } else { Vec::new() };
             let at = clamor_proto::unix_now();
             if let Some(e) = r.error {
-                break crate::chats::ChatMsg { role: "assistant".into(), content: crate::chats::tidy_reply(&conv, &parsed.content), at, error: Some(e), sources, ..Default::default() };
+                break crate::chats::ChatMsg { role: "assistant".into(), content: crate::chats::tidy_reply(&conv, &parsed.content), at, error: Some(e), sources, tools: used, ..Default::default() };
             }
-            if calls.is_empty() || r.done == "cancelled" || searches >= online::MAX_SEARCHES {
+            rounds += 1;
+            if calls.is_empty() || r.done == "cancelled" || rounds > MAX_TOOL_ROUNDS {
                 let content = if calls.is_empty() { text } else { parsed.content };
-                break crate::chats::ChatMsg { role: "assistant".into(), content: crate::chats::tidy_reply(&conv, &content), at, tok_s: r.decode_tok_s.map(|s| s as f32), stopped: r.done == "cancelled", sources, ..Default::default() };
+                break crate::chats::ChatMsg { role: "assistant".into(), content: crate::chats::tidy_reply(&conv, &content), at, tok_s: r.decode_tok_s.map(|s| s as f32), stopped: r.done == "cancelled", sources, tools: used, ..Default::default() };
             }
-            // The model asked to search: run the searches, hand it the results, and go on.
-            let calls: Vec<_> = calls.into_iter().take(online::MAX_SEARCHES - searches).collect();
-            let ids: Vec<String> = (0..calls.len()).map(|i| format!("call_{}", searches + i + 1)).collect();
+            // The model asked for tools: run them, hand it the results, and go on.
+            let ids: Vec<String> = (0..calls.len()).map(|i| format!("call_{rounds}_{}", i + 1)).collect();
             msgs.push(ChatMessage {
                 role: "assistant".into(),
                 content: parsed.content.clone(),
@@ -274,6 +360,56 @@ pub fn spawn_reply_online(
                 ..Default::default()
             });
             for (c, id) in calls.iter().zip(&ids) {
+                if c.name != "web_search" || !rt.online {
+                    let Some(t) = find_tool(&rt.mcp, &c.name) else {
+                        let mut names: Vec<&str> = rt.mcp.iter().map(|t| t.name.as_str()).collect();
+                        if rt.online {
+                            names.push("web_search");
+                        }
+                        let result = format!("There is no tool called {}. The tools are: {}.", c.name, names.join(", "));
+                        msgs.push(ChatMessage { role: "tool".into(), content: result, tool_call_id: Some(id.clone()), name: Some(c.name.clone()), ..Default::default() });
+                        continue;
+                    };
+                    let server = rt.mcp_names.get(&t.server).cloned().unwrap_or_else(|| t.server.clone());
+                    let mut outcome = "ran";
+                    let result = if !t.read_only && !ask_approval(&rt.approval, &tx, &stop, id, &server, t, &c.arguments, total_tokens, &sources).await {
+                        outcome = "denied";
+                        "DENIED: the person did not allow this. Nothing was done. Tell them it was not done; do not try again.".to_string()
+                    } else {
+                        tx.send_replace(Progress { status: Some(format!("Using {server}: {}\u{2026}", t.tool)), tokens: total_tokens, sources: sources.clone(), ..Default::default() });
+                        match (rt.manager.as_ref(), crate::mcp::Manager::split_name(t)) {
+                            (Some(m), (sid, tool)) => match crate::mcp::conn(m, &sid).await {
+                                Ok(conn) => match conn.call(&tool, c.arguments.clone()).await {
+                                    Ok((text, false)) => text,
+                                    Ok((text, true)) => {
+                                        outcome = "failed";
+                                        format!("The tool reported an error: {text}")
+                                    }
+                                    Err(e) => {
+                                        outcome = "failed";
+                                        m.lock().unwrap().failed(&sid, e.clone());
+                                        format!("The tool could not be used: {e}")
+                                    }
+                                },
+                                Err(e) => {
+                                    outcome = "failed";
+                                    format!("The tool could not be used: {e}")
+                                }
+                            },
+                            (None, _) => {
+                                outcome = "failed";
+                                "Tools are not available here.".to_string()
+                            }
+                        }
+                    };
+                    used.push(crate::chats::ToolUse { server: server.clone(), tool: t.tool.clone(), outcome: outcome.into() });
+                    msgs.push(ChatMessage { role: "tool".into(), content: result, tool_call_id: Some(id.clone()), name: Some(c.name.clone()), ..Default::default() });
+                    continue;
+                }
+                if searches >= online::MAX_SEARCHES {
+                    msgs.push(ChatMessage { role: "tool".into(), content: "No more searches for this answer: answer from what you found.".into(), tool_call_id: Some(id.clone()), name: Some("web_search".into()), ..Default::default() });
+                    continue;
+                }
                 let query = c.arguments.get("query").and_then(|q| q.as_str()).unwrap_or("").trim().to_string();
                 tx.send_replace(Progress { status: Some(format!("Searching the web for \u{201c}{query}\u{201d}\u{2026}")), tokens: total_tokens, sources: sources.clone(), ..Default::default() });
                 let q = query.clone();
@@ -294,6 +430,54 @@ pub fn spawn_reply_online(
         finish(&msg);
         tx.send_replace(Progress { text: msg.content.clone(), tokens: total_tokens, done: Some(msg), ..Default::default() });
     });
+}
+
+/// The reply opened a thinking block and never closed it.
+fn unfinished_thinking(text: &str) -> bool {
+    text.trim_start().starts_with("<think>") && !text.contains("</think>")
+}
+
+/// The tool a call names: its full name, or (when only one server has it) its own name.
+fn find_tool<'a>(tools: &'a [crate::mcp::ToolInfo], name: &str) -> Option<&'a crate::mcp::ToolInfo> {
+    if let Some(t) = tools.iter().find(|t| t.name == name) {
+        return Some(t);
+    }
+    let mut short = tools.iter().filter(|t| t.tool == name || crate::mcp::tool_name("", &t.tool).trim_start_matches('_') == name);
+    match (short.next(), short.next()) {
+        (Some(t), None) => Some(t),
+        _ => None,
+    }
+}
+
+/// Ask the asker to Allow or Deny a tool call that may change something; false when they deny it,
+/// stop the reply, or do not answer in time.
+#[allow(clippy::too_many_arguments)]
+async fn ask_approval(
+    slot: &Approval,
+    tx: &tokio::sync::watch::Sender<Progress>,
+    stop: &tokio::sync::Notify,
+    id: &str,
+    server: &str,
+    t: &crate::mcp::ToolInfo,
+    args: &serde_json::Value,
+    tokens: u32,
+    sources: &[crate::online::Source],
+) -> bool {
+    let (atx, arx) = tokio::sync::oneshot::channel();
+    *slot.lock().unwrap() = Some((id.to_string(), atx));
+    let ask = serde_json::json!({ "id": id, "server": server, "tool": t.tool, "description": t.description, "arguments": args });
+    tx.send_replace(Progress { status: Some(format!("Waiting for you to allow {server}: {}", t.tool)), approval: Some(ask), tokens, sources: sources.to_vec(), ..Default::default() });
+    let allowed = tokio::select! {
+        r = arx => r.unwrap_or(false),
+        _ = stop.notified() => {
+            // Stopping while asked: deny, and let the reply's own run see the stop.
+            stop.notify_one();
+            false
+        }
+        _ = tokio::time::sleep(APPROVAL_WAIT) => false,
+    };
+    slot.lock().unwrap().take();
+    allowed
 }
 
 /// A reply that could not even start: the finished message says why.
@@ -322,4 +506,30 @@ pub fn progress_body(mut rx: tokio::sync::watch::Receiver<Progress>) -> axum::re
     });
     let body = axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(brx));
     ([(axum::http::header::CONTENT_TYPE, "application/x-ndjson"), (axum::http::header::CACHE_CONTROL, "no-cache")], body).into_response()
+}
+
+#[cfg(test)]
+mod tool_tests {
+    use super::*;
+    fn t(server: &str, tool: &str) -> crate::mcp::ToolInfo {
+        crate::mcp::ToolInfo { server: server.into(), name: crate::mcp::tool_name(server, tool), tool: tool.into(), description: String::new(), input_schema: serde_json::json!({}), read_only: true }
+    }
+
+    /// Small models drop the server prefix: the short name works while only one server has it.
+    #[test]
+    fn tools_are_found_by_full_or_short_name() {
+        let tools = [t("kitchen", "add_item"), t("files", "read.file"), t("notes", "add_item")];
+        assert_eq!(find_tool(&tools, "kitchen__add_item").unwrap().server, "kitchen");
+        assert_eq!(find_tool(&tools, "read.file").unwrap().server, "files");
+        assert_eq!(find_tool(&tools, "read_file").unwrap().server, "files");
+        assert!(find_tool(&tools, "add_item").is_none(), "two servers have it");
+        assert!(find_tool(&tools, "nope").is_none());
+    }
+
+    #[test]
+    fn unfinished_thinking_is_noticed() {
+        assert!(unfinished_thinking("<think>\nOkay, the user"));
+        assert!(!unfinished_thinking("<think>\nhm\n</think>\n\nDone."));
+        assert!(!unfinished_thinking("Plain answer."));
+    }
 }

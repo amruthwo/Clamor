@@ -32,6 +32,9 @@ pub struct Person {
     /// How the model's replies appear: "stream" (as they are written; the default) or "whole".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_style: Option<String>,
+    /// Tool servers (MCP) this person's chats may use, by id (none by default).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<String>,
     /// How replies to this person pick words: "precise", "balanced" (the default) or "creative".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_style: Option<String>,

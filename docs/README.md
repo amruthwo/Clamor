@@ -10,6 +10,8 @@
   which model, which context, and ready-to-paste settings.
 - [Online mode](online-mode.md): letting the model search the web (DuckDuckGo) while it answers,
   with its sources; what leaves your house.
+- [Tools (MCP)](tools.md): giving the model tools from MCP servers (files, lists, calendars, smart
+  home), who may add them, and how the model asks before changing anything.
 
 More guides (troubleshooting) are added
 as those features land.

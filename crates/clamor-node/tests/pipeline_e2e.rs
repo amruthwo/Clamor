@@ -890,6 +890,34 @@ fn people_roles_and_signing_in() {
     assert_eq!(http(dash, "POST", "/api/me/prefs", Some(json!({ "reply_style": "whole" }))).0, 200);
     assert_eq!(http(dash, "GET", "/api/me", None).1["reply_style"], "whole");
     assert_eq!(http(portal, "GET", "/api/me", None).1["reply_style"], "stream", "a preference is per person");
+
+    // Tool servers (MCP): only the owner may add a program (it runs on the coordinator), a member
+    // nothing; members see the tools but not how the server is reached, and choose their own.
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/fake_mcp.py");
+    let server = json!({ "name": "Fake tools", "program": "python3", "args": [script], "env": [["TOKEN", "secret"]] });
+    assert_eq!(http(dash, "POST", "/api/mcp", Some(server.clone())).0, 403, "members cannot add tool servers");
+    assert_eq!(http(portal, "POST", "/api/mcp", Some(json!({ "name": "x", "url": "ftp://x" }))).0, 400);
+    let (st, r) = http(portal, "POST", "/api/mcp", Some(server.clone()));
+    assert_eq!((st, r["id"].as_str()), (200, Some("fake-tools")), "{r}");
+    if Command::new("python3").arg("--version").output().is_ok() {
+        assert_eq!(r["tools"], json!(["add", "write.note"]), "{r}");
+    }
+    assert_eq!(http(portal, "POST", "/api/mcp", Some(server)).0, 409, "names are unique");
+    let (_, l) = http(dash, "GET", "/api/mcp", None);
+    let s0 = &l["servers"][0];
+    assert_eq!((s0["id"].as_str(), s0["kind"].as_str()), (Some("fake-tools"), Some("command")), "{l}");
+    assert!(s0.get("program").is_none() && s0.get("env").is_none(), "members do not see how it is reached: {l}");
+    let (_, l) = http(portal, "GET", "/api/mcp", None);
+    assert_eq!((l["servers"][0]["program"].as_str(), &l["servers"][0]["env"]), (Some("python3"), &json!(["TOKEN"])), "admins see names, never values: {l}");
+    assert_eq!(http(dash, "GET", "/api/me", None).1["mcp"], json!([]), "none chosen by default");
+    assert_eq!(http(dash, "POST", "/api/me/prefs", Some(json!({ "mcp": ["nope"] }))).0, 400);
+    assert_eq!(http(dash, "POST", "/api/me/prefs", Some(json!({ "mcp": ["fake-tools"] }))).0, 200);
+    assert_eq!(http(dash, "GET", "/api/me", None).1["mcp"], json!(["fake-tools"]));
+    assert_eq!(http(dash, "POST", &format!("/api/chats/{chat}/approve"), Some(json!({ "call": "x", "allow": true }))).0, 404, "nothing waits");
+    assert_eq!(http(dash, "DELETE", "/api/mcp/fake-tools", None).0, 403);
+    assert_eq!(http(portal, "DELETE", "/api/mcp/fake-tools", None).0, 200);
+    assert_eq!(http(dash, "GET", "/api/me", None).1["mcp"], json!([]), "a removed server leaves people's choices");
+
     let (_, list) = http(dash, "GET", "/api/chats", None);
     assert_eq!(list["conversations"][0]["title"], "Hello?", "{list}");
     assert_eq!(http(portal, "GET", &format!("/api/chats/{chat}"), None).0, 404, "not even the owner opens someone's personal chat");

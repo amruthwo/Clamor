@@ -783,6 +783,36 @@ fn a_long_benchmark_does_not_stop_heartbeats() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A device that falls silent long enough to be marked away (a phone whose Wi-Fi sleeps with the
+/// screen off), then speaks again, is back as ready by itself. It stayed "away" for good before,
+/// while still connected and sending heartbeats (seen on a Galaxy S24).
+#[test]
+fn a_device_that_went_quiet_comes_back() {
+    let dir = std::env::temp_dir().join(format!("clamor-node-quiet-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("models")).unwrap();
+    let models = dir.join("models").display().to_string();
+    let (ctrl, portal, data) = (free_port(), free_port(), free_port_run(1));
+    let (ctrl_s, portal_s, data_s) = (format!("127.0.0.1:{ctrl}"), format!("127.0.0.1:{portal}"), data.to_string());
+    let coord = spawn(&dir, "coordinator", &["coordinator", "--passphrase", "quiet-test", "--id", "coord", "--bind", &ctrl_s, "--portal", &portal_s, "--models", &models, "--data-port", &data_s, "--quick-bench", "--no-update-check", "--config-dir", &cfg_dir(&dir, "coordinator"), "--participation", "full", "--allow-battery"]);
+    wait_for("the portal", Duration::from_secs(120), &[&coord], || TcpStream::connect(("127.0.0.1", portal)).is_ok());
+    let log = dir.join("member.log");
+    let f = std::fs::File::create(&log).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_clamor-node"))
+        .args(["join", &ctrl_s, "--passphrase", "quiet-test", "--id", "m", "--models", &models, "--no-update-check", "--config-dir", &cfg_dir(&dir, "member"), "--participation", "full", "--allow-battery"])
+        .env("CLAMOR_TEST_HEARTBEAT_GAP_SECS", "40")
+        .stdout(Stdio::from(f.try_clone().unwrap()))
+        .stderr(Stdio::from(f))
+        .spawn()
+        .unwrap();
+    let m = Proc(child, "member", log);
+    let state = || http(portal, "GET", "/api/roster", None).1["nodes"].as_array().and_then(|ns| ns.iter().find(|n| n["id"] == "m").map(|n| n["state"].as_str().unwrap_or("").to_string()));
+    wait_for("the member to go quiet and be marked away", Duration::from_secs(90), &[&coord, &m], || state().as_deref() == Some("away"));
+    wait_for("the member to be back", Duration::from_secs(90), &[&coord, &m], || state().as_deref() == Some("ready"));
+    assert!(coord.log().contains("asking it to rejoin"), "{}", coord.log());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// People, roles and signing in. A member's app reaches the dashboard through its device's
 /// local proxy (signed as the device, over TLS): it is that person, with that person's rights.
 /// A browser signs in with a code approved by a signed-in person, or a PIN. The owner appoints

@@ -305,6 +305,7 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
     let (btx, mut brx) = unbounded_channel::<BenchReport>();
     let mut slot = Slot::default();
 
+    let joined_at = std::time::Instant::now();
     loop {
         tokio::select! {
             _ = rescan.tick() => {
@@ -360,6 +361,14 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
                     println!("leaving the swarm to install clamor {}", update_available.unwrap_or_default());
                     let _ = write_msg(&mut wr, &Message::Leave).await;
                     return Ok(Exit::Update);
+                }
+                // Test hook: fall silent for a while after joining, as a phone with its screen off
+                // can (Wi-Fi power saving), then carry on.
+                if let Some(gap) = std::env::var("CLAMOR_TEST_HEARTBEAT_GAP_SECS").ok().and_then(|s| s.parse::<u64>().ok()) {
+                    let since = joined_at.elapsed().as_secs();
+                    if (5..5 + gap).contains(&since) {
+                        continue;
+                    }
                 }
                 write_msg(&mut wr, &Message::Heartbeat { cpu_load: cpu, ram_available_bytes: ram, power, running_tasks: 0, update_available, paused: now, note: settings_note.clone() }).await?;
             }

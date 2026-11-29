@@ -109,13 +109,39 @@ pub struct StageOptions {
     /// Run the CPU worker threads at low scheduling priority (Windows; on Linux and macOS the
     /// caller lowers its own thread and the workers inherit it).
     pub low_priority: bool,
+    /// How the KV cache stores keys and values: F16 halves its memory (what Clamor runs with,
+    /// so long contexts fit); F32 is exact (the reference tests).
+    pub kv_type: KvType,
+}
+
+/// The KV cache's element type.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KvType {
+    #[default]
+    F32,
+    F16,
+}
+
+impl KvType {
+    pub fn bytes(self) -> u64 {
+        match self {
+            KvType::F32 => 4,
+            KvType::F16 => 2,
+        }
+    }
+    fn ggml(self) -> sys::ggml_type {
+        match self {
+            KvType::F32 => sys::ggml_type::GGML_TYPE_F32,
+            KvType::F16 => sys::ggml_type::GGML_TYPE_F16,
+        }
+    }
 }
 
 /// See `StageOptions::prefill_chunk`.
 pub const DEFAULT_PREFILL_CHUNK: u32 = 512;
 impl Default for StageOptions {
     fn default() -> Self {
-        Self { device: 0, n_ctx: 0, n_threads: 0, embed: None, prefill_chunk: 0, low_priority: false }
+        Self { device: 0, n_ctx: 0, n_threads: 0, embed: None, prefill_chunk: 0, low_priority: false, kv_type: KvType::F32 }
     }
 }
 
@@ -185,6 +211,7 @@ pub struct LlamaStage {
     layers: Range<u32>,
     embed: bool,
     n_ctx: u32,
+    kv_type: KvType,
     prefill_chunk: u32,
     backend: sys::ggml_backend_t,
     galloc: sys::ggml_gallocr_t,
@@ -335,6 +362,7 @@ impl LlamaStage {
                 layers: layers.clone(),
                 embed: is_head,
                 n_ctx,
+                kv_type: opts.kv_type,
                 prefill_chunk: if opts.prefill_chunk == 0 { DEFAULT_PREFILL_CHUNK } else { opts.prefill_chunk },
                 backend,
                 galloc: sys::ggml_gallocr_new(sys::ggml_backend_get_default_buffer_type(backend)),
@@ -486,8 +514,8 @@ impl LlamaStage {
                 let mut k = Vec::with_capacity(n);
                 let mut v = Vec::with_capacity(n);
                 for _ in 0..n {
-                    k.push(sys::ggml_new_tensor_2d(ctx, sys::ggml_type::GGML_TYPE_F32, self.hp.kv_dim() as i64, self.n_ctx as i64));
-                    v.push(sys::ggml_new_tensor_2d(ctx, sys::ggml_type::GGML_TYPE_F32, self.hp.kv_dim() as i64, self.n_ctx as i64));
+                    k.push(sys::ggml_new_tensor_2d(ctx, self.kv_type.ggml(), self.hp.kv_dim() as i64, self.n_ctx as i64));
+                    v.push(sys::ggml_new_tensor_2d(ctx, self.kv_type.ggml(), self.hp.kv_dim() as i64, self.n_ctx as i64));
                 }
                 let buf = sys::ggml_backend_alloc_ctx_tensors(ctx, self.backend);
                 if buf.is_null() {
@@ -650,15 +678,16 @@ impl LlamaStage {
                 // view of the whole cache that depends on the write, so reads are ordered after it.
                 let k_all = sys::ggml_set_rows(ctx, kc[li], sys::ggml_reshape_2d(ctx, k, hd * nkv, n64), in_rows);
                 let v_all = sys::ggml_set_rows(ctx, vc[li], v, in_rows);
-                let row = (hd * nkv) as usize * 4;
+                let es = self.kv_type.bytes() as usize;
+                let row = (hd * nkv) as usize * es;
                 // K: [hd, nkv, n_kv] -> [hd, n_kv, nkv]
-                let kk = sys::ggml_permute(ctx, sys::ggml_view_3d(ctx, k_all, hd, nkv, n_kv, hd as usize * 4, row, 0), 0, 2, 1, 3);
+                let kk = sys::ggml_permute(ctx, sys::ggml_view_3d(ctx, k_all, hd, nkv, n_kv, hd as usize * es, row, 0), 0, 2, 1, 3);
                 // Q: [hd, nh, n] -> [hd, n, nh]
                 let qq = sys::ggml_permute(ctx, q, 0, 2, 1, 3);
                 // scores [n_kv, n, nh]; mul_mat broadcasts kv heads over query heads (GQA).
                 let kq = sys::ggml_soft_max_ext(ctx, sys::ggml_mul_mat(ctx, kk, qq), in_mask, kq_scale, 0.0);
                 // V: [hd, nkv, n_kv] -> [n_kv, hd, nkv]
-                let vv = sys::ggml_cont(ctx, sys::ggml_permute(ctx, sys::ggml_view_3d(ctx, v_all, hd, nkv, n_kv, hd as usize * 4, row, 0), 1, 2, 0, 3));
+                let vv = sys::ggml_cont(ctx, sys::ggml_permute(ctx, sys::ggml_view_3d(ctx, v_all, hd, nkv, n_kv, hd as usize * es, row, 0), 1, 2, 0, 3));
                 // [hd, n, nh] -> [hd, nh, n] -> [e, n]
                 let att = sys::ggml_mul_mat(ctx, vv, kq);
                 // [hd * nh, n]: not always the embedding width (Qwen3 states its head size).

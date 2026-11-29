@@ -183,8 +183,8 @@ pub fn stage_memory(sizes: &HashMap<String, u64>, hp: &LlamaHparams, layers: std
     let names = clamor_engine_ggml::stage_tensors_with(|n| sizes.contains_key(n), hp, layers.clone(), embed).map_err(|e| anyhow!("{e}"))?;
     let weights = names.iter().map(|n| sizes[n]).sum();
     let n_layers = (layers.end - layers.start) as u64;
-    // f32 K and V per layer per position.
-    let kv_per_request = 2 * n_layers * hp.kv_dim() as u64 * n_ctx as u64 * 4;
+    // K and V per layer per position, at the cache's 16 bits (stage.rs: KvType::F16).
+    let kv_per_request = 2 * n_layers * hp.kv_dim() as u64 * n_ctx as u64 * clamor_engine_ggml::KvType::F16.bytes();
     // Attention scores and softmax for one prefill chunk against the full context.
     let chunk = clamor_engine_ggml::DEFAULT_PREFILL_CHUNK.min(n_ctx) as u64;
     let scratch = if n_layers > 0 { 2 * chunk * n_ctx as u64 * hp.n_head as u64 * 4 } else { 0 };
@@ -649,7 +649,7 @@ mod tests {
         assert_eq!((head.weights, head.kv_per_request), (1000, 0), "embedding only, no KV");
         let mid = stage_memory(&sizes(), &h, 0..2, false, 64).unwrap();
         assert_eq!(mid.weights, 2 * 9 * 100);
-        assert_eq!(mid.kv_per_request, 2 * 2 * 32 * 64 * 4, "K+V, 2 layers, kv_dim 32, 64 positions, f32");
+        assert_eq!(mid.kv_per_request, 2 * 2 * 32 * 64 * 2, "K+V, 2 layers, kv_dim 32, 64 positions, 16-bit");
         let tail = stage_memory(&sizes(), &h, 2..4, false, 64).unwrap();
         assert_eq!(tail.weights, 2 * 9 * 100 + 10 + 900, "plus output norm and lm_head");
         assert!(mid.need(2) > mid.need(1));

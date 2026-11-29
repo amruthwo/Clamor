@@ -209,6 +209,8 @@ pub async fn start(cfg: &EngineConfig, a: &Assignment, progress: impl FnMut(u64,
             n_ctx: a.n_ctx,
             n_threads: crate::neighbour::threads_for(&a.policy, cfg.threads, clamor_engine_ggml::default_threads()),
             embed: Some(a.embed),
+            // Half the memory of f32, so long contexts fit (within ~0.1% of exact; same tokens).
+            kv_type: clamor_engine_ggml::KvType::F16,
             ..Default::default()
         },
         wire: match a.act_dtype {

@@ -138,6 +138,32 @@ fn hparams_from_gguf() {
     assert!(s.is_head() && s.is_tail());
 }
 
+/// A 16-bit KV cache (half the memory; what Clamor runs with): close to the f32 reference at
+/// every position (decoding token by token, and through a two-stage split), and the same most
+/// likely token everywhere.
+#[test]
+fn a_16_bit_kv_cache_stays_close() {
+    let Some(f) = fixture() else { return };
+    let o = || StageOptions { device: cpu(), n_ctx: 32, kv_type: KvType::F16, ..Default::default() };
+    let argmax = |l: &[f32]| l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+    let mut full = LlamaStage::load(&f.model, 0..N_LAYER, o()).unwrap();
+    let mut a = LlamaStage::load(&f.model, 0..2, o()).unwrap();
+    let mut b = LlamaStage::load(&f.model, 2..N_LAYER, o()).unwrap();
+    let v = f.logits.len() / TOKENS.len();
+    let mut worst = 0f32;
+    for p in 0..TOKENS.len() {
+        let want = rows(&f.logits, v, p..p + 1);
+        let got = logits(full.forward(1, p as u32, LlamaInput::Tokens(&TOKENS[p..p + 1])).unwrap());
+        let h = hidden(a.forward(1, p as u32, LlamaInput::Tokens(&TOKENS[p..p + 1])).unwrap());
+        let split = logits(b.forward(1, p as u32, LlamaInput::Hidden(&h)).unwrap());
+        worst = worst.max(max_err(&got, want)).max(max_err(&split, want));
+        assert_eq!(argmax(&got), argmax(want), "position {p}: a different most likely token");
+        assert_eq!(argmax(&split), argmax(want), "position {p}, split");
+    }
+    eprintln!("16-bit KV: worst relative logit error {worst:.2e}");
+    assert!(worst < 2e-2, "logits drift {worst}");
+}
+
 /// CPU_DEVICE reaches the CPU without listing devices (which starts every GPU backend; Metal's
 /// start hung stages on a hosted Mac's virtual GPU), and computes the same as the listed CPU.
 #[test]

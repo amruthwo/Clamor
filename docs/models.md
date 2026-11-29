@@ -41,6 +41,25 @@ devices hold it, start it, or delete it (admins):
 A model that is running cannot be deleted: stop it first. Devices older than Clamor 0.7.0 cannot
 be asked to delete, and are listed when that happens.
 
+## Where models are kept
+
+**Model files** are in each device's models folder. In the desktop app, open it from the Models
+tab (**Open models folder**, next to "On the swarm's devices") or the tray menu. Put a `.gguf` file
+there, or delete one: Clamor notices within about ten seconds and the Models tab updates. One copy
+on any device is enough; the others fetch only the layers they run.
+
+**Downloaded parts:** a device that runs part of a model it doesn't have downloads just those
+layers and keeps them, so the next start is quick:
+- A part is reused for any layout whose layers it holds; a new, bigger part replaces the smaller
+  ones it contains, instead of keeping both.
+- A device downloads a part only with 2 GB to spare on its disk; otherwise it says so and the
+  model starts without it.
+- Parts take at most 32 GB, and never more than a quarter of the device's disk; the least
+  recently used go first.
+- Each device's card (Swarm tab) shows what its parts take, with **Clear** (its owner or an admin).
+  Parts a running model uses stay.
+- Stopping a model, or a model failing, stops the downloads it started.
+
 ## Copies: several people at full speed
 
 When the model you start fits on one device, Clamor also runs a **copy** of it on every other

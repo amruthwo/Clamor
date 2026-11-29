@@ -166,3 +166,25 @@ fn a_slice_in_pieces_is_the_whole_slice() {
         assert!(past.is_empty(), "nothing past the end");
     }
 }
+
+/// A stage loads its layers from any slice that contains them (a device reuses a bigger slice it
+/// already has instead of downloading a smaller one): the same logits as from the full file.
+#[test]
+fn a_stage_loads_from_a_bigger_slice() {
+    let dir = std::env::temp_dir().join(format!("clamor-slice-bigger-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (label, extra) in [("llama", vec![]), ("tied", vec!["--tied"]), ("q8_align64", vec!["--q8", "--rope-freqs", "--alignment", "64"])] {
+        let Some(full) = tiny(&dir, &format!("{label}.gguf"), &extra) else { return };
+        let o = |embed| StageOptions { device: cpu(), n_ctx: 32, embed: Some(embed), ..Default::default() };
+        // (layers it runs, embed, the bigger slice it loads from)
+        let layout = [(0..0, true, 0..2), (0..2, false, 0..3), (2..4, false, 1..4)];
+        let mut from_full: Vec<LlamaStage> = layout.iter().map(|(l, e, _)| LlamaStage::load(&full, l.clone(), o(*e)).unwrap()).collect();
+        let want = run(&mut from_full);
+        let mut from_bigger = Vec::new();
+        for (i, (layers, embed, bigger)) in layout.iter().enumerate() {
+            let (path, _) = write_slice(&full, bigger.clone(), *embed, dir.join(format!("{label}-big-{i}.gguf")));
+            from_bigger.push(LlamaStage::load(&path, layers.clone(), o(*embed)).unwrap_or_else(|e| panic!("{label} stage {i} from slice {bigger:?}: {e}")));
+        }
+        assert_eq!(run(&mut from_bigger), want, "{label}: a bigger slice gives the same logits");
+    }
+}

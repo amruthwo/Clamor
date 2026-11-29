@@ -93,6 +93,12 @@ pub struct Pipeline {
     /// memory bandwidth over the bytes it reads per token (0: unknown).
     #[serde(skip)]
     pub speed_hint: f64,
+    /// The file the coordinator's own stage loaded (kept when its stored parts are cleared).
+    #[serde(skip)]
+    pub local_path: Option<std::path::PathBuf>,
+    /// Its stages were told to stop (it failed): done once.
+    #[serde(skip)]
+    pub stages_stopped: bool,
 }
 
 impl Pipeline {
@@ -409,7 +415,7 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
         };
         let dest = crate::share::cached_slice_path(&engine.cache_dir, &info.id, &req.model, 0..0, false);
         let (name, id, key, d) = (req.model.clone(), info.id.clone(), engine.share_key.clone(), dest.clone());
-        tokio::task::spawn_blocking(move || crate::share::fetch_slice(&src, &name, &id, 0..0, false, key.as_ref(), &d, |_, _| {}))
+        tokio::task::spawn_blocking(move || crate::share::fetch_slice(&src, &name, &id, 0..0, false, key.as_ref(), &d, &std::sync::atomic::AtomicBool::new(false), |_, _| {}))
             .await?
             .with_context(|| format!("fetching {}'s metadata from {}", req.model, holders[0]))?;
         crate::cache::used(&engine.cache_dir, &dest, engine.swarm_id.as_deref());
@@ -659,6 +665,8 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
             request_settings,
             group,
             speed_hint,
+            stages_stopped: false,
+            local_path: None,
         });
         // A new model that fits one device: copies on the others with room follow (copies.rs).
         if req.group.is_none() && req.copies != Some(1) && sw.pipelines.last().is_some_and(|p| p.on_one_device()) {
@@ -721,6 +729,7 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
                             p.local = Some(s.abort.clone());
                             p.local_exec = Some(s.exec.clone());
                             p.local_stats = Some(s.stats.clone());
+                            p.local_path = Some(s.path.clone());
                             p.mark_connecting(epoch, 0, None, s.load_ms);
                         }
                         _ => {
@@ -805,6 +814,12 @@ async fn watch_links(shared: Shared, epoch: u32) {
 
 /// Stop a pipeline: tell members to drop their stages and stop the local head.
 pub fn release(sw: &mut crate::coordinator::Swarm, mut p: Pipeline) {
+    stop_stages(sw, &mut p);
+}
+
+/// Stop every stage of `p` (here and on the members, which also ends their downloads), keeping
+/// the record (a failed model still shows what went wrong).
+fn stop_stages(sw: &mut crate::coordinator::Swarm, p: &mut Pipeline) {
     // Private rings live on this pipeline's stages: they end with it.
     for r in std::mem::take(&mut p.rings) {
         end_ring(sw, r, Some("the swarm's model changed: open your private chat again"));
@@ -816,6 +831,22 @@ pub fn release(sw: &mut crate::coordinator::Swarm, mut p: Pipeline) {
         if let Some(tx) = sw.nodes.get(&s.node).and_then(|e| e.tx.as_ref()) {
             let _ = tx.send(Message::ShardRelease { model: p.model.clone(), epoch: p.epoch });
         }
+    }
+    p.stages_stopped = true;
+}
+
+/// Failed models stop their other stages: a device still downloading its part for a model that
+/// cannot run any more stops (it went on before, filling the disk for nothing).
+pub fn stop_failed(sw: &mut crate::coordinator::Swarm) {
+    let mut i = 0;
+    while i < sw.pipelines.len() {
+        if sw.pipelines[i].failure().is_some() && !sw.pipelines[i].stages_stopped {
+            let mut p = sw.pipelines.remove(i);
+            println!("{} failed: stopping its other stages", p.model);
+            stop_stages(sw, &mut p);
+            sw.pipelines.insert(i, p);
+        }
+        i += 1;
     }
 }
 
@@ -904,7 +935,7 @@ mod tests {
     #[test]
     fn failure_blames_the_cause_not_the_knock_on_effects() {
         let st = |n: &str| PipeStage { node: id(n), layer_start: 0, layer_end: 0, addr: String::new(), status: StageStatus::Loading, need_bytes: 0, device: None };
-        let mut p = Pipeline { model: "m".into(), epoch: 2, n_ctx: 8, n_layer: 4, act_dtype: ActDType::F16, stages: vec![st("c"), st("a"), st("b")], first_failure: None, failure_is_cause: false, tokenizer: None, local_stats: None, tokenizer_note: None, head: None, local: None, local_exec: None, rings: Vec::new(), model_id: None, spec: None, request_settings: false, group: 2, speed_hint: 0.0 };
+        let mut p = Pipeline { model: "m".into(), epoch: 2, n_ctx: 8, n_layer: 4, act_dtype: ActDType::F16, stages: vec![st("c"), st("a"), st("b")], first_failure: None, failure_is_cause: false, tokenizer: None, local_stats: None, tokenizer_note: None, head: None, local: None, local_exec: None, rings: Vec::new(), model_id: None, spec: None, request_settings: false, group: 2, speed_hint: 0.0, stages_stopped: false, local_path: None };
         p.mark_failed(2, 0, None, "ring broken: tail link closed".into(), false);
         p.mark_failed(2, 1, Some(&id("a")), "upstream link closed".into(), false);
         assert_eq!(p.failure().as_deref(), Some("stage 0 (c): ring broken: tail link closed"), "only knock-on effects so far: the first");

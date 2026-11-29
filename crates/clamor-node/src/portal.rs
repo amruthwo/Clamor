@@ -54,6 +54,7 @@ pub async fn serve(bind: String, tls_bind: String, shared: Shared) -> anyhow::Re
         .route("/api/invite", post(invite))
         .route("/api/connect", get(connect_info))
         .route("/api/nodes/{id}/policy", post(set_policy))
+        .route("/api/nodes/{id}/cache/clear", post(clear_cache))
         .route("/api/nodes/{id}/name", post(set_device_name))
         .route("/api/pipeline", get(pipeline_status).post(pipeline_start).delete(pipeline_stop))
         .route("/api/generate", post(generate))
@@ -200,6 +201,8 @@ struct RosterRow {
     note: Option<String>,
     build: Option<BuildInfo>,
     update_available: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_bytes: Option<u64>,
     models: Vec<ModelInfo>,
     share_port: Option<u16>,
     paused: Option<String>,
@@ -225,6 +228,7 @@ fn row(entry: &NodeEntry, id: &NodeId, coordinator: &NodeId, sw: &crate::coordin
         note: entry.note.clone(),
         build: entry.build.clone(),
         update_available: entry.update_available.clone(),
+        cache_bytes: entry.cache_bytes,
         models: entry.models.clone(),
         share_port: entry.share_port,
         paused: entry.paused.clone(),
@@ -749,6 +753,41 @@ async fn set_device_name(State(shared): State<Shared>, Extension(caller): Extens
     }
     sw.auth.save();
     Ok(Json(json!({ "ok": true, "name": if name.is_empty() { id.0.clone() } else { name } })))
+}
+
+/// Delete the model parts a device has downloaded (not the ones its running stages use): its
+/// owner or an admin. They download again when a model needs them.
+async fn clear_cache(State(shared): State<Shared>, Extension(caller): Extension<Caller>, Path(id): Path<String>) -> ApiResult {
+    let id = NodeId(id);
+    let (keep, cache_dir) = {
+        let sw = shared.lock().unwrap();
+        let entry = sw.nodes.get(&id).ok_or((StatusCode::NOT_FOUND, format!("unknown node {id}")))?;
+        if caller.role < Role::Admin && device_person(&sw, &id, entry).as_deref() != Some(caller.person.as_str()) {
+            return Err((StatusCode::FORBIDDEN, "only the device's owner (or an admin) can clear its stored parts".into()));
+        }
+        if id != sw.coordinator {
+            if !entry.build.as_ref().is_some_and(|b| b.features.iter().any(|f| f == "cacheclear")) {
+                return Err((StatusCode::CONFLICT, format!("{id} runs an older Clamor: update it first")));
+            }
+            let tx = entry.tx.clone().ok_or((StatusCode::CONFLICT, format!("{id} is offline")))?;
+            let _ = tx.send(Message::ClearCache);
+            return Ok(Json(json!({ "ok": true, "sent": true })));
+        }
+        (sw.pipelines.iter().filter_map(|p| p.local_path.clone()).collect::<Vec<_>>(), sw.engine.cache_dir.clone())
+    };
+    let (n, bytes) = tokio::task::spawn_blocking(move || {
+        let r = crate::cache::clear(&cache_dir, &keep);
+        (r, crate::cache::size(&cache_dir))
+    })
+    .await
+    .map(|(r, left)| {
+        if let Some(e) = shared.lock().unwrap().nodes.get_mut(&id) {
+            e.cache_bytes = Some(left);
+        }
+        r
+    })
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "files": n, "bytes": bytes })))
 }
 
 async fn set_policy(State(shared): State<Shared>, Extension(caller): Extension<Caller>, Path(id): Path<String>, Json(policy): Json<Policy>) -> ApiResult {

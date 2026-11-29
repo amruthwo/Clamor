@@ -439,8 +439,8 @@ fn a_model_on_one_device_is_shared_with_the_others() {
     assert_eq!(st, 400, "{r}");
     assert!(r["text"].as_str().unwrap_or("").contains("no device"), "{r}");
 
-    let start = || {
-        let (st, r) = http(portal, "POST", "/api/pipeline", Some(json!({ "model": "tiny.gguf", "ctx": 64, "stages": [{ "node": "a", "layers": [0, 2] }, { "node": "b", "layers": [2, 4] }] })));
+    let start_with = |a_layers: [u32; 2]| {
+        let (st, r) = http(portal, "POST", "/api/pipeline", Some(json!({ "model": "tiny.gguf", "ctx": 64, "stages": [{ "node": "a", "layers": a_layers }, { "node": "b", "layers": [a_layers[1], 4] }] })));
         assert_eq!(st, 200, "{r}");
         wait_for("the pipeline", Duration::from_secs(180), &all, || {
             let (_, r) = http(portal, "GET", "/api/pipeline", None);
@@ -448,6 +448,7 @@ fn a_model_on_one_device_is_shared_with_the_others() {
             r["ready"] == true
         });
     };
+    let start = || start_with([0, 2]);
     start();
     let (st, r) = http(portal, "POST", "/api/generate", Some(json!({ "tokens": PROMPT, "max_new": N_GEN })));
     assert_eq!(st, 200, "{r}");
@@ -477,6 +478,35 @@ fn a_model_on_one_device_is_shared_with_the_others() {
     std::thread::sleep(Duration::from_millis(1100));
     start();
     assert_eq!(std::fs::metadata(&a_slice).unwrap().modified().unwrap(), before, "cached slice reused");
+
+    // Another layout whose layers a already holds (0..1 of its 0..2): loaded from that slice, no
+    // download; one needing more (0..3) downloads once, and the 0..2 slice it contains goes.
+    start_with([0, 1]);
+    assert_eq!(files(&a_cache), vec!["tiny.layers-0-2.gguf"], "0..1 came from the 0..2 slice");
+    let (st, r) = http(portal, "POST", "/api/generate", Some(json!({ "tokens": PROMPT, "max_new": N_GEN })));
+    assert_eq!((st, r["tokens"].as_array().map(|t| t.len())), (200, Some(N_GEN as usize)), "{r}");
+    start_with([0, 3]);
+    assert_eq!(files(&a_cache), vec!["tiny.layers-0-3.gguf"], "the bigger slice replaced the smaller");
+    // Each device reports what its parts take; clearing them keeps the one a running stage uses.
+    wait_for("a to report its stored parts", Duration::from_secs(30), &all, || {
+        let (_, r) = http(portal, "GET", "/api/roster", None);
+        r["nodes"].as_array().unwrap().iter().any(|n| n["id"] == "a" && n["cache_bytes"].as_u64().is_some_and(|b| b > 0))
+    });
+    let (st, r) = http(portal, "POST", "/api/nodes/a/cache/clear", None);
+    assert_eq!((st, r["sent"].as_bool()), (200, Some(true)), "{r}");
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(files(&a_cache), vec!["tiny.layers-0-3.gguf"], "in use: kept");
+    // A model file copied into a device's folder by hand shows up in the swarm, and goes when
+    // it is deleted (the coordinator's own folder here).
+    std::fs::copy(Path::new(&b_models).join("tiny.gguf"), Path::new(&coord_models).join("copied.gguf")).unwrap();
+    let coord_has = |name: &str| {
+        let (_, r) = http(portal, "GET", "/api/roster", None);
+        r["nodes"].as_array().unwrap().iter().any(|n| n["id"] == "coord" && n["models"].as_array().is_some_and(|m| m.iter().any(|f| f["name"] == name)))
+    };
+    wait_for("the copied file to show up", Duration::from_secs(30), &all, || coord_has("copied.gguf"));
+    std::fs::remove_file(Path::new(&coord_models).join("copied.gguf")).unwrap();
+    wait_for("the deleted file to go", Duration::from_secs(30), &all, || !coord_has("copied.gguf"));
+    start();
 
     // Deleting the model: not while it runs; then everywhere: b's file, and the slices a and
     // the coordinator cached of it.
@@ -1500,4 +1530,40 @@ fn copies_share_the_work() {
     std::thread::sleep(Duration::from_secs(2));
     let (_, r) = http(portal, "GET", "/api/pipeline", None);
     assert_eq!(r["pipelines"].as_array().map(|p| p.len()), Some(0), "no copy comes back: {r}");
+}
+
+/// A model stopped while a device downloads its part: the download stops too (it went on before,
+/// filling the disk for a model that no longer ran), and its unfinished file goes.
+#[test]
+fn stopping_a_model_stops_its_downloads() {
+    let dir = std::env::temp_dir().join(format!("clamor-node-stopdl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("m-models")).unwrap();
+    if python_fixture(&dir).is_none() {
+        return;
+    }
+    let (models, m_models, m_cache) = (dir.display().to_string(), dir.join("m-models").display().to_string(), dir.join("m-cache"));
+    let (ctrl, portal, data) = (free_port(), free_port(), free_port_run(2));
+    let (ctrl_s, portal_s, data_s) = (format!("127.0.0.1:{ctrl}"), format!("127.0.0.1:{portal}"), data.to_string());
+    let coord = spawn(&dir, "coordinator", &["coordinator", "--swarm", "t", "--passphrase", "tiny-test-words", "--id", "coord", "--bind", &ctrl_s, "--portal", &portal_s, "--models", &models, "--cache-dir", &dir.join("c-cache").display().to_string(), "--data-port", &data_s, "--quick-bench", "--no-update-check", "--config-dir", &cfg_dir(&dir, "coordinator"), "--participation", "full", "--allow-battery"]);
+    wait_for("the portal", Duration::from_secs(120), &[&coord], || TcpStream::connect(("127.0.0.1", portal)).is_ok());
+    // A slow download: tiny pieces, each after a pause.
+    let m = spawn_env(&dir, "member", &["join", &ctrl_s, "--passphrase", "tiny-test-words", "--id", "m", "--models", &m_models, "--cache-dir", &m_cache.display().to_string(), "--no-update-check", "--config-dir", &cfg_dir(&dir, "member"), "--participation", "full", "--allow-battery"], &[("CLAMOR_TEST_PIECE_BYTES", "1024"), ("CLAMOR_TEST_PIECE_DELAY_MS", "300")]);
+    wait_for("the member's muster", Duration::from_secs(120), &[&coord, &m], || {
+        let (_, r) = http(portal, "GET", "/api/roster", None);
+        r["nodes"].as_array().is_some_and(|ns| ns.iter().any(|n| n["id"] == "m" && n["state"] == "ready"))
+    });
+    let (st, r) = http(portal, "POST", "/api/pipeline", Some(json!({ "model": "tiny.gguf", "ctx": 64, "stages": [{ "node": "coord", "layers": [0, 2] }, { "node": "m", "layers": [2, 4] }] })));
+    assert_eq!(st, 200, "{r}");
+    wait_for("m to be downloading", Duration::from_secs(60), &[&coord, &m], || {
+        let (_, r) = http(portal, "GET", "/api/pipeline", None);
+        r["pipeline"]["stages"][1]["status"]["state"] == "fetching"
+    });
+    assert_eq!(http(portal, "DELETE", "/api/pipeline", None).0, 200);
+    let stored = |ext: &str| -> Vec<String> {
+        walk(&m_cache).into_iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).filter(|f| f.ends_with(ext)).collect()
+    };
+    wait_for("the unfinished file to go", Duration::from_secs(30), &[&coord, &m], || stored(".part").is_empty());
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(stored(".gguf").is_empty() && stored(".part").is_empty(), "the download stopped: {:?}", walk(&m_cache));
 }

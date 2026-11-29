@@ -433,6 +433,9 @@ pub enum Message {
         /// Something about a settings change the owner should know (e.g. it needs a restart).
         #[serde(default)]
         note: Option<String>,
+        /// Disk space its downloaded model parts take (older nodes leave it out).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_bytes: Option<u64>,
     },
     Ping {
         seq: u64,
@@ -468,6 +471,9 @@ pub enum Message {
     Drained,
     /// Node-initiated departure (the user needs the machine back).
     Leave,
+    /// Coordinator -> node: delete the model parts it has downloaded, except those in use. Only
+    /// sent to nodes with the "cacheclear" feature (older ones would not know it).
+    ClearCache,
 
     // --- task lane ---
     TaskAssign {

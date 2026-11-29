@@ -38,6 +38,8 @@ pub struct NodeEntry {
     pub build: Option<BuildInfo>,
     /// A newer release the node could update to.
     pub update_available: Option<String>,
+    /// Disk space its downloaded model parts take.
+    pub cache_bytes: Option<u64>,
     /// Models the node holds, and the port it shares them on.
     pub models: Vec<ModelInfo>,
     pub share_port: Option<u16>,
@@ -323,6 +325,7 @@ pub async fn register_self(shared: Shared, id: NodeId, overrides: crate::neighbo
             share_port,
             paused: None,
             settings_note: None,
+            cache_bytes: None,
             key: None,
         },
     );
@@ -381,10 +384,37 @@ pub async fn monitor_self(shared: Shared) {
     }
 }
 
+/// How often a device looks at its models folder (files added or removed by hand show up after
+/// this) and its stored parts' size.
+pub const RESCAN: Duration = Duration::from_secs(10);
+
+/// The coordinator's own models folder and parts, as members report theirs (`member.rs`).
+async fn watch_own_storage(shared: Shared) {
+    loop {
+        tokio::time::sleep(RESCAN).await;
+        let (dir, cache) = {
+            let sw = shared.lock().unwrap();
+            (sw.engine.models_dir.clone(), sw.engine.cache_dir.clone())
+        };
+        let Ok((models, bytes)) = tokio::task::spawn_blocking(move || (crate::share::scan(&dir), crate::cache::size(&cache))).await else { continue };
+        let mut sw = shared.lock().unwrap();
+        let me = sw.coordinator.clone();
+        if let Some(e) = sw.nodes.get_mut(&me) {
+            if e.models != models {
+                println!("models folder changed: {} model file(s)", models.len());
+                e.models = models;
+            }
+            e.cache_bytes = Some(bytes);
+        }
+    }
+}
+
 pub async fn run_listener(bind: &str, shared: Shared) -> Result<()> {
     let listener = TcpListener::bind(bind).await?;
     // Copies of a model that fits one device, on the others with room.
     tokio::spawn(crate::copies::manage(shared.clone()));
+    // Model files added to or removed from this device's folder by hand, and its parts' size.
+    tokio::spawn(watch_own_storage(shared.clone()));
     println!("control plane listening on {bind}");
     loop {
         let (stream, addr) = tokio::select! {
@@ -595,6 +625,7 @@ async fn handle_conn(stream: TcpStream, addr: SocketAddr, shared: Shared) -> Res
                     share_port,
                     paused: None,
                     settings_note: None,
+                    cache_bytes: None,
                     key: Some(device_key.clone()),
                 },
             );
@@ -646,9 +677,12 @@ async fn handle_conn(stream: TcpStream, addr: SocketAddr, shared: Shared) -> Res
             }
         }
         match msg {
-            Message::Heartbeat { cpu_load, ram_available_bytes, power, running_tasks, update_available, paused, note } => {
+            Message::Heartbeat { cpu_load, ram_available_bytes, power, running_tasks, update_available, paused, note, cache_bytes } => {
                 let mut sw = shared.lock().unwrap();
                 if let Some(e) = sw.nodes.get_mut(&id) {
+                    if cache_bytes.is_some() {
+                        e.cache_bytes = cache_bytes;
+                    }
                     e.update_available = update_available;
                     e.settings_note = note;
                     e.paused = paused;

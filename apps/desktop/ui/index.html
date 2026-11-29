@@ -385,6 +385,7 @@ addEventListener('message', e => {
   else if (clamor === 'change-swarm') changeSwarm();
   else if (clamor === 'autostart') setAutostart(!!value);
   else if (clamor === 'check-update') manualUpdateCheck();
+  else if (clamor === 'open-models') invoke('open_models_folder').catch(e => console.warn('open models folder:', e));
   else if (clamor === 'open' && typeof value === 'string' && /^https:\/\//.test(value)) invoke('plugin:opener|open_url', { url: value }).catch(e => console.warn('open:', e));
 });
 

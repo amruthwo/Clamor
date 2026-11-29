@@ -608,6 +608,14 @@ async fn handle_conn(stream: TcpStream, addr: SocketAddr, shared: Shared) -> Res
         {
             let mut sw = shared.lock().unwrap();
             match sw.nodes.get_mut(&id) {
+                // Marked away after missing heartbeats (the reaper dropped its sender): it is
+                // talking again, so close this connection and let it rejoin cleanly. Before, it
+                // stayed "away" for good while connected (a phone whose Wi-Fi slept for 30 s).
+                Some(e) if e.generation == generation && e.tx.is_none() => {
+                    leave_note = "back after a heartbeat timeout: rejoining".into();
+                    println!("{id}: heard from again after a heartbeat timeout; asking it to rejoin");
+                    break;
+                }
                 Some(e) if e.generation == generation => e.last_seen = unix_now(),
                 _ => break, // replaced by a newer connection
             }

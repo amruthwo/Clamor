@@ -1572,3 +1572,58 @@ fn stopping_a_model_stops_its_downloads() {
     std::thread::sleep(Duration::from_secs(5));
     assert!(stored(".gguf").is_empty() && stored(".part").is_empty(), "the download stopped: {:?}", walk(&m_cache));
 }
+
+/// A model the planner laid out, failed by a device (here it disappears while loading its part):
+/// started again without that device, saying so, and it answers right.
+#[test]
+fn a_failed_start_tries_again_without_that_device() {
+    let dir = std::env::temp_dir().join(format!("clamor-node-retry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let Some(greedy) = python_fixture(&dir) else { return };
+    let models = dir.display().to_string();
+    let (ctrl, portal, data) = (free_port(), free_port(), free_port_run(8));
+    let (ctrl_s, portal_s, data_s) = (format!("127.0.0.1:{ctrl}"), format!("127.0.0.1:{portal}"), data.to_string());
+    let coord = spawn_env(&dir, "coordinator", &["coordinator", "--swarm", "t", "--passphrase", "tiny-test-words", "--id", "coord", "--bind", &ctrl_s, "--portal", &portal_s, "--models", &models, "--cache-dir", &dir.join("c-cache").display().to_string(), "--data-port", &data_s, "--quick-bench", "--no-update-check", "--config-dir", &cfg_dir(&dir, "coordinator"), "--participation", "full", "--allow-battery"], &[("CLAMOR_TEST_COPIES_EVERY_MS", "300")]);
+    wait_for("the portal", Duration::from_secs(120), &[&coord], || TcpStream::connect(("127.0.0.1", portal)).is_ok());
+    // Both members load slowly, so one can be stopped while it loads.
+    let member = |id: &'static str| spawn_env(&dir, id, &["join", &ctrl_s, "--passphrase", "tiny-test-words", "--id", id, "--models", &models, "--cache-dir", &dir.join(format!("{id}-cache")).display().to_string(), "--no-update-check", "--config-dir", &cfg_dir(&dir, id), "--participation", "full", "--allow-battery"], &[("CLAMOR_TEST_LOAD_DELAY_SECS", "6")]);
+    let mut members = vec![("a", member("a")), ("b", member("b"))];
+    wait_for("the members' muster", Duration::from_secs(120), &[&coord], || {
+        let (_, r) = http(portal, "GET", "/api/roster", None);
+        ["a", "b"].iter().all(|id| r["nodes"].as_array().is_some_and(|ns| ns.iter().any(|n| n["id"] == *id && n["state"] == "ready")))
+    });
+    // The coordinator takes no layers itself, so the planner puts the model on a member.
+    let paused = json!({ "participation": "paused", "max_ram_fraction": 0.5, "max_cpu_fraction": 0.5, "require_plugged_in": false });
+    assert_eq!(http(portal, "POST", "/api/nodes/coord/policy", Some(paused)).0, 200);
+    let (st, r) = http(portal, "POST", "/api/pipeline", Some(json!({ "model": "tiny.gguf", "ctx": 64 })));
+    assert_eq!(st, 200, "{r}");
+    let chosen = r["pipeline"]["stages"].as_array().unwrap().iter().find(|s| s["layers"] != json!([0, 0]) && s["layer_end"].as_u64() > s["layer_start"].as_u64()).map(|s| s["node"].as_str().unwrap().to_string()).unwrap_or_else(|| panic!("a member runs the layers: {r}"));
+    let other = if chosen == "a" { "b" } else { "a" };
+    // It disappears while loading.
+    let i = members.iter().position(|(id, _)| *id == chosen).unwrap();
+    let (_, mut p) = members.remove(i);
+    let _ = p.0.kill();
+    let _ = p.0.wait();
+    let rest: Vec<&Proc> = members.iter().map(|(_, p)| p).collect();
+    let mut all = vec![&coord];
+    all.extend(rest);
+    wait_for("the model to start again on the other member", Duration::from_secs(120), &all, || {
+        let (_, r) = http(portal, "GET", "/api/pipeline", None);
+        r["ready"] == true && r["pipeline"]["stages"].as_array().unwrap().iter().any(|s| s["node"] == other && s["layer_end"].as_u64() > s["layer_start"].as_u64())
+    });
+    let (_, r) = http(portal, "GET", "/api/pipeline", None);
+    let note = r["pipeline"]["note"].as_str().unwrap_or("").to_string();
+    assert!(note.starts_with(&format!("Started again without {chosen}: {chosen} disconnected while loading its part")), "{note}");
+    assert_eq!(r["pipelines"].as_array().map(|p| p.len()), Some(1), "the failed one is gone: {r}");
+    // Requests enter through the coordinator: it takes work again to answer.
+    let full = json!({ "participation": "full", "max_ram_fraction": 0.5, "max_cpu_fraction": 0.5, "require_plugged_in": false });
+    assert_eq!(http(portal, "POST", "/api/nodes/coord/policy", Some(full)).0, 200);
+    let mut r = json!(null);
+    wait_for("the coordinator to take work again", Duration::from_secs(60), &all, || {
+        let (st, got) = http(portal, "POST", "/api/generate", Some(json!({ "tokens": PROMPT, "max_new": N_GEN })));
+        r = got;
+        st == 200
+    });
+    assert_eq!(r["tokens"].as_array().unwrap().iter().map(|t| t.as_u64().unwrap() as u32).collect::<Vec<u32>>(), greedy);
+}

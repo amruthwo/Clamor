@@ -203,6 +203,8 @@ struct RosterRow {
     update_available: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cache_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gpu_failed: Option<String>,
     models: Vec<ModelInfo>,
     share_port: Option<u16>,
     paused: Option<String>,
@@ -229,6 +231,7 @@ fn row(entry: &NodeEntry, id: &NodeId, coordinator: &NodeId, sw: &crate::coordin
         build: entry.build.clone(),
         update_available: entry.update_available.clone(),
         cache_bytes: entry.cache_bytes,
+        gpu_failed: entry.gpu_failed.clone(),
         models: entry.models.clone(),
         share_port: entry.share_port,
         paused: entry.paused.clone(),
@@ -276,7 +279,7 @@ async fn catalog_handler(State(shared): State<Shared>, Query(q): Query<CatalogQu
     let ctx = q.ctx.unwrap_or(8192).clamp(512, 1 << 20);
     let (reports, coordinator, files) = {
         let sw = shared.lock().unwrap();
-        let reports: Vec<NodeReport> = sw.nodes.values().filter(|e| matches!(e.state, NodeState::Ready | NodeState::Busy)).map(|e| e.report.clone()).collect();
+        let reports: Vec<NodeReport> = sw.nodes.values().filter(|e| matches!(e.state, NodeState::Ready | NodeState::Busy)).map(|e| e.planning_report()).collect();
         let files: Vec<(String, String)> = sw.nodes.iter().flat_map(|(id, e)| e.models.iter().map(move |m| (m.name.clone(), id.0.clone()))).collect();
         (reports, sw.coordinator.clone(), files)
     };
@@ -430,7 +433,7 @@ async fn plan_handler(State(shared): State<Shared>, Query(q): Query<PlanQuery>) 
             .nodes
             .values()
             .filter(|e| matches!(e.state, NodeState::Ready | NodeState::Busy))
-            .map(|e| e.report.clone())
+            .map(|e| e.planning_report())
             .collect();
         (reports, sw.coordinator.clone())
     };
@@ -450,11 +453,13 @@ async fn plan_handler(State(shared): State<Shared>, Query(q): Query<PlanQuery>) 
 async fn muster(State(shared): State<Shared>) -> ApiResult {
     let mut requested = 0;
     let gpu: Option<String>;
+    let cache_dir: std::path::PathBuf;
     let coordinator = {
         let mut sw = shared.lock().unwrap();
         let coord = sw.coordinator.clone();
         let quick_bench = sw.quick_bench;
         gpu = (!quick_bench).then(|| sw.engine.device.clone());
+        cache_dir = sw.engine.cache_dir.clone();
         for (id, e) in sw.nodes.iter_mut() {
             if let Some(tx) = &e.tx {
                 if tx.send(Message::BenchRequest { quick: quick_bench }).is_ok() {
@@ -474,6 +479,8 @@ async fn muster(State(shared): State<Shared>) -> ApiResult {
         let ram = probe::probe_node(coordinator.clone()).ram_available_bytes;
         let mut report = bench::run(&bench::BenchOptions::standard(), ram);
         if let Some(d) = &gpu {
+            // Run by hand: a GPU that crashed Clamor before gets another chance.
+            crate::stage::forgive_gpu(&cache_dir);
             crate::gpu::measure_into(&mut report, d);
         }
         let mut sw = shared2.lock().unwrap();
@@ -666,7 +673,7 @@ async fn device_impact(State(shared): State<Shared>, Path(id): Path<String>) -> 
     if let Some(p) = sw.pipeline() {
         let stage = p.stages.iter().find(|s| s.node == id).map(|s| json!({ "layers": [s.layer_start, s.layer_end], "of": p.n_layer, "need_bytes": s.need_bytes }));
         let reports = |skip: Option<&NodeId>| -> Vec<NodeReport> {
-            sw.nodes.iter().filter(|(n, x)| Some(*n) != skip && (x.tx.is_some() || **n == sw.coordinator) && x.paused.is_none()).map(|(_, x)| x.report.clone()).collect()
+            sw.nodes.iter().filter(|(n, x)| Some(*n) != skip && (x.tx.is_some() || **n == sw.coordinator) && x.paused.is_none()).map(|(_, x)| x.planning_report()).collect()
         };
         let plan_with = |skip| p.spec.as_ref().map(|spec| plan::plan_model_with(spec, p.n_ctx, &plan::plan_nodes(&reports(skip), Some(&sw.coordinator)), plan::Topology::Ring));
         let (now, without) = (plan_with(None), plan_with(Some(&id)));
@@ -1758,7 +1765,8 @@ async fn overview(State(shared): State<Shared>, Extension(caller): Extension<Cal
                 "state": if c.failure().is_some() { "failed" } else if c.ready() { "ready" } else { "loading" },
                 "busy": c.head.as_ref().map(|h| h.active()).unwrap_or(0),
             })).collect::<Vec<_>>(),
-            "busy": p.head.as_ref().map(|h| h.active()).unwrap_or(0) })
+            "busy": p.head.as_ref().map(|h| h.active()).unwrap_or(0),
+            "note": p.note })
     });
     let status = match sw.pipeline() {
         Some(p) if p.failure().is_some() => "problem",

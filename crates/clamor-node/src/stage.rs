@@ -261,7 +261,14 @@ pub async fn start(cfg: &EngineConfig, a: &Assignment, progress: impl FnMut(u64,
         if let Some((index, name)) = &gpu {
             let mut o = opts.clone();
             o.stage.device = *index;
-            match GgmlExecutor::load(&p, layers.clone(), o) {
+            // A driver that crashes takes Clamor with it: the marker stays, and this device stops
+            // offering that GPU (see crashed_gpu) until the muster is run again.
+            let marker = gpu_marker(&cfg2.cache_dir);
+            let _ = std::fs::create_dir_all(&cfg2.cache_dir);
+            let _ = std::fs::write(&marker, name);
+            let loaded = GgmlExecutor::load(&p, layers.clone(), o);
+            let _ = std::fs::remove_file(&marker);
+            match loaded {
                 Ok(e) => {
                     println!("running layers {}..{} on {name}", layers.start, layers.end);
                     return Ok(e);
@@ -312,6 +319,23 @@ pub async fn start(cfg: &EngineConfig, a: &Assignment, progress: impl FnMut(u64,
 
 /// How long a loaded stage keeps trying to reach the next one.
 pub const RING_CONNECT_PATIENCE: Duration = Duration::from_secs(12 * 3600);
+
+/// Written while layers load onto a GPU and removed after: still there later means the GPU's
+/// driver crashed Clamor while loading (the Spectre's GTX 1050 Ti looked like it did).
+pub fn gpu_marker(cache_dir: &std::path::Path) -> std::path::PathBuf {
+    cache_dir.join("gpu-loading.txt")
+}
+
+/// The GPU that crashed Clamor while loading a model, if one did: not offered for planning
+/// until the muster runs again (`forgive_gpu`), say after a driver update.
+pub fn crashed_gpu(cache_dir: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(gpu_marker(cache_dir)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Try the GPU again (the muster is run by hand).
+pub fn forgive_gpu(cache_dir: &std::path::Path) {
+    let _ = std::fs::remove_file(gpu_marker(cache_dir));
+}
 
 /// Sets the flag when dropped: a stopped stage's download ends too.
 struct StopOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
@@ -494,6 +518,20 @@ mod tests {
     /// Regression (S24, 2.7 GB over Wi-Fi): a loaded stage used to stop trying to reach its
     /// neighbour after 5 minutes. A download of a big model's part can take far longer; the
     /// coordinator's own clock (after every stage has loaded) is what ends a hopeless wait.
+    /// A GPU load that never finished (the driver took Clamor down) leaves the marker: that GPU
+    /// is reported and not planned, until the muster is run by hand.
+    #[test]
+    fn a_gpu_that_crashed_is_remembered_until_the_muster() {
+        let dir = std::env::temp_dir().join(format!("clamor-gpu-marker-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(crashed_gpu(&dir), None);
+        std::fs::write(gpu_marker(&dir), "NVIDIA GeForce GTX 1050 Ti\n").unwrap();
+        assert_eq!(crashed_gpu(&dir).as_deref(), Some("NVIDIA GeForce GTX 1050 Ti"));
+        forgive_gpu(&dir);
+        assert_eq!(crashed_gpu(&dir), None);
+        assert!(crate::cache::size(&dir) == 0, "the marker is not a stored part");
+    }
+
     #[test]
     fn stages_wait_for_slow_neighbours_for_hours() {
         assert!(super::RING_CONNECT_PATIENCE >= std::time::Duration::from_secs(6 * 3600));

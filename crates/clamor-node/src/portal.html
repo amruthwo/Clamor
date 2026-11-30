@@ -722,6 +722,7 @@ window.deviceSheet = id => {
     <div class="body">
       <div class="stats" style="margin:0"><div class="stat"><b>${gib(info.ram_available_bytes)}</b><span>GB free of ${gib(info.ram_total_bytes)}</span></div><div class="stat"><b>${b ? b.mem_bw_gbps.toFixed(0) : '–'}</b><span>GB/s memory</span></div><div class="stat"><b>${info.power ? (info.power.battery_pct ?? '?') + '%' : '–'}</b><span>${info.power ? (info.power.on_battery ? 'on battery' : 'charging') : 'no battery'}</span></div></div>
       ${n.settings_note ? `<div class="banner">${ic('warning')}<div class="text">${esc(n.settings_note)}</div></div>` : ''}
+      ${n.gpu_failed ? `<div class="banner warn">${ic('warning')}<div class="text"><b>Its graphics card isn't used.</b> ${esc(n.gpu_failed)} crashed Clamor while loading a model, so this device runs models on its processor. After updating its graphics driver, re-run the muster (Coord. → Diagnostics) to try the card again.</div></div>` : ''}
       ${n.state === 'away' ? '<div class="body-s muted">Offline: changes apply when it reconnects.</div>' : ''}
       <div class="list">${deviceSettingsHtml(n, 'ds')}</div>
       <div class="list">
@@ -935,6 +936,7 @@ function renderModels() {
     $('running').innerHTML = `<div class="row" style="gap:12px;flex-wrap:nowrap"><div class="tile-icon big pri">${ic('neurology-fill', 's32')}</div><div style="flex:1;min-width:0"><div class="label-m" style="color:var(--primary)">RUNNING NOW</div><div class="title-m" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(modelName(m.name))}</div><div class="body-s muted">${esc(m.devices.map(dn).join(' → '))}${copiesText(m)}</div></div><span class="badge ${tone}">${esc(m.state)}</span></div>
       ${path ? `<svg class="spark" viewBox="0 0 200 40" preserveAspectRatio="none" style="margin-top:12px"><path d="${path}" fill="none" stroke="var(--primary)" stroke-width="2" vector-effect="non-scaling-stroke"/><path d="${path} L200 40 L0 40Z" fill="var(--primary)" opacity=".12"/></svg>` : ''}
       ${m.failure ? `<p class="err" style="margin:8px 0 0">${esc(m.failure)}</p>` : ''}
+      ${m.note ? `<p class="body-s muted" style="margin:8px 0 0">${ic('info', 's16')} ${esc(m.note)}</p>` : ''}
       <div class="row" style="margin-top:8px"><span class="body-s muted">${last ? last.toFixed(1) + ' tok/s on the last reply' : 'No replies yet'} · ${gib(m.need_bytes)} GB</span><span class="spacer"></span>${admin ? '<button class="btn outlined st" onclick="stopModel()">Stop</button>' : ''}</div>`;
   } else {
     $('running').innerHTML = `<div class="row" style="gap:16px;flex-wrap:nowrap"><div class="tile-icon big">${ic('neurology', 's32')}</div><div><div class="title-m">No model is running</div><div class="body-s muted">${admin ? 'Find one below: download it, then Start.' : 'An admin can start one.'}</div></div></div>`;

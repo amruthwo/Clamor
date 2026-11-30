@@ -40,6 +40,8 @@ pub struct NodeEntry {
     pub update_available: Option<String>,
     /// Disk space its downloaded model parts take.
     pub cache_bytes: Option<u64>,
+    /// A GPU that crashed Clamor while loading: planned on its CPU instead.
+    pub gpu_failed: Option<String>,
     /// Models the node holds, and the port it shares them on.
     pub models: Vec<ModelInfo>,
     pub share_port: Option<u16>,
@@ -261,13 +263,54 @@ impl Swarm {
         for r in broken {
             crate::pipeline::end_ring(self, r, Some("a device running part of your private chat left the swarm"));
         }
+        let name = self.auth.profile.device_names.get(&id.0).cloned().unwrap_or_else(|| id.0.clone());
+        let phone = self.nodes.get(id).is_some_and(|e| matches!(e.report.info.class, DeviceClass::Phone | DeviceClass::Tablet) || e.report.info.os == Os::Android);
         for p in self.pipelines.iter_mut() {
             let epoch = p.epoch;
             if let Some(i) = p.stages.iter().position(|s| &s.node == id) {
-                p.mark_failed(epoch, i as u32, Some(id), why.to_string(), true);
+                let msg = lost_message(&name, why, &p.stages[i].status, phone);
+                p.mark_failed(epoch, i as u32, Some(id), msg, true);
             }
         }
     }
+}
+
+impl NodeEntry {
+    /// Its report as the planner should see it: without a GPU that crashed Clamor while loading.
+    pub fn planning_report(&self) -> NodeReport {
+        let mut r = self.report.clone();
+        if self.gpu_failed.is_some() {
+            if let Some(b) = r.bench.as_mut() {
+                b.accel = None;
+                b.accel_mem_bw_gbps = None;
+                b.accel_tflops = None;
+            }
+        }
+        r
+    }
+}
+
+/// Why a stage failed when its device dropped out, in plain words: what it was doing, and for a
+/// phone (whose system may freeze Clamor in the background) what to change.
+pub fn lost_message(name: &str, why: &str, status: &crate::pipeline::StageStatus, phone: bool) -> String {
+    use crate::pipeline::StageStatus;
+    let doing = match status {
+        StageStatus::Fetching { .. } => " while downloading its part",
+        StageStatus::Loading => " while loading its part",
+        StageStatus::Connecting { .. } => " while connecting to the others",
+        _ => "",
+    };
+    let what = match why {
+        "heartbeat timeout" => format!("{name} stopped answering{doing}"),
+        "connection lost" => format!("{name} disconnected{doing} (its app closed, crashed or lost the network)"),
+        other => format!("{name} left{doing}: {other}"),
+    };
+    let tip = if phone && why == "heartbeat timeout" {
+        ". A phone can put Clamor to sleep in the background: on the phone, set Settings → Apps → Clamor → Battery to Unrestricted"
+    } else {
+        ""
+    };
+    format!("{what}{tip}")
 }
 
 pub type Shared = Arc<Mutex<Swarm>>;
@@ -326,6 +369,7 @@ pub async fn register_self(shared: Shared, id: NodeId, overrides: crate::neighbo
             paused: None,
             settings_note: None,
             cache_bytes: None,
+            gpu_failed: None,
             key: None,
         },
     );
@@ -396,7 +440,7 @@ async fn watch_own_storage(shared: Shared) {
             let sw = shared.lock().unwrap();
             (sw.engine.models_dir.clone(), sw.engine.cache_dir.clone())
         };
-        let Ok((models, bytes)) = tokio::task::spawn_blocking(move || (crate::share::scan(&dir), crate::cache::size(&cache))).await else { continue };
+        let Ok((models, bytes, gpu_failed)) = tokio::task::spawn_blocking(move || (crate::share::scan(&dir), crate::cache::size(&cache), crate::stage::crashed_gpu(&cache))).await else { continue };
         let mut sw = shared.lock().unwrap();
         let me = sw.coordinator.clone();
         if let Some(e) = sw.nodes.get_mut(&me) {
@@ -405,6 +449,7 @@ async fn watch_own_storage(shared: Shared) {
                 e.models = models;
             }
             e.cache_bytes = Some(bytes);
+            e.gpu_failed = gpu_failed;
         }
     }
 }
@@ -626,6 +671,7 @@ async fn handle_conn(stream: TcpStream, addr: SocketAddr, shared: Shared) -> Res
                     paused: None,
                     settings_note: None,
                     cache_bytes: None,
+                    gpu_failed: None,
                     key: Some(device_key.clone()),
                 },
             );
@@ -677,9 +723,15 @@ async fn handle_conn(stream: TcpStream, addr: SocketAddr, shared: Shared) -> Res
             }
         }
         match msg {
-            Message::Heartbeat { cpu_load, ram_available_bytes, power, running_tasks, update_available, paused, note, cache_bytes } => {
+            Message::Heartbeat { cpu_load, ram_available_bytes, power, running_tasks, update_available, paused, note, cache_bytes, gpu_failed } => {
                 let mut sw = shared.lock().unwrap();
                 if let Some(e) = sw.nodes.get_mut(&id) {
+                    if e.gpu_failed != gpu_failed {
+                        if let Some(g) = &gpu_failed {
+                            println!("{id}: its GPU ({g}) crashed Clamor while loading a model: planning it on its CPU");
+                        }
+                        e.gpu_failed = gpu_failed;
+                    }
                     if cache_bytes.is_some() {
                         e.cache_bytes = cache_bytes;
                     }
@@ -896,4 +948,19 @@ fn coordinator_identity(config_dir: &std::path::Path, swarm_id: &str) -> std::sy
         eprintln!("could not save the TLS certificate: {e:#}");
     }
     id
+}
+
+#[cfg(test)]
+mod lost_tests {
+    #[test]
+    fn a_lost_device_is_explained() {
+        use crate::pipeline::StageStatus;
+        let fetching = StageStatus::Fetching { done_bytes: 1, total_bytes: 9 };
+        assert_eq!(
+            super::lost_message("S24", "heartbeat timeout", &fetching, true),
+            "S24 stopped answering while downloading its part. A phone can put Clamor to sleep in the background: on the phone, set Settings → Apps → Clamor → Battery to Unrestricted"
+        );
+        assert_eq!(super::lost_message("Spectre", "connection lost", &StageStatus::Loading, false), "Spectre disconnected while loading its part (its app closed, crashed or lost the network)");
+        assert_eq!(super::lost_message("Mac", "heartbeat timeout", &StageStatus::Ready { load_ms: 1 }, false), "Mac stopped answering");
+    }
 }

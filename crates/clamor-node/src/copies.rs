@@ -47,6 +47,34 @@ pub async fn manage(shared: Shared) {
     let every = std::env::var("CLAMOR_TEST_COPIES_EVERY_MS").ok().and_then(|v| v.parse().ok()).map(Duration::from_millis).unwrap_or(EVERY);
     loop {
         tokio::time::sleep(every).await;
+        // A model that failed because of one device: start it again without that device.
+        let retry = choose_retry(&mut shared.lock().unwrap());
+        if let Some((old, req, note)) = retry {
+            println!("{note}");
+            let r = pipeline::start(&shared, req).await;
+            let mut sw = shared.lock().unwrap();
+            match r {
+                Ok(()) => {
+                    // The new one replaces the failed one (and any copies it had).
+                    let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut sw.pipelines).into_iter().partition(|p| p.group == old);
+                    sw.pipelines = keep;
+                    sw.copy_groups.remove(&old);
+                    for p in gone {
+                        pipeline::release(&mut sw, p);
+                    }
+                    if let Some(p) = sw.pipelines.last_mut() {
+                        p.note = Some(note);
+                    }
+                }
+                Err(e) => {
+                    println!("could not start it again: {e:#}");
+                    if let Some(p) = sw.pipelines.iter_mut().find(|p| p.epoch == old) {
+                        p.note = Some(format!("Tried to start it again without that device, but: {e:#}"));
+                    }
+                }
+            }
+            continue;
+        }
         let todo = tidy_and_choose(&mut shared.lock().unwrap());
         if let Some((group, node, req)) = todo {
             let model = req.model.clone();
@@ -57,6 +85,36 @@ pub async fn manage(shared: Shared) {
             let _ = group;
         }
     }
+}
+
+/// Starts again at most this many times in a row.
+const MAX_RETRIES: u32 = 2;
+
+/// A failed model to start again: one the planner laid out, failed by a device (it left, stopped
+/// answering, could not load) other than the coordinator. Without that device, and once.
+fn choose_retry(sw: &mut Swarm) -> Option<(u32, PipelineRequest, String)> {
+    let coordinator = sw.coordinator.clone();
+    let names = sw.auth.profile.device_names.clone();
+    // Groups with a copy still answering: the copies carry on (tidy drops the failed one).
+    let healthy: Vec<u32> = sw.pipelines.iter().filter(|p| p.failure().is_none()).map(|p| p.group).collect();
+    let p = sw.pipelines.iter_mut().find(|p| {
+        !healthy.contains(&p.group) &&
+        p.group == p.epoch
+            && p.failure().is_some()
+            && p.failure_is_cause
+            && !p.retried
+            && p.request.as_ref().is_some_and(|r| r.stages.is_none() && r.attempt < MAX_RETRIES)
+            && p.blamed.as_ref().is_some_and(|(n, _)| *n != coordinator)
+    })?;
+    p.retried = true;
+    let (node, why) = p.blamed.clone()?;
+    let mut req = p.request.clone()?;
+    req.exclude.push(node.0.clone());
+    req.attempt += 1;
+    req.add = true;
+    req.group = None;
+    let name = names.get(&node.0).cloned().unwrap_or_else(|| node.0.clone());
+    Some((p.epoch, req, format!("Started again without {name}: {why}")))
 }
 
 /// Drop failed copies (while another copy runs) and models no longer running; then choose the
@@ -125,6 +183,8 @@ fn tidy_and_choose(sw: &mut Swarm) -> Option<(u32, NodeId, PipelineRequest)> {
             add: true,
             group: Some(g),
             copies: None,
+            exclude: Vec::new(),
+            attempt: 0,
         };
         return Some((g, node, req));
     }

@@ -1410,7 +1410,12 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
     let (tx, rx) = tokio::sync::watch::channel(Progress::default());
     let stop = Arc::new(tokio::sync::Notify::new());
     // The conversation's model, else the one this person used last, else the first running.
-    let want = conv.model.clone().or_else(|| shared.lock().unwrap().auth.profile.person(&caller.person).and_then(|p| p.last_model.clone()));
+    // Auto: the one that suits this question (router.rs).
+    let mut want = conv.model.clone().or_else(|| shared.lock().unwrap().auth.profile.person(&caller.person).and_then(|p| p.last_model.clone()));
+    if want.as_deref().is_some_and(crate::router::is_auto) {
+        let question = conv.messages.iter().rev().find(|m| m.role == "user").map(|m| m.content.clone()).unwrap_or_default();
+        want = crate::router::choose(&shared.lock().unwrap(), &question, crate::chats::model_messages(&conv).len());
+    }
     let mut chosen_epoch = 0;
     let setup = ready_pipeline_for(&shared, want.as_deref()).map_err(|(_, e)| e).and_then(|(head, epoch, n_ctx, tok)| {
         chosen_epoch = epoch;
@@ -1454,7 +1459,9 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
             let rt = crate::generate::ReplyTools { online, mcp, mcp_names, manager: Some(manager), approval };
             let online = rt.online || !rt.mcp.is_empty();
             let (shared2, id2) = (shared.clone(), id.clone());
-            let finish = move |msg: &crate::chats::ChatMsg| {
+            let answered_by = shared.lock().unwrap().pipeline_at(chosen_epoch).map(|p| p.model.clone());
+            let finish = move |msg: &mut crate::chats::ChatMsg| {
+                msg.model = answered_by;
                 let mut sw = shared2.lock().unwrap();
                 if let Some(s) = msg.tok_s {
                     sw.speeds.push_back((msg.at, s));
@@ -1481,6 +1488,8 @@ async fn set_chat_model(State(shared): State<Shared>, Extension(caller): Extensi
     let mut sw = shared.lock().unwrap();
     open_chat(&sw, &id, &caller)?;
     let model = match req["model"].as_str() {
+        // Auto: the model that suits each question (router.rs).
+        Some(name) if crate::router::is_auto(name) => Some(crate::router::AUTO.to_string()),
         Some(name) => Some(sw.model_named(name).map(|p| p.model.clone()).ok_or((StatusCode::NOT_FOUND, format!("no running model called {name}")))?),
         None => None,
     };

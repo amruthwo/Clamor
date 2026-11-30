@@ -196,7 +196,7 @@ pub fn spawn_reply(
     stop: Arc<tokio::sync::Notify>,
     sampling: Option<Sampling>,
     tx: tokio::sync::watch::Sender<Progress>,
-    finish: impl FnOnce(&crate::chats::ChatMsg) + Send + 'static,
+    finish: impl FnOnce(&mut crate::chats::ChatMsg) + Send + 'static,
 ) {
     tokio::spawn(async move {
         let room = n_ctx - prompt.len() as u32;
@@ -210,11 +210,11 @@ pub fn spawn_reply(
         .await;
         let text = crate::chats::tidy_reply(&conv, &tok.decode(&r.tokens, true));
         let at = clamor_proto::unix_now();
-        let msg = match &r.error {
+        let mut msg = match &r.error {
             Some(e) => crate::chats::ChatMsg { role: "assistant".into(), content: text, by: None, at, tok_s: None, error: Some(e.clone()), stopped: false, ..Default::default() },
             None => crate::chats::ChatMsg { role: "assistant".into(), content: text, by: None, at, tok_s: r.decode_tok_s.map(|s| s as f32), error: None, stopped: r.done == "cancelled", ..Default::default() },
         };
-        finish(&msg);
+        finish(&mut msg);
         tx.send_replace(Progress { text: msg.content.clone(), tokens: r.tokens.len() as u32, done: Some(msg), ..Default::default() });
     });
 }
@@ -271,7 +271,7 @@ pub fn spawn_reply_online(
     sampling: Option<Sampling>,
     thinking: Option<bool>,
     tx: tokio::sync::watch::Sender<Progress>,
-    finish: impl FnOnce(&crate::chats::ChatMsg) + Send + 'static,
+    finish: impl FnOnce(&mut crate::chats::ChatMsg) + Send + 'static,
 ) {
     use crate::online::{self, Source};
     tokio::spawn(async move {
@@ -298,7 +298,7 @@ pub fn spawn_reply_online(
         let mut searches = 0;
         let mut rounds = 0;
         let mut total_tokens = 0u32;
-        let msg = loop {
+        let mut msg = loop {
             let prompt = match fit_prompt(&tok, msgs.clone(), &ChatOptions { tools: Some(tools.clone()), enable_thinking: thinking }, n_ctx) {
                 Ok(p) => p,
                 Err(e) => break failed(e),
@@ -427,7 +427,7 @@ pub fn spawn_reply_online(
                 searches += 1;
             }
         };
-        finish(&msg);
+        finish(&mut msg);
         tx.send_replace(Progress { text: msg.content.clone(), tokens: total_tokens, done: Some(msg), ..Default::default() });
     });
 }

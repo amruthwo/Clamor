@@ -1546,7 +1546,7 @@ function msgHtml(m, i) {
     // Still thinking when the reply ended: the model never got to its answer.
     const cut = t.thinking;
     const note = cut && !m.stopped ? `<p class="muted" style="margin:4px 0 0">The model ran out of room before it finished thinking, so there is no answer. Ask again, or restart the model with a longer context (Models).</p>` : '';
-    return `<div class="m bot"><img class="bot-avatar" src="/icon.svg" alt=""><div class="body"><div class="who">Clamor${m.stopped ? ' · stopped' : ''}</div>${thinkHtml(t.think, false, false, 'm' + i, cut)}${note}<div class="md">${md(t.answer)}</div>${sourcesHtml(m.sources)}${toolsHtml(m.tools)}${m.tok_s ? `<span class="meta">${m.tok_s.toFixed(1)} tok/s</span>` : ''}<div class="msg-actions"><button type="button" class="icon-btn st" title="Copy" data-t="${esc(t.answer || m.content)}" onclick="copyText(this.dataset.t)">${ic('content_copy')}</button></div></div></div>`;
+    return `<div class="m bot"><img class="bot-avatar" src="/icon.svg" alt=""><div class="body"><div class="who">Clamor${m.stopped ? ' · stopped' : ''}</div>${thinkHtml(t.think, false, false, 'm' + i, cut)}${note}<div class="md">${md(t.answer)}</div>${sourcesHtml(m.sources)}${toolsHtml(m.tools)}${m.tok_s || m.model ? `<span class="meta">${m.model && (o.models || []).length > 1 ? esc(modelName(m.model)) + (m.tok_s ? ' · ' : '') : ''}${m.tok_s ? m.tok_s.toFixed(1) + ' tok/s' : ''}</span>` : ''}<div class="msg-actions"><button type="button" class="icon-btn st" title="Copy" data-t="${esc(t.answer || m.content)}" onclick="copyText(this.dataset.t)">${ic('content_copy')}</button></div></div></div>`;
   }
   const mine = chatId !== 'group' || !m.by || m.by === me.name;
   const f = splitFiles(m.content);
@@ -1812,24 +1812,27 @@ const chatModelOf = {};
 function chatModel() {
   const want = isPrivate(chatId) ? null : (chatModelOf[chatId] || me.last_model);
   const ms = o.models || [];
+  // Auto (with two or more models): the model is chosen per question.
+  if (want === 'auto' && ms.length > 1) return { name: 'auto', auto: true, state: ms.some(x => x.state === 'ready') ? 'ready' : 'loading' };
   return (want && ms.find(x => x.name === want)) || (o.model ? ms.find(x => x.name === o.model.name) || o.model : null);
 }
 window.modelPicker = () => {
   const ms = o.models || [];
   if (!ms.length || isPrivate(chatId)) return go('models');
   const cur = chatModel();
-  const rows = ms.map(x => `<button class="item st" onclick='pickModel(${js(x.name)})'>${ic(x.name === cur?.name ? 'check_circle' : 'neurology', 'lead-icon')}<div class="text"><span class="h">${esc(modelName(x.name))}</span><span class="s">${x.state === 'ready' ? 'Ready' : x.state === 'loading' ? 'Starting…' : 'Failed'} · on ${esc(x.devices.map(dn).join(', ') || 'the coordinator')}${x.copies ? ` · ${plural(x.copies + 1, 'copy', 'copies')}` : ''}</span></div></button>`).join('');
+  const auto = ms.length > 1 ? `<button class="item st" onclick='pickModel("auto")'>${ic(cur?.auto ? 'check_circle' : 'bolt', 'lead-icon')}<div class="text"><span class="h">Auto</span><span class="s">Quick questions to the fastest model, harder ones (code, maths, documents, long questions) to the most capable. Each reply says which answered.</span></div></button>` : '';
+  const rows = auto + ms.map(x => `<button class="item st" onclick='pickModel(${js(x.name)})'>${ic(x.name === cur?.name ? 'check_circle' : 'neurology', 'lead-icon')}<div class="text"><span class="h">${esc(modelName(x.name))}</span><span class="s">${x.state === 'ready' ? 'Ready' : x.state === 'loading' ? 'Starting…' : 'Failed'} · on ${esc(x.devices.map(dn).join(', ') || 'the coordinator')}${x.copies ? ` · ${plural(x.copies + 1, 'copy', 'copies')}` : ''}</span></div></button>`).join('');
   overlay(`<h2>Model for this chat</h2><div class="body"><div class="body-s muted">${chatId === 'group' ? 'Everyone in the group chat gets answers from the model chosen here.' : 'New chats start with the model you chose last.'}</div><div class="list">${rows}</div>
     <div class="acts"><button class="btn text st" onclick="closeOverlay();go('models')">${ic('neurology')}Start or stop models</button><button class="btn filled st" onclick="closeOverlay()">Done</button></div></div>`);
 };
 window.pickModel = async name => {
-  try { await api(chatUrl(chatId) + '/model', 'POST', { model: name }); chatModelOf[chatId] = name; me.last_model = name; closeOverlay(); renderChatHeader(); snack('This chat talks to ' + modelName(name)); }
+  try { const r = await api(chatUrl(chatId) + '/model', 'POST', { model: name }); chatModelOf[chatId] = r.model; me.last_model = r.model; closeOverlay(); renderChatHeader(); snack(name === 'auto' ? 'Auto: each question goes to the model that suits it' : 'This chat talks to ' + modelName(name)); }
   catch (e) { snack(String(e.message || e)); }
 };
 function renderChatHeader() {
   const m = chatModel(), last = o.speeds.length ? o.speeds[o.speeds.length - 1] : null;
   $('mc-dot').className = 'live ' + (!m ? '' : m.state === 'ready' ? 'ok' : m.state === 'loading' ? 'warn' : '');
-  $('mc-text').innerHTML = m ? `${esc(modelName(m.name))}<span class="tps">${last ? ' · ' + last.toFixed(0) + ' tok/s' : ''}</span>` : 'No model running';
+  $('mc-text').innerHTML = m ? `${m.auto ? 'Auto' : esc(modelName(m.name))}<span class="tps">${last ? ' · ' + last.toFixed(0) + ' tok/s' : ''}</span>` : 'No model running';
   const h = o.health, [head] = healthText(), used = m ? m.need_bytes : 0, pooled = Math.max(o.memory.pooled_bytes, used, 1);
   const tone = h.status === 'good' ? 'var(--ok)' : h.status === 'problem' ? 'var(--error)' : 'var(--warn)';
   const here = me.device && nodes[me.device];

@@ -294,7 +294,7 @@ fn fetch(url: &str, dir: &Path, f: &CatalogFile, cancel: &AtomicBool) -> Result<
     let sha = hex::encode(hasher.finalize());
     if !sha.eq_ignore_ascii_case(&f.sha256) {
         let _ = std::fs::remove_file(&part);
-        return Err(anyhow!("the file's SHA-256 does not match Clamor's catalog ({sha}): it was removed"));
+        return Err(anyhow!("the file's SHA-256 does not match the published one ({sha}): it was removed"));
     }
     std::fs::rename(&part, dir.join(&f.file))?;
     Ok(())

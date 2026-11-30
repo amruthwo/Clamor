@@ -2,17 +2,21 @@
 
 ## Finding one
 
-**Models → Find a model** lists the models Clamor knows about, and for each one how it would run
+**Models → Find a model** lists models, and for each one how it would run
 on *your* swarm right now: whether it fits, and roughly how fast (tokens per second), split over
 how many devices. The predictions come from the swarm's measurements (the muster), so they
 change as devices join, leave or pause.
 
+- **Recommended / Hugging Face:** *Recommended* is Clamor's own list (below). Admins can also
+  browse **Hugging Face**: what is trending there, a search, or a pasted link to one model. See
+  [Browsing Hugging Face](#browsing-hugging-face).
 - **Best quality / Smaller:** the Q8 file (best quality; what Clamor is tested with) or the Q4
   file (about half the size, so bigger models fit; should work, less tested).
 - **Filters:** *Fits this swarm*, *Runs in Clamor*, and what a model can do: **Tools** (it can
   call functions), **Thinking** (it reasons step by step before answering), **Vision**
-  (pictures), **Embedding** (turns text into vectors for search; not a chat model), **Code**.
-  Several can be on at once.
+  (it can read pictures), **Embedding** (turns text into vectors for search; not a chat model),
+  **Code**. Several can be on at once. Clamor can't send pictures to a model or use search vectors
+  yet: those two are shown dimmed, marked "(later)".
 - **Best fit** marks the biggest model that runs here at a usable speed.
 
 Tap a model for its details: maker, licence, size, context length, the exact file and where it
@@ -25,6 +29,24 @@ coordinator's models folder; the other devices fetch only the layers they run, a
 Downloads continue if you close the page, resume where they stopped if interrupted, and are
 checked against the size and SHA-256 in Clamor's catalog (which ships inside Clamor's signed
 releases): a changed or broken file is refused.
+
+## Browsing Hugging Face
+
+Most new models appear on Hugging Face first. **Find a model → Hugging Face** (admins) shows
+GGUF models from there, so the picker stays current between Clamor releases:
+
+- At first, what is trending; type a name to search, or paste a link to one model
+  (`https://huggingface.co/owner/model-GGUF`). Deep link: `#models=hub` or `#models=hub:<search>`.
+- **Well-known uploaders** (on by default) keeps to the model makers and the usual converters
+  (ggml-org, unsloth, bartowski, lmstudio-community, ...). Anyone can upload to Hugging Face: with
+  it off, check a model is what it says.
+- Hugging Face says each model's architecture, so models Clamor can't run yet are marked with the
+  reason, without downloading anything. For the others, the coordinator reads the start of one
+  file (a few megabytes) to plan it: fit and speed appear after a few seconds ("Checking…").
+- The file must be one `.gguf` file in Q8_0 or Q4_K_M. Big models that an uploader cuts into
+  parts can't be loaded yet; the list says so.
+- Only the coordinator talks to Hugging Face, and only while an admin browses: your searches go to
+  Hugging Face. Downloads are checked against the size and SHA-256 Hugging Face publishes.
 
 You can still add any `.gguf` file yourself: put it in the models folder of any device
 (desktop app: tray menu, **Open models folder**).
@@ -169,4 +191,5 @@ not take memory. A few things are not there yet:
 The list is built by `tools/build-catalog.py` from the real files on Hugging Face: their sizes
 and checksums, and the facts in each file's header (architecture, tokenizer, layers, context
 length, whether its chat template supports tools or thinking). Only the name, maker, licence and
-a line about each model are written by hand.
+a line about each model are written by hand. Every chat model on it must run in Clamor (a test
+checks), and `tools/check_models.py` checks each one's real file before every release.

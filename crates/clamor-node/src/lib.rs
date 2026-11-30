@@ -26,6 +26,7 @@ mod private;
 mod share;
 mod stage;
 pub mod handover;
+pub mod hub;
 pub mod models;
 pub mod openai;
 pub mod update;

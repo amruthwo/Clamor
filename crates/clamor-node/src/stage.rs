@@ -317,6 +317,10 @@ pub async fn start(cfg: &EngineConfig, a: &Assignment, progress: impl FnMut(u64,
     Ok(Started { head: h.head, exec, abort: h.task.abort_handle(), task: h.task, load_ms, stats: h.stats, path: loaded_from })
 }
 
+/// How long a private chat's ring waits for its devices to reach each other (the asker's device
+/// may be downloading its two ends of the model; there is no coordinator watchdog for it).
+pub const PRIVATE_CONNECT_PATIENCE: Duration = Duration::from_secs(30 * 60);
+
 /// How long a loaded stage keeps trying to reach the next one.
 pub const RING_CONNECT_PATIENCE: Duration = Duration::from_secs(12 * 3600);
 
@@ -505,7 +509,8 @@ pub async fn start_part(cfg: &EngineConfig, exec: &ComputeThread, r: RingPart) -
         session: r.session,
         downstream: Some(downstream),
         window: 4,
-        connect_timeout: Duration::from_secs(300),
+        // The asker's device may still be downloading its ends of the model.
+        connect_timeout: PRIVATE_CONNECT_PATIENCE,
         stall_timeout: clamor_transport::stage::DEFAULT_STALL_TIMEOUT,
         tls: Some(std::sync::Arc::new(tls)),
     };

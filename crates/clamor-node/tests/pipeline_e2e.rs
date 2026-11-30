@@ -1698,3 +1698,50 @@ fn chats_and_apps_pick_their_model() {
     let (st, _, done) = chat_send(portal, "group", "And now?");
     assert!(st == 200 && done["error"].is_null(), "{done}");
 }
+
+/// Auto: with a small model and a bigger one running, a quick question goes to the faster
+/// (small) one and a demanding one to the more capable (bigger); the reply says which; apps
+/// get the same with "model": "auto".
+#[test]
+fn auto_sends_each_question_to_the_model_that_suits_it() {
+    let dir = std::env::temp_dir().join(format!("clamor-node-auto-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    if python_fixture(&dir).is_none() {
+        return;
+    }
+    // A bigger model: three times the layers (more parameters, slower per word).
+    let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+    // Kept elsewhere and linked into the models folder (as other apps' models often are): its
+    // size must be the file's, not the link's, or Auto would think it the smallest.
+    std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+    let ok = Command::new("python3").args([format!("{tools}/gen_tiny_llama.py"), dir.join("elsewhere/big.gguf").display().to_string(), "--layers".into(), "12".into(), "--bytes-vocab".into(), "--ctx".into(), "4096".into()]).output().is_ok_and(|o| o.status.success());
+    assert!(ok, "big model");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.join("elsewhere/big.gguf"), dir.join("big.gguf")).unwrap();
+    #[cfg(not(unix))]
+    std::fs::copy(dir.join("elsewhere/big.gguf"), dir.join("big.gguf")).unwrap();
+    let models = dir.display().to_string();
+    let (ctrl, portal, data) = (free_port(), free_port(), free_port_run(4));
+    let (ctrl_s, portal_s, data_s) = (format!("127.0.0.1:{ctrl}"), format!("127.0.0.1:{portal}"), data.to_string());
+    let coord = spawn(&dir, "coordinator", &["coordinator", "--swarm", "t", "--passphrase", "tiny-test-words", "--id", "coord", "--bind", &ctrl_s, "--portal", &portal_s, "--models", &models, "--cache-dir", &dir.join("c-cache").display().to_string(), "--data-port", &data_s, "--quick-bench", "--no-update-check", "--config-dir", &cfg_dir(&dir, "coordinator"), "--participation", "full", "--allow-battery"]);
+    wait_for("the portal", Duration::from_secs(120), &[&coord], || TcpStream::connect(("127.0.0.1", portal)).is_ok());
+    for (m, add) in [("tiny.gguf", false), ("big.gguf", true)] {
+        let (st, r) = http(portal, "POST", "/api/pipeline", Some(json!({ "model": m, "ctx": 256, "add": add, "copies": 1, "stages": [{ "node": "coord", "layers": [0, if m == "big.gguf" { 12 } else { 4 }] }] })));
+        assert_eq!(st, 200, "{r}");
+    }
+    wait_for("both models", Duration::from_secs(120), &[&coord], || {
+        let (_, o) = http(portal, "GET", "/api/overview", None);
+        o["models"].as_array().is_some_and(|m| m.len() == 2 && m.iter().all(|x| x["state"] == "ready"))
+    });
+    let (st, r) = http(portal, "POST", "/api/chats/group/model", Some(json!({ "model": "Auto" })));
+    assert_eq!((st, r["model"].as_str()), (200, Some("auto")), "{r}");
+    let (_, _, done) = chat_send(portal, "group", "hi there");
+    assert_eq!(done["model"], "tiny.gguf", "a quick one: the faster model: {done}");
+    let (_, _, done) = chat_send(portal, "group", "Explain why the sky is blue, step by step");
+    assert_eq!(done["model"], "big.gguf", "a demanding one: the more capable model: {done}");
+    for (q, want) in [("hello", "tiny"), ("Write a Python function that sorts a list", "big")] {
+        let (st, r) = http(portal, "POST", "/v1/chat/completions", Some(json!({ "model": "auto", "max_tokens": 2, "messages": [{ "role": "user", "content": q }] })));
+        assert_eq!((st, r["model"].as_str()), (200, Some(want)), "{q}: {r}");
+    }
+}

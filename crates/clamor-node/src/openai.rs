@@ -235,7 +235,7 @@ fn safe_len(text: &str, stops: &[String]) -> usize {
 }
 
 pub async fn chat_completions(State(shared): State<Shared>, body: axum::body::Bytes) -> Response {
-    let req: ChatRequest = match serde_json::from_slice(&body) {
+    let mut req: ChatRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return error(StatusCode::BAD_REQUEST, &format!("invalid request: {e}"), "invalid_request"),
     };
@@ -244,6 +244,12 @@ pub async fn chat_completions(State(shared): State<Shared>, body: axum::body::By
     }
     if req.messages.is_empty() {
         return error(StatusCode::BAD_REQUEST, "messages is empty", "invalid_request");
+    }
+    // "auto": the running model that suits the last question (router.rs).
+    if req.model.as_deref().is_some_and(crate::router::is_auto) {
+        let question = req.messages.iter().rev().find(|m| m.role == "user").map(|m| text_of(&m.content)).unwrap_or_default();
+        let history = req.messages.len();
+        req.model = crate::router::choose(&shared.lock().unwrap(), &question, history).or(req.model);
     }
     let (head, _epoch, n_ctx, tok) = match crate::portal::ready_pipeline_for(&shared, req.model.as_deref()) {
         Ok(x) => x,
@@ -432,7 +438,7 @@ pub fn fim_prompt(tok: &clamor_engine_ggml::Tokenizer, prefix: &str, suffix: &st
 /// (Continue's autocomplete, and others) uses it, with `suffix` for fill-in-the-middle or with
 /// the model's FIM tokens already in the prompt.
 pub async fn completions(State(shared): State<Shared>, body: axum::body::Bytes) -> Response {
-    let req: CompletionRequest = match serde_json::from_slice(&body) {
+    let mut req: CompletionRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return error(StatusCode::BAD_REQUEST, &format!("invalid request: {e}"), "invalid_request"),
     };
@@ -444,6 +450,9 @@ pub async fn completions(State(shared): State<Shared>, body: axum::body::Bytes) 
         Value::Array(a) if a.len() == 1 && a[0].is_string() => a[0].as_str().unwrap_or_default().to_string(),
         _ => return error(StatusCode::BAD_REQUEST, "prompt must be a string (or a list of one string)", "invalid_request"),
     };
+    if req.model.as_deref().is_some_and(crate::router::is_auto) {
+        req.model = crate::router::choose(&shared.lock().unwrap(), &prompt_text, 0).or(req.model);
+    }
     let (head, _epoch, n_ctx, tok) = match crate::portal::ready_pipeline_for(&shared, req.model.as_deref()) {
         Ok(x) => x,
         Err((s, m)) => return error(s, &format!("{m} (start a model in Clamor: Models)"), "model_not_ready"),

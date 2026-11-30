@@ -31,6 +31,9 @@ pub struct ChatMsg {
     /// The reply was stopped before the model finished it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
+    /// The model that wrote this reply (with several running: the chat's choice, or Auto's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// For replies in online mode: the web pages the answer drew on, numbered as the model cites
     /// them ([1] is the first).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

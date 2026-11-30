@@ -58,7 +58,9 @@ pub fn scan(dir: &Path) -> Vec<ModelInfo> {
         if crate::stage::resolve_model(dir, &name).is_err() {
             continue;
         }
-        let Ok(meta) = e.metadata() else { continue };
+        // The file itself, also when the folder holds a link to it (a model kept elsewhere, by
+        // another app): the link's own size made a 1.3 GB model count as 69 bytes.
+        let Ok(meta) = std::fs::metadata(&p) else { continue };
         let key = (p.clone(), meta.len(), meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
         let cached = ids.lock().unwrap().get(&key).cloned();
         let id = match cached {

@@ -15,6 +15,7 @@ pub mod extract;
 pub mod copies;
 pub mod mcp;
 pub mod rates;
+pub mod router;
 mod gpu;
 mod member;
 mod neighbour;

@@ -111,7 +111,7 @@ impl SwarmAuth {
             None => {
                 let id = crate::people::new_person_id();
                 let pname = person_name.map(str::trim).filter(|n| !n.is_empty()).unwrap_or(name);
-                self.profile.people.push(crate::people::Person { id: id.clone(), name: pname.chars().take(40).collect(), role: crate::people::Role::Member, pin: None, created_unix: unix_now(), reply_style: None, answer_style: None, thinking: None, mcp: Vec::new(), online: false, api_keys: Vec::new() });
+                self.profile.people.push(crate::people::Person { id: id.clone(), name: pname.chars().take(40).collect(), role: crate::people::Role::Member, pin: None, created_unix: unix_now(), reply_style: None, answer_style: None, thinking: None, last_model: None, mcp: Vec::new(), online: false, api_keys: Vec::new() });
                 id
             }
         };
@@ -243,6 +243,27 @@ impl Swarm {
 
     pub fn pipeline_mut(&mut self) -> Option<&mut Pipeline> {
         self.pipelines.first_mut()
+    }
+
+    /// The running models, one per model (copies left out): each model's first that still runs,
+    /// else its first.
+    pub fn models(&self) -> Vec<&Pipeline> {
+        let mut out: Vec<&Pipeline> = Vec::new();
+        for p in &self.pipelines {
+            match out.iter().position(|q| q.group == p.group) {
+                None => out.push(p),
+                Some(i) if out[i].failure().is_some() && p.failure().is_none() => out[i] = p,
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The running model called `name` (its file name, with or without .gguf, any case): what a
+    /// chat or an app asked for. None when no running model has that name.
+    pub fn model_named(&self, name: &str) -> Option<&Pipeline> {
+        let want = name.trim().trim_end_matches(".gguf").to_lowercase();
+        self.models().into_iter().find(|p| p.model.trim_end_matches(".gguf").to_lowercase() == want)
     }
 
     /// The running model started as `epoch`.

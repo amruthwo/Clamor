@@ -425,7 +425,7 @@ pre.log { margin:0; padding:12px 14px; border-radius:12px; background:var(--surf
               <span class="body-s muted" id="chat-sub"></span>
             </div>
             <button class="icon-btn st" id="chat-more" title="This chat" onclick="chatMenu()" hidden><svg class="i"><use href="#i-more_vert"/></svg></button>
-            <button class="model-chip st" onclick="go('models')" title="The model the swarm runs"><span class="live" id="mc-dot"></span><span class="t" id="mc-text">No model</span></button>
+            <button class="model-chip st" onclick="modelPicker()" title="The model this chat talks to"><span class="live" id="mc-dot"></span><span class="t" id="mc-text">No model</span></button>
             <div class="desk-pills" id="desk-pills"></div>
           </header>
           <div class="banners" id="banners-chat" style="padding:0 16px"></div>
@@ -466,6 +466,7 @@ pre.log { margin:0; padding:12px 14px; border-radius:12px; background:var(--surf
       <div class="scroll"><div class="wrap">
         <div id="banners-models"></div>
         <div class="card hero" id="running"></div>
+        <div id="also-running"></div>
         <div><div class="section-title">How the model answers you <span class="muted" style="text-transform:none;font-weight:400">· just you</span></div><div class="card" style="display:grid;gap:4px" id="answer-card"></div></div>
         <div><div class="row" style="align-items:center"><div class="section-title" style="flex:1">On the swarm's devices</div><button type="button" class="btn text sm st" id="open-models" hidden onclick="appAction('open-models')"><svg class="i s18"><use href="#i-folder_open"/></svg>Open models folder</button></div><div class="list" id="model-files"></div>
           <p class="body-s muted" style="padding:8px 16px 0;margin:0">One copy is enough: the other devices fetch the layers they run. Put a .gguf file in the models folder of any device (desktop app: tray menu, <b>Open models folder</b>).</p></div>
@@ -946,10 +947,13 @@ function renderModels() {
       ${path ? `<svg class="spark" viewBox="0 0 200 40" preserveAspectRatio="none" style="margin-top:12px"><path d="${path}" fill="none" stroke="var(--primary)" stroke-width="2" vector-effect="non-scaling-stroke"/><path d="${path} L200 40 L0 40Z" fill="var(--primary)" opacity=".12"/></svg>` : ''}
       ${m.failure ? `<p class="err" style="margin:8px 0 0">${esc(m.failure)}</p>` : ''}
       ${m.note ? `<p class="body-s muted" style="margin:8px 0 0">${ic('info', 's16')} ${esc(m.note)}</p>` : ''}
-      <div class="row" style="margin-top:8px"><span class="body-s muted">${last ? last.toFixed(1) + ' tok/s on the last reply' : 'No replies yet'} · ${gib(m.need_bytes)} GB</span><span class="spacer"></span>${admin ? '<button class="btn outlined st" onclick="stopModel()">Stop</button>' : ''}</div>`;
+      <div class="row" style="margin-top:8px"><span class="body-s muted">${last ? last.toFixed(1) + ' tok/s on the last reply' : 'No replies yet'} · ${gib(m.need_bytes)} GB</span><span class="spacer"></span>${admin ? ((o.models || []).length > 1 && (o.models || []).find(x => x.name === m.name) ? `<button class="btn outlined st" onclick='stopOne(${(o.models || []).find(x => x.name === m.name).epoch}, ${js(m.name)})'>Stop</button>` : '<button class="btn outlined st" onclick="stopModel()">Stop</button>') : ''}</div>`;
   } else {
     $('running').innerHTML = `<div class="row" style="gap:16px;flex-wrap:nowrap"><div class="tile-icon big">${ic('neurology', 's32')}</div><div><div class="title-m">No model is running</div><div class="body-s muted">${admin ? 'Find one below: download it, then Start.' : 'An admin can start one.'}</div></div></div>`;
   }
+  // Other models running alongside (the chat's model picker chooses between them).
+  const others = (o.models || []).filter(x => !m || x.name !== m.name);
+  $('also-running').innerHTML = others.length ? `<div class="section-title">Also running</div><div class="list">${others.map(x => `<div class="item">${ic('neurology', 'lead-icon')}<div class="text"><span class="h">${esc(modelName(x.name))}</span><span class="s">${x.state === 'ready' ? 'Ready' : x.state === 'loading' ? 'Starting…' : 'Failed'} · on ${esc(x.devices.map(dn).join(', ') || 'the coordinator')}</span></div>${admin ? `<button class="btn outlined sm st" onclick='stopOne(${x.epoch}, ${js(x.name)})'>Stop</button>` : ''}</div>`).join('')}</div>` : '';
   const files = {};
   for (const n of roster.nodes) for (const f of (n.models || [])) (files[f.id] ??= { id: f.id, name: f.name, size: f.size, on: [] }).on.push(n.id);
   modelFiles = files;
@@ -957,7 +961,7 @@ function renderModels() {
   if (!$('answer-card').contains(document.activeElement)) renderAnswerCard();
   const list = Object.values(files).sort((a, b) => a.name.localeCompare(b.name));
   $('model-files').innerHTML = list.map(f => {
-    const running = m && m.name === f.name;
+    const running = (o.models || []).some(x => x.name === f.name);
     return `<div role="button" tabindex="0" class="item st" onclick='modelFileSheet(${js(f.id)})'>${ic('description', 'lead-icon')}<div class="text"><span class="h">${esc(modelName(f.name))}</span><span class="s">${gib(f.size)} GB · on ${esc(f.on.map(dn).join(', '))}</span></div><div class="trail">${running ? '<span class="badge pri">Running</span>' : admin ? `<button class="btn tonal sm st" onclick='event.stopPropagation();startModel(${js(f.name)})'>Start</button>` : ''}${ic('chevron_right')}</div></div>`;
   }).join('') || '<div class="empty">No model files yet.</div>';
 }
@@ -999,7 +1003,7 @@ window.toggleThinking = () => { const on = me.thinking === false; setPref({ thin
 let modelFiles = {};
 window.modelFileSheet = id => {
   const f = modelFiles[id]; if (!f) return;
-  const admin = me.role !== 'member', running = o.model && o.model.name === f.name;
+  const admin = me.role !== 'member', running = (o.models || []).some(x => x.name === f.name);
   const blocked = running ? 'Stop it first to delete it.' : '';
   overlay(`<div class="row" style="padding:0 24px 12px;gap:16px;flex-wrap:nowrap"><div class="tile-icon big pri">${ic('description', 's32')}</div><div style="flex:1;min-width:0"><div class="title-l" style="overflow:hidden;text-overflow:ellipsis">${esc(modelName(f.name))}</div><div class="body-s muted">${gib(f.size)} GB · ${esc(f.name)}</div></div>${running ? '<span class="badge pri">Running</span>' : ''}</div>
     <div class="body">
@@ -1007,7 +1011,7 @@ window.modelFileSheet = id => {
       <div class="body-s muted">Other devices only keep the parts they ran, in their cache. ${f.on.length > 1 ? 'One copy is enough for the whole swarm.' : ''}</div>
       ${admin && !running ? `<div><div class="title-s" style="margin-bottom:8px">Context</div><div class="seg" id="mf-ctx"><button type="button" class="st" data-v="" aria-pressed="true">Standard</button><button type="button" class="st" data-v="8192" aria-pressed="false">8k</button><button type="button" class="st" data-v="16384" aria-pressed="false">16k</button><button type="button" class="st" data-v="32768" aria-pressed="false">32k</button></div><div class="body-s muted" style="margin-top:8px">How much text the model sees at once. Standard suits chat; coding tools and long documents need 16k or more, which takes more memory (the plan shows if it fits).</div></div>` : ''}
       ${blocked && admin ? `<div class="banner warn">${ic('info')}<div class="text">${blocked}</div></div>` : ''}
-      <div class="acts">${admin && !running ? `<button class="btn danger st" onclick='deleteModel(${js(id)}, null)'>${ic('delete')}Delete from all devices</button>` : ''}<button class="btn text st" onclick="closeOverlay()">Close</button>${admin && !running ? `<button class="btn filled st" onclick='startModel(${js(f.name)}, segValue($("mf-ctx")));closeOverlay()'>Start</button>` : ''}</div>
+      <div class="acts">${admin && !running ? `<button class="btn danger st" onclick='deleteModel(${js(id)}, null)'>${ic('delete')}Delete from all devices</button>` : ''}<button class="btn text st" onclick="closeOverlay()">Close</button>${admin && !running && o.model ? `<button class="btn tonal st" title="Keep the running models; the chat's model picker chooses between them" onclick='startModel(${js(f.name)}, segValue($("mf-ctx")), true);closeOverlay()'>Run alongside</button>` : ''}${admin && !running ? `<button class="btn filled st" title="${o.model ? 'Stops the running models' : ''}" onclick='startModel(${js(f.name)}, segValue($("mf-ctx")));closeOverlay()'>${o.model ? 'Switch to this' : 'Start'}</button>` : ''}</div>
     </div>`);
   if ($('mf-ctx')) bindSegs($('overlays'));
 };
@@ -1098,7 +1102,8 @@ document.querySelectorAll('#cat-chips .chip').forEach(c => c.onclick = () => { c
 bindSegs($('cat-quant').parentElement);
 $('cat-quant').addEventListener('change', () => { catQuant = segValue($('cat-quant')); loadCatalog(true); });
 
-window.startModel = (name, ctx) => act(() => api('/api/pipeline', 'POST', ctx ? { model: name, ctx: Number(ctx) } : { model: name }), 'Starting ' + modelName(name) + (ctx ? ` with ${Number(ctx) / 1024}k context` : '') + '…');
+window.startModel = (name, ctx, add) => act(() => api('/api/pipeline', 'POST', Object.assign({ model: name }, ctx ? { ctx: Number(ctx) } : {}, add ? { add: true } : {})), 'Starting ' + modelName(name) + (ctx ? ` with ${Number(ctx) / 1024}k context` : '') + (add ? ' alongside' : '') + '…');
+window.stopOne = async (epoch, name) => { if (await confirmDialog(`Stop ${modelName(name)}?`, 'Chats that use it switch to the first running model.', 'Stop')) act(() => api('/api/pipeline?epoch=' + epoch, 'DELETE'), 'Stopped'); };
 window.stopModel = async () => { if (await confirmDialog('Stop the model?', 'Chats wait until a model runs again.', 'Stop')) act(() => api('/api/pipeline', 'DELETE'), 'Stopped'); };
 
 // ------------------------------------------------------------------ Coord. screen
@@ -1666,6 +1671,7 @@ async function loadThread(force) {
   if (sending) return;
   let c;
   try { c = await api(chatUrl(chatId)); } catch { chatId = 'group'; return; }
+  if (chatModelOf[chatId] !== (c.model || null)) { chatModelOf[chatId] = c.model || null; renderChatHeader(); }
   let panel = '';
   renderThinkButton();
   if (isPrivate(chatId)) {
@@ -1801,8 +1807,27 @@ $('say').oninput = grow;
 $('say').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && innerWidth >= 600) { e.preventDefault(); $('composer').requestSubmit(); } };
 
 // The chat header: the model chip, and (wide screens) the at-a-glance pills.
+// The model a chat talks to: its own choice, else this person's last, else the first running.
+const chatModelOf = {};
+function chatModel() {
+  const want = isPrivate(chatId) ? null : (chatModelOf[chatId] || me.last_model);
+  const ms = o.models || [];
+  return (want && ms.find(x => x.name === want)) || (o.model ? ms.find(x => x.name === o.model.name) || o.model : null);
+}
+window.modelPicker = () => {
+  const ms = o.models || [];
+  if (!ms.length || isPrivate(chatId)) return go('models');
+  const cur = chatModel();
+  const rows = ms.map(x => `<button class="item st" onclick='pickModel(${js(x.name)})'>${ic(x.name === cur?.name ? 'check_circle' : 'neurology', 'lead-icon')}<div class="text"><span class="h">${esc(modelName(x.name))}</span><span class="s">${x.state === 'ready' ? 'Ready' : x.state === 'loading' ? 'Starting…' : 'Failed'} · on ${esc(x.devices.map(dn).join(', ') || 'the coordinator')}${x.copies ? ` · ${plural(x.copies + 1, 'copy', 'copies')}` : ''}</span></div></button>`).join('');
+  overlay(`<h2>Model for this chat</h2><div class="body"><div class="body-s muted">${chatId === 'group' ? 'Everyone in the group chat gets answers from the model chosen here.' : 'New chats start with the model you chose last.'}</div><div class="list">${rows}</div>
+    <div class="acts"><button class="btn text st" onclick="closeOverlay();go('models')">${ic('neurology')}Start or stop models</button><button class="btn filled st" onclick="closeOverlay()">Done</button></div></div>`);
+};
+window.pickModel = async name => {
+  try { await api(chatUrl(chatId) + '/model', 'POST', { model: name }); chatModelOf[chatId] = name; me.last_model = name; closeOverlay(); renderChatHeader(); snack('This chat talks to ' + modelName(name)); }
+  catch (e) { snack(String(e.message || e)); }
+};
 function renderChatHeader() {
-  const m = o.model, last = o.speeds.length ? o.speeds[o.speeds.length - 1] : null;
+  const m = chatModel(), last = o.speeds.length ? o.speeds[o.speeds.length - 1] : null;
   $('mc-dot').className = 'live ' + (!m ? '' : m.state === 'ready' ? 'ok' : m.state === 'loading' ? 'warn' : '');
   $('mc-text').innerHTML = m ? `${esc(modelName(m.name))}<span class="tps">${last ? ' · ' + last.toFixed(0) + ' tok/s' : ''}</span>` : 'No model running';
   const h = o.health, [head] = healthText(), used = m ? m.need_bytes : 0, pooled = Math.max(o.memory.pooled_bytes, used, 1);

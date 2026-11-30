@@ -36,14 +36,17 @@ pub fn error(status: StatusCode, message: &str, code: &str) -> Response {
     (status, Json(json!({ "error": { "message": message, "type": kind, "code": code } }))).into_response()
 }
 
-/// The running model's name, as the API calls it.
-fn model_name(shared: &Shared) -> Option<String> {
+/// The name the API gives the model a request runs on: the one it asked for when that runs,
+/// else the first running model.
+fn model_name(shared: &Shared, asked: Option<&str>) -> Option<String> {
     let sw = shared.lock().unwrap();
-    sw.pipeline().map(|p| p.model.trim_end_matches(".gguf").to_string())
+    asked.and_then(|a| sw.model_named(a)).or_else(|| sw.pipeline()).map(|p| p.model.trim_end_matches(".gguf").to_string())
 }
 
+/// Every running model (apps pick one with "model").
 pub async fn models(State(shared): State<Shared>) -> Json<Value> {
-    let data: Vec<Value> = model_name(&shared).into_iter().map(|id| json!({ "id": id, "object": "model", "created": unix_now(), "owned_by": "clamor" })).collect();
+    let names: Vec<String> = shared.lock().unwrap().models().iter().map(|p| p.model.trim_end_matches(".gguf").to_string()).collect();
+    let data: Vec<Value> = names.into_iter().map(|id| json!({ "id": id, "object": "model", "created": unix_now(), "owned_by": "clamor" })).collect();
     Json(json!({ "object": "list", "data": data }))
 }
 
@@ -95,11 +98,14 @@ struct SamplingFields {
 /// A request's own settings: the model family's recommended ones with whatever the request set
 /// on top. None when it set nothing (the pipeline's settings), or when a device in the ring is
 /// too old to take a request's settings.
-fn sampling_of(shared: &Shared, f: &SamplingFields, thinking: bool) -> Option<clamor_engine_ggml::Sampling> {
+fn sampling_of(shared: &Shared, asked: Option<&str>, f: &SamplingFields, thinking: bool) -> Option<clamor_engine_ggml::Sampling> {
     if f.temperature.is_none() && f.top_p.is_none() && f.top_k.is_none() && f.seed.is_none() && f.presence_penalty.is_none() && f.frequency_penalty.is_none() {
         return None;
     }
-    let model = shared.lock().unwrap().pipeline().filter(|p| p.request_settings).map(|p| p.model.clone())?;
+    let model = {
+        let sw = shared.lock().unwrap();
+        asked.and_then(|a| sw.model_named(a)).or_else(|| sw.pipeline()).filter(|p| p.request_settings).map(|p| p.model.clone())?
+    };
     let mut s = crate::generate::chat_sampling(&model, "balanced", thinking);
     if let Some(t) = f.temperature {
         s.temperature = t.clamp(0.0, 2.0);
@@ -239,12 +245,12 @@ pub async fn chat_completions(State(shared): State<Shared>, body: axum::body::By
     if req.messages.is_empty() {
         return error(StatusCode::BAD_REQUEST, "messages is empty", "invalid_request");
     }
-    let (head, _epoch, n_ctx, tok) = match crate::portal::ready_pipeline(&shared) {
+    let (head, _epoch, n_ctx, tok) = match crate::portal::ready_pipeline_for(&shared, req.model.as_deref()) {
         Ok(x) => x,
         Err((s, m)) => return error(s, &format!("{m} (start a model in Clamor: Models)"), "model_not_ready"),
     };
     let Some(tok) = tok else { return error(StatusCode::NOT_IMPLEMENTED, "this model's tokenizer is not supported yet", "unsupported") };
-    let model = model_name(&shared).or(req.model.clone()).unwrap_or_default();
+    let model = model_name(&shared, req.model.as_deref()).or(req.model.clone()).unwrap_or_default();
     // Tools, unless the caller said "none".
     let tools: Option<Value> = req.tools.clone().filter(|t| !t.is_empty() && req.tool_choice.as_ref().and_then(Value::as_str) != Some("none")).map(Value::from);
     let uses_tools = tools.is_some() || req.messages.iter().any(|m| m.role == "tool" || m.tool_calls.is_some());
@@ -262,7 +268,7 @@ pub async fn chat_completions(State(shared): State<Shared>, body: axum::body::By
     let msgs: Vec<ChatMessage> = req.messages.iter().map(|m| chat_message(m, &call_names)).collect();
     // Thinking on or off, for templates that can (chat_template_kwargs.enable_thinking).
     let enable_thinking = req.chat_template_kwargs.as_ref().and_then(|k| k.get("enable_thinking")).and_then(Value::as_bool).filter(|_| clamor_engine_ggml::template_can_skip_thinking(&tok));
-    let sampling = sampling_of(&shared, &req.sampling, enable_thinking != Some(false));
+    let sampling = sampling_of(&shared, req.model.as_deref(), &req.sampling, enable_thinking != Some(false));
     let prompt = match clamor_engine_ggml::encode_chat_opts(&tok, &msgs, &clamor_engine_ggml::ChatOptions { tools: tools.clone(), enable_thinking }) {
         Ok(p) => p,
         Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string(), "invalid_request"),
@@ -438,12 +444,12 @@ pub async fn completions(State(shared): State<Shared>, body: axum::body::Bytes) 
         Value::Array(a) if a.len() == 1 && a[0].is_string() => a[0].as_str().unwrap_or_default().to_string(),
         _ => return error(StatusCode::BAD_REQUEST, "prompt must be a string (or a list of one string)", "invalid_request"),
     };
-    let (head, _epoch, n_ctx, tok) = match crate::portal::ready_pipeline(&shared) {
+    let (head, _epoch, n_ctx, tok) = match crate::portal::ready_pipeline_for(&shared, req.model.as_deref()) {
         Ok(x) => x,
         Err((s, m)) => return error(s, &format!("{m} (start a model in Clamor: Models)"), "model_not_ready"),
     };
     let Some(tok) = tok else { return error(StatusCode::NOT_IMPLEMENTED, "this model's tokenizer is not supported yet", "unsupported") };
-    let model = model_name(&shared).or(req.model.clone()).unwrap_or_default();
+    let model = model_name(&shared, req.model.as_deref()).or(req.model.clone()).unwrap_or_default();
     let text = match req.suffix.as_deref().filter(|s| !s.is_empty()) {
         Some(suffix) => match fim_prompt(&tok, &prompt_text, suffix) {
             Some(t) => t,
@@ -463,7 +469,7 @@ pub async fn completions(State(shared): State<Shared>, body: axum::body::Bytes) 
         return error(StatusCode::BAD_REQUEST, &format!("the prompt is {} tokens; the context holds {n_ctx}", prompt.len()), "context_length_exceeded");
     }
     let max_new = req.max_tokens.unwrap_or(256).clamp(1, room);
-    let sampling = sampling_of(&shared, &req.sampling, false);
+    let sampling = sampling_of(&shared, req.model.as_deref(), &req.sampling, false);
     let stops: Vec<String> = match req.stop {
         Some(Stop::One(s)) => vec![s],
         Some(Stop::Many(v)) => v.into_iter().take(4).collect(),

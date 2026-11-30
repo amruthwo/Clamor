@@ -58,6 +58,10 @@ pub struct Conversation {
     pub owner: Option<String>,
     pub messages: Vec<ChatMsg>,
     pub updated: u64,
+    /// The model it talks to (a running model's file name); None: the person's last, else the
+    /// first running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 pub struct Chats {
@@ -69,6 +73,14 @@ pub struct Chats {
 const KEEP: usize = 500;
 
 impl Chats {
+    /// Choose the model a conversation talks to (None: the asker's last, else the first).
+    pub fn set_model(&mut self, id: &str, model: Option<String>) -> bool {
+        let Some(c) = self.convs.get_mut(id) else { return false };
+        c.model = model;
+        self.save(id);
+        true
+    }
+
     pub fn load(config_dir: &Path, swarm_id: &str) -> Chats {
         let dir = config_dir.join("swarms").join(format!("chats-{swarm_id}"));
         let mut convs = HashMap::new();
@@ -77,7 +89,7 @@ impl Chats {
                 convs.insert(c.id.clone(), c);
             }
         }
-        convs.entry(GROUP.into()).or_insert_with(|| Conversation { id: GROUP.into(), title: "Group".into(), owner: None, messages: Vec::new(), updated: 0 });
+        convs.entry(GROUP.into()).or_insert_with(|| Conversation { id: GROUP.into(), title: "Group".into(), owner: None, messages: Vec::new(), updated: 0 , model: None });
         Chats { dir, convs }
     }
 
@@ -107,7 +119,7 @@ impl Chats {
 
     pub fn create(&mut self, person: &str, now: u64) -> String {
         let id = hex::encode(crate::auth::random_bytes::<8>());
-        self.convs.insert(id.clone(), Conversation { id: id.clone(), title: "New chat".into(), owner: Some(person.into()), messages: Vec::new(), updated: now });
+        self.convs.insert(id.clone(), Conversation { id: id.clone(), title: "New chat".into(), owner: Some(person.into()), messages: Vec::new(), updated: now , model: None });
         self.save(&id);
         id
     }
@@ -216,7 +228,7 @@ mod tests {
     /// people), and clearing empties the conversation.
     #[test]
     fn a_new_topic_starts_the_model_fresh() {
-        let mut g = Conversation { id: GROUP.into(), title: "Group".into(), owner: None, messages: vec![], updated: 0 };
+        let mut g = Conversation { id: GROUP.into(), title: "Group".into(), owner: None, messages: vec![], updated: 0 , model: None };
         g.messages.push(msg("user", "Old question", Some("Ann")));
         g.messages.push(msg("assistant", "Old answer", None));
         g.messages.push(ChatMsg { role: TOPIC.into(), by: Some("Bo".into()), at: 2, ..Default::default() });
@@ -238,7 +250,7 @@ mod tests {
         assert_eq!(without_thinking("<think>\nhmm, Rome.\n</think>\n\nRome."), "Rome.");
         assert_eq!(without_thinking("<think>\nstill going and going"), "");
         assert_eq!(without_thinking("Just an answer."), "Just an answer.");
-        let mut c = Conversation { id: "c".into(), title: "t".into(), owner: Some("p".into()), messages: vec![], updated: 0 };
+        let mut c = Conversation { id: "c".into(), title: "t".into(), owner: Some("p".into()), messages: vec![], updated: 0 , model: None };
         c.messages.push(ChatMsg { role: "user".into(), content: "Capital of Italy?".into(), by: None, at: 1, tok_s: None, error: None, stopped: false, ..Default::default() });
         c.messages.push(ChatMsg { role: "assistant".into(), content: "<think>\nlong thoughts".into(), by: None, at: 2, tok_s: None, error: None, stopped: false, ..Default::default() });
         let m = model_messages(&c);
@@ -278,7 +290,7 @@ mod tests {
 
     #[test]
     fn the_model_sees_names_in_the_group_only() {
-        let mut g = Conversation { id: GROUP.into(), title: "Group".into(), owner: None, messages: vec![], updated: 0 };
+        let mut g = Conversation { id: GROUP.into(), title: "Group".into(), owner: None, messages: vec![], updated: 0 , model: None };
         g.messages.push(msg("user", "hi", Some("Bea")));
         let m = model_messages(&g);
         assert_eq!((m[0].role.as_str(), m[1].content.as_str()), ("system", "Bea: hi"));

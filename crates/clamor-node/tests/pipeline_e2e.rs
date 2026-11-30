@@ -1634,3 +1634,67 @@ fn a_failed_start_tries_again_without_that_device() {
     });
     assert_eq!(r["tokens"].as_array().unwrap().iter().map(|t| t.as_u64().unwrap() as u32).collect::<Vec<u32>>(), greedy);
 }
+
+/// Several models at once: each chat talks to the model chosen for it (remembered as the
+/// person's choice), apps pick one by name, and a chat really goes to its model (not quietly to
+/// another when that one fails).
+#[test]
+fn chats_and_apps_pick_their_model() {
+    let dir = std::env::temp_dir().join(format!("clamor-node-pick-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    if python_fixture(&dir).is_none() {
+        return;
+    }
+    std::fs::copy(dir.join("tiny.gguf"), dir.join("other.gguf")).unwrap();
+    let models = dir.display().to_string();
+    let (ctrl, portal, data) = (free_port(), free_port(), free_port_run(8));
+    let (ctrl_s, portal_s, data_s) = (format!("127.0.0.1:{ctrl}"), format!("127.0.0.1:{portal}"), data.to_string());
+    let coord = spawn(&dir, "coordinator", &["coordinator", "--swarm", "t", "--passphrase", "tiny-test-words", "--id", "coord", "--bind", &ctrl_s, "--portal", &portal_s, "--models", &models, "--cache-dir", &dir.join("c-cache").display().to_string(), "--data-port", &data_s, "--quick-bench", "--no-update-check", "--config-dir", &cfg_dir(&dir, "coordinator"), "--participation", "full", "--allow-battery"]);
+    wait_for("the portal", Duration::from_secs(120), &[&coord], || TcpStream::connect(("127.0.0.1", portal)).is_ok());
+    let mut a = spawn(&dir, "a", &["join", &ctrl_s, "--passphrase", "tiny-test-words", "--id", "a", "--models", &models, "--cache-dir", &dir.join("a-cache").display().to_string(), "--no-update-check", "--config-dir", &cfg_dir(&dir, "a"), "--participation", "full", "--allow-battery"]);
+    wait_for("a's muster", Duration::from_secs(120), &[&coord, &a], || {
+        let (_, r) = http(portal, "GET", "/api/roster", None);
+        r["nodes"].as_array().is_some_and(|ns| ns.iter().any(|n| n["id"] == "a" && n["state"] == "ready"))
+    });
+    let start = |body: Value| {
+        let (st, r) = http(portal, "POST", "/api/pipeline", Some(body));
+        assert_eq!(st, 200, "{r}");
+    };
+    start(json!({ "model": "tiny.gguf", "ctx": 64, "copies": 1, "stages": [{ "node": "coord", "layers": [0, 4] }] }));
+    start(json!({ "model": "other.gguf", "ctx": 64, "copies": 1, "add": true, "stages": [{ "node": "a", "layers": [0, 4] }] }));
+    wait_for("both models", Duration::from_secs(120), &[&coord, &a], || {
+        let (_, o) = http(portal, "GET", "/api/overview", None);
+        o["models"].as_array().is_some_and(|m| m.len() == 2 && m.iter().all(|x| x["state"] == "ready"))
+    });
+    // Apps: both listed; "model" picks one (an unknown name: the first).
+    let (_, m) = http(portal, "GET", "/v1/models", None);
+    let mut ids: Vec<&str> = m["data"].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap()).collect();
+    ids.sort();
+    assert_eq!(ids, ["other", "tiny"], "{m}");
+    for (asked, got) in [("other", "other"), ("OTHER.gguf", "other"), ("gpt-4", "tiny")] {
+        let (st, r) = http(portal, "POST", "/v1/completions", Some(json!({ "model": asked, "prompt": "Hi", "max_tokens": 2 })));
+        assert_eq!((st, r["model"].as_str()), (200, Some(got)), "{asked}: {r}");
+    }
+    // The group chat talks to "other"; that is also this person's choice now.
+    assert_eq!(http(portal, "POST", "/api/chats/group/model", Some(json!({ "model": "nope" }))).0, 404);
+    let (st, r) = http(portal, "POST", "/api/chats/group/model", Some(json!({ "model": "other" })));
+    assert_eq!((st, r["model"].as_str()), (200, Some("other.gguf")), "{r}");
+    assert_eq!(http(portal, "GET", "/api/chats/group", None).1["model"], "other.gguf");
+    assert_eq!(http(portal, "GET", "/api/me", None).1["last_model"], "other.gguf");
+    let (st, _, done) = chat_send(portal, "group", "Hello");
+    assert!(st == 200 && done["error"].is_null(), "{done}");
+    // Its model fails (a leaves): the chat says so instead of answering from tiny.
+    let _ = a.0.kill();
+    let _ = a.0.wait();
+    wait_for("other to fail", Duration::from_secs(60), &[&coord], || {
+        let (_, o) = http(portal, "GET", "/api/overview", None);
+        o["models"].as_array().is_some_and(|m| m.iter().any(|x| x["name"] == "other.gguf" && x["state"] == "failed"))
+    });
+    let (_, _, done) = chat_send(portal, "group", "Still there?");
+    assert!(done["error"].as_str().is_some_and(|e| e.contains("failed")), "the chat's own model answers (or says why): {done}");
+    // Back to tiny: it answers.
+    assert_eq!(http(portal, "POST", "/api/chats/group/model", Some(json!({ "model": "tiny" }))).0, 200);
+    let (st, _, done) = chat_send(portal, "group", "And now?");
+    assert!(st == 200 && done["error"].is_null(), "{done}");
+}

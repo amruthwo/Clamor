@@ -448,3 +448,118 @@ fn wire_encoding_is_what_was_asked_for() {
         }
     }
 }
+
+/// One-at-a-time decoding with a whole-model executor: the first token from the prompt, then one
+/// per step.
+fn one_at_a_time(ex: &mut GgmlExecutor, req: u64, n: usize) -> Vec<u32> {
+    let next = |ex: &mut GgmlExecutor, pos: u32, toks: &[u32]| match ex.forward(req, pos, StageInput::Tokens(toks)).unwrap() {
+        StageOutput::Token { id, .. } => id,
+        _ => panic!("a whole model gives tokens"),
+    };
+    let mut out = vec![next(ex, 0, &PROMPT)];
+    while out.len() < n {
+        let pos = (PROMPT.len() + out.len() - 1) as u32;
+        let t = next(ex, pos, &[*out.last().unwrap()]);
+        out.push(t);
+    }
+    out
+}
+
+/// Speculative decoding, the engine's part: the tail checks a draft's guesses in one batch and
+/// keeps those it would have picked; a later batch rewinds past the ones it dropped. Whatever
+/// the guesses, the reply is exactly one-at-a-time decoding's (greedy: numpy's), word for word.
+#[test]
+fn checking_guesses_gives_the_same_reply() {
+    let Some(f) = fixture() else { return };
+    let o = opts(DType::F16, 64);
+    let mut ex = GgmlExecutor::load(&f.model, 0..4, o).unwrap();
+    let want = one_at_a_time(&mut ex, 1, 13);
+    assert_eq!(want, f.greedy[..13], "one at a time is numpy's greedy");
+    let s = |i: usize| want[i];
+    let first = match ex.forward(2, 0, StageInput::Tokens(&PROMPT)).unwrap() {
+        StageOutput::Token { id, .. } => id,
+        _ => unreachable!(),
+    };
+    let mut got = vec![first];
+    let p = PROMPT.len() as u32;
+    // Every guess right: all kept, plus this model's next word.
+    let r = ex.forward_verify(2, p, StageInput::Tokens(&[s(0), s(1), s(2), s(3), s(4)]), &[s(1), s(2), s(3), s(4)]).unwrap();
+    assert_eq!(r.iter().map(|x| x.0).collect::<Vec<_>>(), [s(1), s(2), s(3), s(4), s(5)]);
+    got.extend(r.iter().map(|x| x.0));
+    // A wrong guess in the middle: kept up to it, then this model's own word.
+    let wrong = (s(7) + 1) % 128;
+    let r = ex.forward_verify(2, p + 5, StageInput::Tokens(&[s(5), s(6), wrong, s(8)]), &[s(6), wrong, s(8)]).unwrap();
+    assert_eq!(r.iter().map(|x| x.0).collect::<Vec<_>>(), [s(6), s(7)]);
+    got.extend(r.iter().map(|x| x.0));
+    // The next batch starts before the guesses it dropped: the cache rewinds.
+    let r = ex.forward_verify(2, p + 7, StageInput::Tokens(&[s(7), s(8), s(9)]), &[s(8), s(9)]).unwrap();
+    got.extend(r.iter().map(|x| x.0));
+    assert_eq!(got, want[..got.len()], "the same reply");
+    assert_eq!(got.len(), 11);
+}
+
+/// The same with real sampling (temperature, top-k, a presence penalty and a seed): each word is
+/// drawn once, in order, so checking guesses draws exactly what one-at-a-time decoding draws.
+#[test]
+fn checking_guesses_keeps_sampled_replies_too() {
+    let Some(f) = fixture() else { return };
+    // Two executors (each request's random numbers depend on its id): one decodes one word at a
+    // time, the other checks guesses, for the same request.
+    let params = Sampling { temperature: 0.9, top_k: 40, top_p: 0.95, presence_penalty: 1.0, seed: 7, ..Default::default() }.to_params();
+    let mut one = GgmlExecutor::load(&f.model, 0..4, opts(DType::F16, 64)).unwrap();
+    one.set_params(2, &params);
+    let want = one_at_a_time(&mut one, 2, 14);
+    let mut ex = GgmlExecutor::load(&f.model, 0..4, opts(DType::F16, 64)).unwrap();
+    ex.set_params(2, &params);
+    let first = match ex.forward(2, 0, StageInput::Tokens(&PROMPT)).unwrap() {
+        StageOutput::Token { id, .. } => id,
+        _ => unreachable!(),
+    };
+    assert_eq!(first, want[0]);
+    let mut got = vec![first];
+    // Guesses: right ones, and every third one wrong.
+    let mut k = 0;
+    while got.len() < 14 {
+        let pos = (PROMPT.len() + got.len() - 1) as u32;
+        let guesses: Vec<u32> = (0..3).map(|i| { k += 1; let j = got.len() + i; if k % 3 == 0 { (want.get(j).copied().unwrap_or(0) + 1) % 128 } else { *want.get(j).unwrap_or(&0) } }).collect();
+        let mut batch = vec![*got.last().unwrap()];
+        batch.extend(&guesses);
+        let r = ex.forward_verify(2, pos, StageInput::Tokens(&batch), &guesses).unwrap();
+        got.extend(r.iter().map(|x| x.0));
+    }
+    got.truncate(14);
+    assert_eq!(got, want, "a sampled reply is the same with or without guesses");
+}
+
+/// Split in two, as on a ring: the first half runs the batch and passes its activations on (and
+/// rewinds when a batch starts before guesses that were dropped), the second checks the guesses.
+#[test]
+fn checking_guesses_works_split_across_stages() {
+    let Some(f) = fixture() else { return };
+    let want = &f.greedy;
+    let mut a = GgmlExecutor::load(&f.model, 0..2, opts(DType::F16, 64)).unwrap();
+    let mut b = GgmlExecutor::load(&f.model, 2..4, opts(DType::F16, 64)).unwrap();
+    let mut step = |pos: u32, toks: &[u32], guesses: &[u32]| -> Vec<u32> {
+        let acts = match a.forward(1, pos, StageInput::Tokens(toks)).unwrap() {
+            StageOutput::Acts(x) => x,
+            _ => unreachable!(),
+        };
+        if guesses.is_empty() && toks.len() > 1 {
+            // The prompt: an ordinary step.
+            return match b.forward(1, pos, StageInput::Acts(acts)).unwrap() {
+                StageOutput::Token { id, .. } => vec![id],
+                _ => unreachable!(),
+            };
+        }
+        b.forward_verify(1, pos, StageInput::Acts(acts), guesses).unwrap().into_iter().map(|x| x.0).collect()
+    };
+    let mut got = step(0, &PROMPT, &[]);
+    let p = PROMPT.len() as u32;
+    let wrong = (want[3] + 1) % 128;
+    got.extend(step(p, &[want[0], want[1], wrong, want[3]], &[want[1], wrong, want[3]]));
+    assert_eq!(got.len(), 3, "kept one guess, then its own: {got:?}");
+    // Starts at want[2]'s position, before the dropped guesses: both halves rewind.
+    got.extend(step(p + 2, &[want[2], want[3], want[4], want[5]], &[want[3], want[4], want[5]]));
+    assert_eq!(got, want[..got.len()], "the same as numpy's greedy");
+    assert_eq!(got.len(), 7);
+}

@@ -464,13 +464,22 @@ impl LlamaStage {
         self.caches.get(&request).map_or(0, |c| c.n_past)
     }
 
+    /// Forget `request`'s cached tokens from position `to` on (a following batch at `to`
+    /// overwrites them). Nothing to do when fewer are cached.
+    pub fn rewind(&mut self, request: u64, to: u32) {
+        if let Some(c) = self.caches.get_mut(&request) {
+            c.n_past = c.n_past.min(to);
+        }
+    }
+
     /// Free `request`'s KV cache. Unknown ids are ignored.
     pub fn release(&mut self, request: u64) {
         self.caches.remove(&request);
     }
 
     /// Run this stage's layers on a batch of tokens starting at position `pos`.
-    /// `pos` must equal the number of tokens already processed for `request`.
+    /// `pos` must not be past the number of tokens already processed for `request`; an earlier
+    /// one rewinds to it (see `rewind`).
     pub fn forward(&mut self, request: u64, pos: u32, input: LlamaInput<'_>) -> Result<LlamaOutput> {
         self.run(request, pos, input, Logits::All, false, None).map(|(o, _)| o)
     }
@@ -598,7 +607,11 @@ impl LlamaStage {
         }
         let n_ctx = self.n_ctx;
         let past = self.n_past(request);
-        if pos != past {
+        if pos < past {
+            // Back to an earlier position (speculative decoding: guesses the model did not keep).
+            // Reads only reach pos + n, and the batch overwrites the cells it needs.
+            self.rewind(request, pos);
+        } else if pos != past {
             return Err(Error::Ggml(format!("request {request}: got position {pos}, but {past} tokens are cached")));
         }
         if pos + n > n_ctx {

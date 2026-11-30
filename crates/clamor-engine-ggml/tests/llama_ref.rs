@@ -332,9 +332,11 @@ fn rejects_bad_inputs() {
     assert!(head.forward(1, 0, LlamaInput::Tokens(&[V as u32])).is_err(), "token out of vocab");
     assert!(head.forward(1, 1, LlamaInput::Tokens(&[1])).is_err(), "position gap");
     head.forward(1, 0, LlamaInput::Tokens(&[1, 2, 3, 4, 5, 6])).unwrap();
-    assert!(head.forward(1, 3, LlamaInput::Tokens(&[1])).is_err(), "position rewind");
-    assert!(head.forward(1, 6, LlamaInput::Tokens(&[1, 2, 3])).is_err(), "context overflow");
-    head.forward(1, 6, LlamaInput::Tokens(&[1, 2])).unwrap(); // exactly fills n_ctx = 8
+    // An earlier position rewinds (speculative decoding drops guesses): 3 kept, then one more.
+    head.forward(1, 3, LlamaInput::Tokens(&[1])).unwrap();
+    assert_eq!(head.n_past(1), 4, "rewound to 3, then one token");
+    assert!(head.forward(1, 4, LlamaInput::Tokens(&[1, 2, 3, 4, 5])).is_err(), "context overflow");
+    head.forward(1, 4, LlamaInput::Tokens(&[1, 2, 3, 4])).unwrap(); // exactly fills n_ctx = 8
 }
 
 /// Regression: lm_head tied to token_embd (no output.weight). The tail must load token_embd
@@ -386,9 +388,11 @@ fn embedding_only_head_composes() {
     }
     assert!(max_err(&logits(out), &f.logits) < 1e-4);
 
-    // The head tracks positions with no KV cache, and still enforces order.
+    // The head tracks positions with no KV cache: no gaps, and an earlier position rewinds.
     assert_eq!(head.n_past(1), TOKENS.len() as u32);
-    assert!(head.forward(1, 0, LlamaInput::Tokens(&[3])).is_err(), "position rewind");
+    assert!(head.forward(1, TOKENS.len() as u32 + 1, LlamaInput::Tokens(&[3])).is_err(), "position gap");
+    head.forward(1, 0, LlamaInput::Tokens(&[3])).unwrap();
+    assert_eq!(head.n_past(1), 1, "rewound");
     head.release(1);
     assert_eq!(head.live_requests(), 0);
 

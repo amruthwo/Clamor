@@ -607,6 +607,13 @@ async fn swarm_map(State(shared): State<Shared>) -> Json<Value> {
         json!({
             "name": p.model, "n_layer": p.n_layer, "ready": p.ready(), "failure": p.failure(),
             "stages": p.stages.iter().map(|s| json!({ "node": s.node, "layers": [s.layer_start, s.layer_end], "status": s.status, "need_bytes": s.need_bytes, "device": s.device })).collect::<Vec<_>>(),
+            "busy": p.head.as_ref().map(|h| h.active()).unwrap_or(0),
+            // Devices running a whole copy of it (they answer requests too).
+            "copies": sw.pipelines.iter().filter(|c| c.group == p.group && c.epoch != p.epoch).flat_map(|c| {
+                let busy = c.head.as_ref().map(|h| h.active()).unwrap_or(0);
+                let state = if c.failure().is_some() { "failed" } else if c.ready() { "ready" } else { "loading" };
+                c.stages.iter().filter(|s| s.layer_end > s.layer_start).map(move |s| json!({ "node": s.node, "device": s.device, "busy": busy, "state": state, "need_bytes": s.need_bytes }))
+            }).collect::<Vec<_>>(),
         })
     });
     let devices: Vec<Value> = sw
@@ -1772,6 +1779,56 @@ async fn overview(State(shared): State<Shared>, Extension(caller): Extension<Cal
 
 #[cfg(test)]
 mod tests {
+    /// Inline handlers written in single quotes (`onclick='…'`) end at the first `'` inside
+    /// them: Approve did nothing for weeks because its message said "you're". Every such
+    /// handler in the dashboard and the app must close all its brackets and double quotes.
+    #[test]
+    fn inline_handlers_are_whole() {
+        let app = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/desktop/ui/index.html")).unwrap();
+        for (page, html) in [("portal.html", include_str!("portal.html")), ("app", app.as_str())] {
+            let mut rest = html;
+            let mut seen = 0;
+            while let Some(i) = rest.find("onclick='") {
+                rest = &rest[i + 9..];
+                // The handler as the browser gets it: `${…}` parts are filled in before (their
+                // own quotes never reach the attribute), so skip them; the first ' outside ends it.
+                let (mut body, mut end, mut depth) = (String::new(), None, 0usize);
+                let b = rest.as_bytes();
+                let mut k = 0;
+                while k < b.len() {
+                    if depth == 0 && b[k] == b'$' && b.get(k + 1) == Some(&b'{') {
+                        depth = 1;
+                        k += 2;
+                        body.push('X');
+                        continue;
+                    }
+                    if depth > 0 {
+                        match b[k] {
+                            b'{' => depth += 1,
+                            b'}' => depth -= 1,
+                            _ => {}
+                        }
+                    } else if b[k] == b'\'' {
+                        end = Some(k);
+                        break;
+                    } else {
+                        body.push(b[k] as char);
+                    }
+                    k += 1;
+                }
+                let end = end.expect("an unclosed onclick");
+                let count = |c: char| body.chars().filter(|x| *x == c).count();
+                assert!(
+                    count('(') == count(')') && count('{') == count('}') && count('[') == count(']') && count('"') % 2 == 0,
+                    "{page}: onclick='{body}' is cut short (a ' inside it?)"
+                );
+                rest = &rest[end + 1..];
+                seen += 1;
+            }
+            assert!(seen > 0 || page == "app", "{page}: found the handlers");
+        }
+    }
+
     /// Every icon the dashboard and the app use (`#i-NAME`, also built in JavaScript as
     /// `ic('NAME')`) is in the icon sprite that ships with them; a missing one shows as a blank.
     #[test]

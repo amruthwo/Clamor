@@ -174,6 +174,17 @@ main { grid-area:main; min-height:0; position:relative; }
   .nav .fab-slot { display:grid; place-items:center; margin-bottom:28px; }
   .nav a { flex:none; max-width:none; }
   .scroll { padding:0 24px 24px; }
+  /* Never cut a tab off: the rail scrolls if it must (and clears a camera notch on the left). */
+  .nav { overflow-y:auto; padding-left:env(safe-area-inset-left); }
+}
+/* A phone on its side (short and wide): a compact rail, so every tab fits. */
+@media (min-width:600px) and (max-height:520px) {
+  .nav { gap:2px; padding-top:calc(8px + env(safe-area-inset-top)); padding-bottom:8px; }
+  .nav .fab-slot { margin-bottom:6px; }
+  .nav .fab-slot .fab, .nav .fab-slot > * { width:48px; height:48px; border-radius:14px; }
+  .nav a { gap:2px; font-size:11px; }
+  .nav a .pill { height:28px; }
+  .app { grid-template-columns:calc(80px + env(safe-area-inset-left)) 1fr; }
 }
 
 /* Cards and lists */
@@ -265,8 +276,12 @@ details.think summary::-webkit-details-marker { display:none; }
 .m .files { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:6px; justify-content:flex-end; }
 .m .files .file-chip { background:var(--surface-container-highest); padding-right:10px; }
 .conv.dropping .msgs { outline:2px dashed var(--primary); outline-offset:-8px; border-radius:16px; }
-.composer textarea { flex:1; min-width:0; border:0; background:transparent; outline:none; resize:none; font-size:16px; line-height:24px; padding:8px 4px; max-height:144px; }
+/* As tall as the buttons (48 px), so its text lines up with them; longer messages grow upward. */
+.composer textarea { flex:1; min-width:0; border:0; background:transparent; outline:none; resize:none; font-size:16px; line-height:24px; padding:12px 4px; max-height:144px; }
 .composer .icon-btn { width:48px; height:48px; border-radius:24px; }
+/* The small buttons on the left (add a document, thinking) sit close together. */
+.composer #attach, .composer #think-btn { width:40px; }
+.composer #think-btn { margin-left:-4px; }
 .composer .note { display:flex; gap:6px; align-items:center; justify-content:center; font-size:12px; color:var(--on-surface-variant); padding:6px 0 0; }
 .model-chip { flex:none; max-width:46vw; display:inline-flex; align-items:center; gap:6px; height:32px; padding:0 12px 0 10px; border-radius:16px; background:var(--surface-container-high); border:0; font-size:12px; font-weight:500; color:var(--on-surface-variant); }
 .model-chip .live { width:8px; height:8px; border-radius:50%; background:var(--outline); flex:none; }
@@ -358,7 +373,10 @@ pre.cmd { margin:0; padding:12px 14px; border-radius:12px; background:var(--surf
 pre.log { margin:0; padding:12px 14px; border-radius:12px; background:var(--surface-container-lowest, var(--surface)); font:12px/1.5 ui-monospace, monospace; white-space:pre-wrap; max-height:60dvh; overflow:auto; }
 .signin { max-width:460px; margin:0 auto; padding:calc(40px + env(safe-area-inset-top)) 16px 40px; display:grid; gap:16px; }
 .banner { display:flex; gap:12px; align-items:center; flex-wrap:wrap; background:var(--primary-container); color:var(--on-primary-container); border-radius:16px; padding:12px 16px; }
-.banner .text { flex:1; min-width:200px; }
+.banner > .text { flex:1; min-width:200px; }
+/* Its buttons: together on the right; under the text when it wraps (phones). */
+.banner .acts { display:flex; gap:8px; margin-left:auto; justify-content:flex-end; }
+@media (max-width:600px) { .banner .acts { flex-basis:100%; } .banner .acts .btn { flex:1; } }
 .banner.warn { background:var(--warn-container); color:var(--on-warn-container); }
 </style>
 </head>
@@ -446,6 +464,7 @@ pre.log { margin:0; padding:12px 14px; border-radius:12px; background:var(--surf
     <section class="screen" id="s-models" hidden>
       <header class="topbar"><span class="title-l">Models</span></header>
       <div class="scroll"><div class="wrap">
+        <div id="banners-models"></div>
         <div class="card hero" id="running"></div>
         <div><div class="section-title">How the model answers you <span class="muted" style="text-transform:none;font-weight:400">· just you</span></div><div class="card" style="display:grid;gap:4px" id="answer-card"></div></div>
         <div><div class="row" style="align-items:center"><div class="section-title" style="flex:1">On the swarm's devices</div><button type="button" class="btn text sm st" id="open-models" hidden onclick="appAction('open-models')"><svg class="i s18"><use href="#i-folder_open"/></svg>Open models folder</button></div><div class="list" id="model-files"></div>
@@ -514,6 +533,7 @@ pre.log { margin:0; padding:12px 14px; border-radius:12px; background:var(--surf
     <section class="screen" id="s-settings" hidden>
       <header class="topbar"><span class="title-l">Settings</span></header>
       <div class="scroll"><div class="wrap">
+        <div id="banners-settings"></div>
         <div class="card hero row" style="gap:16px;flex-wrap:nowrap" id="me-card"></div>
         <div id="this-device-wrap"><div class="section-title" id="this-device-title">This device</div><div class="list" id="this-device"></div></div>
         <div><div class="section-title">Swarm</div><div class="list">
@@ -830,14 +850,19 @@ function renderMap() {
   const m = map.model, devs = map.devices, tr = map.transfers;
   $('map-wrap').hidden = !m && !tr.length && !devs.some(d => d.models.length);
   const stageOf = id => m?.stages.find(s => s.node === id);
+  const copyOf = id => (m?.copies || []).find(c => c.node === id && c.state !== 'failed');
+  const copies = (m?.copies || []).filter(c => c.state !== 'failed');
   const inbound = id => tr.find(t => t.to === id && t.total > 0);
   const order = [...devs].sort((a, b) => (stageOf(a.id)?.layers[0] ?? 1e9) - (stageOf(b.id)?.layers[0] ?? 1e9) || dn(a.id).localeCompare(dn(b.id)));
-  const head = m ? `<div class="row" style="gap:8px"><b>${esc(modelName(m.name))}</b><span class="muted body-s">${plural(m.n_layer, 'layer')}, split across ${plural(m.stages.filter(s => s.layers[1] > s.layers[0]).length, 'device')}</span></div>
+  const head = m ? `<div class="row" style="gap:8px"><b>${esc(modelName(m.name))}</b><span class="muted body-s">${plural(m.n_layer, 'layer')}${m.stages.filter(s => s.layers[1] > s.layers[0]).length > 1 ? ', split across ' + plural(m.stages.filter(s => s.layers[1] > s.layers[0]).length, 'device') : ''}${copies.length ? ' · ' + plural(copies.length, 'copy', 'copies') + ' on ' + copies.map(c => dn(c.node)).join(', ') : ''}</span></div>
     <div class="layerbar" title="Which device runs which layers">${m.stages.filter(s => s.layers[1] > s.layers[0]).map(s => `<i title="${esc(dn(s.node))}: layers ${s.layers[0]}–${s.layers[1] - 1}" style="flex:${s.layers[1] - s.layers[0]};background:${colorOf(s.node)}"></i>`).join('')}</div>`
     : `<p class="muted body-s" style="margin:0 0 12px">No model is running. Each device's files are below.</p>`;
   const tiles = order.map(d => {
-    const s = stageOf(d.id), n = s ? s.layers[1] - s.layers[0] : 0, share = m && n ? n / m.n_layer : 0, t = inbound(d.id);
-    const what = s && n ? `Layers ${s.layers[0]}–${s.layers[1] - 1}${s.device ? ' · GPU' : ''}` : s ? 'Starts each reply' : m ? 'Not in the model' : '';
+    const s = stageOf(d.id), c = copyOf(d.id), n = s ? s.layers[1] - s.layers[0] : 0, t = inbound(d.id);
+    const share = m && n ? n / m.n_layer : c ? 1 : 0;
+    const busy = k => k ? ` · answering ${k}` : '';
+    const what = s && n ? `Layers ${s.layers[0]}–${s.layers[1] - 1}${s.device ? ' · GPU' : ''}${copies.length && n === m.n_layer ? busy(m.busy) : ''}`
+      : c ? (c.state === 'ready' ? `A whole copy${c.device ? ' · GPU' : ''}${busy(c.busy)}` : 'A copy, starting') : s ? 'Starts each reply' : m ? 'Not in the model' : '';
     const files = d.models.map(f => `<span class="${f.only_copy ? 'only' : ''}" title="${esc(f.name)} · ${gb(f.size)}${f.only_copy ? ' · the only copy in the swarm' : ''}">${esc(modelName(f.name).slice(0, 22))}</span>`).join('');
     return `<button class="map-dev st${d.online ? '' : ' away'}" onclick='impactSheet(${js(d.id)})'><div class="map-ring">${mapRing(share, colorOf(d.id), t ? t.done / t.total : null)}<b>${share ? Math.round(share * 100) + '%' : '–'}</b></div>
       <span class="nm">${esc(dn(d.id))}</span><span class="body-s muted">${esc(d.online ? what : 'Away')}</span>${files ? `<div class="files">${files}</div>` : ''}</button>`;
@@ -1782,18 +1807,22 @@ function renderChatHeader() {
 }
 
 // ------------------------------------------------------------------ Banners (things that need you)
+// Approve or reject a browser's sign-in. (The message used to be written into the button's
+// onclick, and "you're" ended that attribute early: Approve did nothing.)
+window.signinAnswer = (code, yes) => act(() => api(yes ? '/api/login/approve' : '/api/login/decline', 'POST', { code }), yes ? "Approved: you're signed in there" : 'Rejected');
 function renderBanners() {
   // A browser asking to sign in (any person can approve it as themselves, or turn it down).
   const html = pending.map(s => {
     // Plain words: what is happening, and the one thing to check. Where it comes from, small.
     const from = s.local ? 'this computer' : s.device ? dn(s.device) : s.from;
-    return `<div class="banner" style="margin:8px 0">${ic('login')}<div class="text"><b>You're signing in to ${esc(me.swarm || 'Clamor')}.</b><br>Does <b style="white-space:nowrap">${esc(s.code)}</b> match the code on the screen you're signing in on?<div style="font-size:13px;opacity:.8;margin-top:2px">From ${esc(from)}. Not you? Reject it.</div></div><div class="row" style="gap:8px;margin-left:auto"><button class="btn text st" onclick='act(() => api("/api/login/decline", "POST", { code: ${js(s.code)} }), "Rejected")'>Reject</button><button class="btn filled st" onclick='act(() => api("/api/login/approve", "POST", { code: ${js(s.code)} }), "Approved: you're signed in there")'>Approve</button></div></div>`;
+    return `<div class="banner" style="margin:8px 0">${ic('login')}<div class="text"><b>You're signing in to ${esc(me.swarm || 'Clamor')}.</b><br>Does <b style="white-space:nowrap">${esc(s.code)}</b> match the code on the screen you're signing in on?<div style="font-size:13px;opacity:.8;margin-top:2px">From ${esc(from)}. Not you? Reject it.</div></div><div class="acts"><button class="btn text st" onclick='signinAnswer(${js(s.code)}, false)'>Reject</button><button class="btn filled st" onclick='signinAnswer(${js(s.code)}, true)'>Approve</button></div></div>`;
   }).join('');
   // Only when something changed: redrawing a button between press and release loses the click
   // (Approve could not be pressed while the page refreshed every couple of seconds).
   const put = (el, h) => { if (el && el.dataset.h !== h) { el.innerHTML = h; el.dataset.h = h; } };
+  // On every tab: the QR code to sign in another device is on Settings and Coord. too.
   put($('banners-chat'), html); put($('banners-swarm'), html + handoverBanners());
-  put($('banners-coord'), handoverBanners());
+  put($('banners-coord'), html + handoverBanners()); put($('banners-models'), html); put($('banners-settings'), html);
   $('coord-dot').hidden = !joins.length;
 }
 

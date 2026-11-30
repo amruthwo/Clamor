@@ -406,7 +406,7 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
                         continue;
                     }
                 }
-                write_msg(&mut wr, &Message::Heartbeat { cpu_load: cpu, ram_available_bytes: ram, power, running_tasks: 0, update_available, paused: now, note: settings_note.clone(), cache_bytes }).await?;
+                write_msg(&mut wr, &Message::Heartbeat { cpu_load: cpu, ram_available_bytes: ram, power, running_tasks: 0, update_available, paused: now, note: settings_note.clone(), cache_bytes, gpu_failed: crate::stage::crashed_gpu(&engine.cache_dir) }).await?;
             }
             Some(m) = ctl_rx.recv() => {
                 write_msg(&mut wr, &m).await?;
@@ -431,14 +431,17 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
                         let opts = if quick { bench::BenchOptions::quick() } else { bench::BenchOptions::standard() };
                         let btx = btx.clone();
                         let device = engine.device.clone();
+                        let cache_dir = engine.cache_dir.clone();
                         tokio::task::spawn_blocking(move || {
                             // Test hook: make the benchmark outlast the heartbeat timeout.
                             if let Some(s) = std::env::var("CLAMOR_TEST_BENCH_DELAY_SECS").ok().and_then(|s| s.parse().ok()) {
                                 std::thread::sleep(Duration::from_secs(s));
                             }
                             let mut r = bench::run(&opts, ram);
-                            // The GPU too (skipped by the quick benchmark tests use).
+                            // The GPU too (skipped by the quick benchmark tests use), given another
+                            // chance if it crashed Clamor before (a driver update, say).
                             if !quick {
+                                crate::stage::forgive_gpu(&cache_dir);
                                 crate::gpu::measure_into(&mut r, &device);
                             }
                             let _ = btx.send(r);

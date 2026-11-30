@@ -436,6 +436,9 @@ pub enum Message {
         /// Disk space its downloaded model parts take (older nodes leave it out).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cache_bytes: Option<u64>,
+        /// A GPU that crashed Clamor while loading a model: plan this node on its CPU.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gpu_failed: Option<String>,
     },
     Ping {
         seq: u64,

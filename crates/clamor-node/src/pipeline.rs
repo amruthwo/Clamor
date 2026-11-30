@@ -96,6 +96,17 @@ pub struct Pipeline {
     /// The file the coordinator's own stage loaded (kept when its stored parts are cleared).
     #[serde(skip)]
     pub local_path: Option<std::path::PathBuf>,
+    /// How it was started (to start it again without a device that failed it).
+    #[serde(skip)]
+    pub request: Option<PipelineRequest>,
+    /// The device its failure is blamed on, and why (plain words).
+    #[serde(skip)]
+    pub blamed: Option<(NodeId, String)>,
+    /// Said to people with its status: "Started again without S24: it stopped answering…".
+    pub note: Option<String>,
+    /// A start without the blamed device was tried: done once.
+    #[serde(skip)]
+    pub retried: bool,
     /// Its stages were told to stop (it failed): done once.
     #[serde(skip)]
     pub stages_stopped: bool,
@@ -174,6 +185,7 @@ impl Pipeline {
             if self.first_failure.is_none() || (cause && !self.failure_is_cause) {
                 self.first_failure = Some(format!("stage {stage_index} ({}): {e}", s.node));
                 self.failure_is_cause = cause;
+                self.blamed = Some((s.node.clone(), e.clone()));
             }
         }
         // A failure is final for this epoch; a later cause still updates what we blame (above).
@@ -215,6 +227,12 @@ pub struct PipelineRequest {
     /// on every device with room. 1: no copies.
     #[serde(default)]
     pub copies: Option<u32>,
+    /// Devices the planner must leave out (a start again after one of them failed it).
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// How many times it was started again after a failure.
+    #[serde(default)]
+    pub attempt: u32,
 }
 
 /// Ports stages listen on: data_port + 0..PIPELINE_PORTS, each used by one stage of one running
@@ -228,7 +246,7 @@ pub const PIPELINE_PORTS: u16 = 32;
 fn pending_use(pipelines: &[Pipeline], node: &NodeId) -> (u64, HashMap<String, u64>) {
     let mut ram = 0;
     let mut gpu: HashMap<String, u64> = HashMap::new();
-    for s in pipelines.iter().flat_map(|p| &p.stages).filter(|s| &s.node == node) {
+    for s in pipelines.iter().filter(|p| p.failure().is_none()).flat_map(|p| &p.stages).filter(|s| &s.node == node) {
         match &s.device {
             Some(d) => *gpu.entry(d.clone()).or_default() += s.need_bytes,
             None if matches!(s.status, StageStatus::Loading | StageStatus::Fetching { .. }) => ram += s.need_bytes,
@@ -241,13 +259,14 @@ fn pending_use(pipelines: &[Pipeline], node: &NodeId) -> (u64, HashMap<String, u
 /// Whether `node` can run a stage of one more model: devices without "multislot" (0.9.1 and
 /// older) hold one stage at most.
 pub(crate) fn has_room_for_another(sw: &crate::coordinator::Swarm, node: &NodeId) -> bool {
-    let busy = sw.pipelines.iter().any(|p| p.stages.iter().any(|s| &s.node == node));
+    let busy = sw.pipelines.iter().filter(|p| p.failure().is_none()).any(|p| p.stages.iter().any(|s| &s.node == node));
     !busy || *node == sw.coordinator || sw.nodes.get(node).and_then(|e| e.build.as_ref()).is_some_and(|b| b.features.iter().any(|f| f == "multislot"))
 }
 
 /// A data port no running model's stage uses (nor `taken_now`, this model's stages so far).
 fn free_port(pipelines: &[Pipeline], data_port: u16, taken_now: &[u16]) -> Result<u16> {
-    let used: Vec<u16> = pipelines.iter().flat_map(|p| &p.stages).filter_map(|s| s.addr.rsplit(':').next()?.parse().ok()).chain(taken_now.iter().copied()).collect();
+    // A failed model's stages were stopped: their ports are free again.
+    let used: Vec<u16> = pipelines.iter().filter(|p| p.failure().is_none()).flat_map(|p| &p.stages).filter_map(|s| s.addr.rsplit(':').next()?.parse().ok()).chain(taken_now.iter().copied()).collect();
     (data_port..data_port + PIPELINE_PORTS).find(|p| !used.contains(p)).ok_or_else(|| anyhow!("too many models are running: stop one first"))
 }
 
@@ -398,6 +417,7 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
     stage::validate_model_name(&req.model)?;
     // A copy of a running model joins it; either way the others keep running.
     let add = req.add || req.group.is_some();
+    let original = req.clone();
     let (engine, data_port, coordinator) = {
         let sw = shared.lock().unwrap();
         (sw.engine.clone(), sw.data_port, sw.coordinator.clone())
@@ -471,7 +491,8 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
                         .nodes
                         .values()
                         .filter(|e| matches!(e.state, NodeState::Ready | NodeState::Busy) && e.paused.is_none())
-                        .map(|e| e.report.clone())
+                        .filter(|e| !req.exclude.iter().any(|x| *x == e.report.info.id.0))
+                        .map(|e| e.planning_report())
                         .collect();
                     let mut nodes = plan::plan_nodes(&reports, Some(&sw.coordinator));
                     if add {
@@ -667,6 +688,10 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
             speed_hint,
             stages_stopped: false,
             local_path: None,
+            request: Some(original),
+            blamed: None,
+            note: None,
+            retried: false,
         });
         // A new model that fits one device: copies on the others with room follow (copies.rs).
         if req.group.is_none() && req.copies != Some(1) && sw.pipelines.last().is_some_and(|p| p.on_one_device()) {
@@ -935,7 +960,7 @@ mod tests {
     #[test]
     fn failure_blames_the_cause_not_the_knock_on_effects() {
         let st = |n: &str| PipeStage { node: id(n), layer_start: 0, layer_end: 0, addr: String::new(), status: StageStatus::Loading, need_bytes: 0, device: None };
-        let mut p = Pipeline { model: "m".into(), epoch: 2, n_ctx: 8, n_layer: 4, act_dtype: ActDType::F16, stages: vec![st("c"), st("a"), st("b")], first_failure: None, failure_is_cause: false, tokenizer: None, local_stats: None, tokenizer_note: None, head: None, local: None, local_exec: None, rings: Vec::new(), model_id: None, spec: None, request_settings: false, group: 2, speed_hint: 0.0, stages_stopped: false, local_path: None };
+        let mut p = Pipeline { model: "m".into(), epoch: 2, n_ctx: 8, n_layer: 4, act_dtype: ActDType::F16, stages: vec![st("c"), st("a"), st("b")], first_failure: None, failure_is_cause: false, tokenizer: None, local_stats: None, tokenizer_note: None, head: None, local: None, local_exec: None, rings: Vec::new(), model_id: None, spec: None, request_settings: false, group: 2, speed_hint: 0.0, stages_stopped: false, local_path: None, request: None, blamed: None, note: None, retried: false };
         p.mark_failed(2, 0, None, "ring broken: tail link closed".into(), false);
         p.mark_failed(2, 1, Some(&id("a")), "upstream link closed".into(), false);
         assert_eq!(p.failure().as_deref(), Some("stage 0 (c): ring broken: tail link closed"), "only knock-on effects so far: the first");

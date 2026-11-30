@@ -1855,3 +1855,48 @@ fn a_mixture_of_experts_model_runs_split_across_devices() {
     let got: Vec<u32> = r["tokens"].as_array().unwrap().iter().map(|t| t.as_u64().unwrap() as u32).collect();
     assert_eq!(got, greedy, "split 0..2 | 2..4");
 }
+
+/// Speculative decoding in a swarm: starting a model split across two devices, the coordinator
+/// finds a small model with the same words in its folder and its head guesses with it; the
+/// member at the end of the ring checks the guesses; the reply is the same with it on or off
+/// (these test models compute exactly), and its guesses are counted.
+#[test]
+fn a_draft_model_speeds_up_a_split_model() {
+    let dir = std::env::temp_dir().join(format!("clamor-node-draft-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    if python_fixture(&dir).is_none() {
+        return;
+    }
+    let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+    let make = |name: &str, layers: &str| {
+        let ok = Command::new("python3").args([format!("{tools}/gen_tiny_llama.py"), dir.join(name).display().to_string(), "--layers".into(), layers.into(), "--bytes-vocab".into(), "--ctx".into(), "4096".into()]).output().is_ok_and(|o| o.status.success());
+        assert!(ok, "{name}");
+    };
+    make("big.gguf", "12");
+    make("draft.gguf", "1");
+    let models = dir.display().to_string();
+    let (ctrl, portal, data) = (free_port(), free_port(), free_port_run(4));
+    let (ctrl_s, portal_s, data_s) = (format!("127.0.0.1:{ctrl}"), format!("127.0.0.1:{portal}"), data.to_string());
+    let coord = spawn(&dir, "coordinator", &["coordinator", "--swarm", "t", "--passphrase", "tiny-test-words", "--id", "coord", "--bind", &ctrl_s, "--portal", &portal_s, "--models", &models, "--cache-dir", &dir.join("c-cache").display().to_string(), "--data-port", &data_s, "--quick-bench", "--no-update-check", "--config-dir", &cfg_dir(&dir, "coordinator"), "--participation", "full", "--allow-battery"]);
+    wait_for("the portal", Duration::from_secs(120), &[&coord], || TcpStream::connect(("127.0.0.1", portal)).is_ok());
+    let a = spawn(&dir, "a", &["join", &ctrl_s, "--passphrase", "tiny-test-words", "--id", "a", "--models", &models, "--cache-dir", &dir.join("a-cache").display().to_string(), "--no-update-check", "--config-dir", &cfg_dir(&dir, "a"), "--participation", "full", "--allow-battery"]);
+    wait_for("a's muster", Duration::from_secs(120), &[&coord, &a], || {
+        let (_, r) = http(portal, "GET", "/api/roster", None);
+        r["nodes"].as_array().is_some_and(|ns| ns.iter().any(|n| n["id"] == "a" && n["state"] == "ready"))
+    });
+    let (st, r) = http(portal, "POST", "/api/pipeline", Some(json!({ "model": "big.gguf", "ctx": 256, "copies": 1, "stages": [{ "node": "coord", "layers": [0, 6] }, { "node": "a", "layers": [6, 12] }] })));
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["pipeline"]["draft_model"], "draft.gguf", "the small model with the same words: {r}");
+    wait_for("the model", Duration::from_secs(120), &[&coord, &a], || http(portal, "GET", "/api/pipeline", None).1["ready"] == true);
+    let reply = || {
+        let (st, r) = http(portal, "POST", "/api/generate", Some(json!({ "tokens": PROMPT, "max_new": 60 })));
+        assert_eq!(st, 200, "{r}");
+        r["tokens"].as_array().unwrap().iter().map(|t| t.as_u64().unwrap()).collect::<Vec<u64>>()
+    };
+    let with_draft = reply();
+    let (_, o) = http(portal, "GET", "/api/overview", None);
+    assert!(o["model"]["draft"]["guessed"].as_u64().is_some_and(|g| g > 0), "it guessed: {o}");
+    assert_eq!(http(portal, "POST", "/api/pipeline/draft", Some(json!({ "on": false }))).0, 200);
+    assert_eq!(reply(), with_draft, "the same reply without the draft");
+}

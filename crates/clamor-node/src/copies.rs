@@ -185,6 +185,7 @@ fn tidy_and_choose(sw: &mut Swarm) -> Option<(u32, NodeId, PipelineRequest)> {
             copies: None,
             exclude: Vec::new(),
             attempt: 0,
+            draft: Some(false),
         };
         return Some((g, node, req));
     }

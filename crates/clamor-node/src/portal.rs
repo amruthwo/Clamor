@@ -57,6 +57,7 @@ pub async fn serve(bind: String, tls_bind: String, shared: Shared) -> anyhow::Re
         .route("/api/nodes/{id}/cache/clear", post(clear_cache))
         .route("/api/nodes/{id}/name", post(set_device_name))
         .route("/api/pipeline", get(pipeline_status).post(pipeline_start).delete(pipeline_stop))
+        .route("/api/pipeline/draft", post(set_drafting))
         .route("/api/generate", post(generate))
         .route("/api/chat", post(chat))
         .route("/v1/models", get(crate::openai::models))
@@ -852,6 +853,21 @@ async fn pipeline_status(State(shared): State<Shared>) -> Json<Value> {
     let mut v = sw.pipeline().map(pipeline_json).unwrap_or(json!({ "pipeline": null, "ready": false }));
     v["pipelines"] = json!(sw.pipelines.iter().map(pipeline_json).collect::<Vec<_>>());
     Json(v)
+}
+
+/// Speculative decoding on or off for the running model (`{"on": false}`), while it runs.
+async fn set_drafting(State(shared): State<Shared>, Json(req): Json<Value>) -> ApiResult {
+    let on = req["on"].as_bool().ok_or((StatusCode::BAD_REQUEST, "on is true or false".to_string()))?;
+    let mut sw = shared.lock().unwrap();
+    let p = sw.pipeline_mut().ok_or((StatusCode::NOT_FOUND, "no model is running".to_string()))?;
+    if p.draft_model.is_none() {
+        return Err((StatusCode::CONFLICT, "this model has no draft model (none of the same family on the coordinator)".into()));
+    }
+    if let Some(h) = &p.head {
+        h.set_drafting(on);
+    }
+    p.drafting = on;
+    Ok(Json(json!({ "ok": true, "on": on })))
 }
 
 /// Set up a pipeline: `{"model": "x.gguf", "stages": [{"node": "a", "layers": [0, 16]}, ...]}`.
@@ -1815,7 +1831,14 @@ async fn overview(State(shared): State<Shared>, Extension(caller): Extension<Cal
                 "busy": c.head.as_ref().map(|h| h.active()).unwrap_or(0),
             })).collect::<Vec<_>>(),
             "busy": p.head.as_ref().map(|h| h.active()).unwrap_or(0),
-            "note": p.note })
+            "note": p.note,
+            // Speculative decoding: the draft model, whether it is on, and how its guesses fare.
+            "draft": p.draft_model.as_ref().map(|d| json!({
+                "model": d,
+                "on": p.drafting,
+                "guessed": p.local_stats.as_ref().map(|s| s.guessed.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
+                "kept": p.local_stats.as_ref().map(|s| s.kept.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
+            })) })
     });
     let status = match sw.pipeline() {
         Some(p) if p.failure().is_some() => "problem",

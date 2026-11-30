@@ -104,6 +104,12 @@ pub struct Tokenizer {
 }
 
 impl Tokenizer {
+    /// The same words with the same ids (a draft model for speculative decoding must match the
+    /// big one exactly: its guesses are token ids).
+    pub fn same_words(&self, other: &Tokenizer) -> bool {
+        self.tokens == other.tokens
+    }
+
     pub fn from_gguf(g: &GgufFile) -> Result<Self> {
         let model = g.get_str("tokenizer.ggml.model").unwrap_or_default();
         if model != "gpt2" {

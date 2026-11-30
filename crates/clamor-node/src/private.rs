@@ -154,6 +154,7 @@ async fn load_ends(engine: &EngineConfig, policy: Policy, e: &Ends) -> Result<(H
         // Private ends run on the asker's CPU.
         device: None,
         policy,
+        draft: None,
     };
     // Head: its upstream is this device's own tail. Tail: its downstream is this device's head.
     let head = base(0, e.head_layers, e.head_port, e.head_downstream.clone(), true, me.clone(), e.head_downstream_tls.clone());

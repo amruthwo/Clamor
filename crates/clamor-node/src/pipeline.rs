@@ -107,6 +107,10 @@ pub struct Pipeline {
     pub blamed: Option<(NodeId, String)>,
     /// Said to people with its status: "Started again without S24: it stopped answering…".
     pub note: Option<String>,
+    /// Speculative decoding: the draft model the coordinator's head guesses with, and whether it
+    /// is on (it can be switched off and on while the model runs).
+    pub draft_model: Option<String>,
+    pub drafting: bool,
     /// A start without the blamed device was tried: done once.
     #[serde(skip)]
     pub retried: bool,
@@ -244,9 +248,30 @@ pub struct PipelineRequest {
     /// Devices the planner must leave out (a start again after one of them failed it).
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// Speculative decoding with a small model of the same family on the coordinator (when it
+    /// has one): on unless false.
+    #[serde(default)]
+    pub draft: Option<bool>,
     /// How many times it was started again after a failure.
     #[serde(default)]
     pub attempt: u32,
+}
+
+/// A draft model for `target` (speculative decoding): a model file in `dir` with exactly its
+/// words, at most 1/`at_most` of its size (quick enough to be worth it); the smallest.
+pub fn find_draft(dir: &std::path::Path, target: &str, target_size: u64, tok: &Tokenizer, at_most: u64) -> Option<(std::path::PathBuf, String)> {
+    let mut best: Option<(u64, std::path::PathBuf, String)> = None;
+    for m in crate::share::scan(dir) {
+        if m.name == target || m.size == 0 || m.size * at_most > target_size || best.as_ref().is_some_and(|b| b.0 <= m.size) {
+            continue;
+        }
+        let Ok(path) = stage::resolve_model(dir, &m.name) else { continue };
+        let Ok(g) = GgufFile::open(&path.display().to_string()) else { continue };
+        if Tokenizer::from_gguf(&g).is_ok_and(|t| t.same_words(tok)) {
+            best = Some((m.size, path, m.name));
+        }
+    }
+    best.map(|(_, p, n)| (p, n))
 }
 
 /// Ports stages listen on: data_port + 0..PIPELINE_PORTS, each used by one stage of one running
@@ -595,6 +620,24 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
     };
     let n = layout.len() as u32;
 
+    // Speculative decoding: a small model of the same family in the coordinator's folder. Split
+    // across devices, each trip round the ring is dear (the network), so a draft up to a third of
+    // the model's size can pay; on one device only a much smaller one can (measured: a quarter
+    // made replies slower).
+    let on_devices = {
+        let mut d: Vec<&NodeId> = layout.iter().filter(|(_, a, b)| b > a).map(|(n, _, _)| n).collect();
+        d.dedup();
+        d.len()
+    };
+    let draft: Option<(std::path::PathBuf, String)> = match (&tokenizer, req.draft, req.group) {
+        (Some(tok), None | Some(true), None) => {
+            let (dir, tok, name, size) = (engine.models_dir.clone(), tok.clone(), req.model.clone(), info.size);
+            let at_most = if on_devices > 1 { 3 } else { 10 };
+            tokio::task::spawn_blocking(move || find_draft(&dir, &name, size, &tok, at_most)).await.unwrap_or(None)
+        }
+        _ => None,
+    };
+
     // Resolve how stages reach each other, and claim the epoch, under one lock.
     let (epoch, assigns, senders) = {
         let mut sw = shared.lock().unwrap();
@@ -671,6 +714,8 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
                 downstream_tls: Some(fp_of((i + 1) % n as usize)),
                 device: devices.get(node).cloned(),
                 policy: sw.nodes.get(node).map(|e| e.report.policy).unwrap_or_else(|| Policy::default_for(DeviceClass::Desktop)),
+                // The coordinator's head guesses with the draft model (every stage understands it).
+                draft: if i == 0 && layout.iter().all(|(n, _, _)| *n == sw.coordinator || sw.nodes.get(n).and_then(|e| e.build.as_ref()).is_some_and(|b| b.features.iter().any(|f| f == "specdec"))) { draft.as_ref().map(|d| d.0.clone()) } else { None },
             })
             .collect();
         if let Some((i, (node, _, _))) = layout.iter().enumerate().find(|(i, (node, _, _))| !holders.contains(node) && assigns[*i].source.is_none()) {
@@ -723,7 +768,14 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
             blamed: None,
             note: None,
             retried: false,
+            draft_model: None,
+            drafting: false,
         });
+        if assigns[0].draft.is_some() {
+            if let Some(p) = sw.pipelines.last_mut() {
+                p.draft_model = draft.as_ref().map(|d| d.1.clone());
+            }
+        }
         // A new model that fits one device: copies on the others with room follow (copies.rs).
         if req.group.is_none() && req.copies != Some(1) && sw.pipelines.last().is_some_and(|p| p.on_one_device()) {
             sw.copy_groups.insert(epoch, crate::copies::CopyGroup { model: req.model.clone(), n_ctx, n_layer: hp.n_layer, act_dtype, sampling: req.sampling, max: req.copies });
@@ -786,6 +838,10 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
                             p.local_exec = Some(s.exec.clone());
                             p.local_stats = Some(s.stats.clone());
                             p.local_path = Some(s.path.clone());
+                            p.drafting = s.drafting;
+                            if !s.drafting {
+                                p.draft_model = None;
+                            }
                             p.mark_connecting(epoch, 0, None, s.load_ms);
                         }
                         _ => {
@@ -1022,7 +1078,7 @@ mod tests {
     #[test]
     fn failure_blames_the_cause_not_the_knock_on_effects() {
         let st = |n: &str| PipeStage { node: id(n), layer_start: 0, layer_end: 0, addr: String::new(), status: StageStatus::Loading, need_bytes: 0, device: None, ms: None };
-        let mut p = Pipeline { model: "m".into(), epoch: 2, n_ctx: 8, n_layer: 4, act_dtype: ActDType::F16, stages: vec![st("c"), st("a"), st("b")], first_failure: None, failure_is_cause: false, tokenizer: None, local_stats: None, tokenizer_note: None, head: None, local: None, local_exec: None, rings: Vec::new(), model_id: None, spec: None, request_settings: false, group: 2, speed_hint: 0.0, stages_stopped: false, local_path: None, request: None, blamed: None, note: None, retried: false };
+        let mut p = Pipeline { model: "m".into(), epoch: 2, n_ctx: 8, n_layer: 4, act_dtype: ActDType::F16, stages: vec![st("c"), st("a"), st("b")], first_failure: None, failure_is_cause: false, tokenizer: None, local_stats: None, tokenizer_note: None, head: None, local: None, local_exec: None, rings: Vec::new(), model_id: None, spec: None, request_settings: false, group: 2, speed_hint: 0.0, stages_stopped: false, local_path: None, request: None, blamed: None, note: None, retried: false, draft_model: None, drafting: false };
         p.mark_failed(2, 0, None, "ring broken: tail link closed".into(), false);
         p.mark_failed(2, 1, Some(&id("a")), "upstream link closed".into(), false);
         assert_eq!(p.failure().as_deref(), Some("stage 0 (c): ring broken: tail link closed"), "only knock-on effects so far: the first");

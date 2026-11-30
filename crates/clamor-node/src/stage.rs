@@ -129,6 +129,9 @@ pub struct Assignment {
     pub device: Option<String>,
     /// This device's policy (RAM and CPU shares). Not sent: each node knows its own.
     pub policy: clamor_proto::Policy,
+    /// Speculative decoding (the coordinator's head stage only): a small model of the same
+    /// family that guesses words ahead, loaded next to this stage.
+    pub draft: Option<std::path::PathBuf>,
 }
 
 pub struct Started {
@@ -142,6 +145,8 @@ pub struct Started {
     pub load_ms: u64,
     /// The file its layers were loaded from (kept when the device clears its stored parts).
     pub path: std::path::PathBuf,
+    /// Its head guesses words with a draft model (speculative decoding).
+    pub drafting: bool,
     /// Whether its ring links are up, and why the last try to reach the next stage failed.
     pub stats: std::sync::Arc<clamor_transport::stage::StageStats>,
 }
@@ -255,6 +260,8 @@ pub async fn start(cfg: &EngineConfig, a: &Assignment, progress: impl FnMut(u64,
     let low = a.policy.low_priority;
     opts.stage.low_priority = low;
     let (need, policy) = (a.need_bytes, a.policy.clone());
+    let draft_device = gpu.as_ref().map(|g| g.0);
+    let draft_threads = opts.stage.n_threads;
     let exec = ComputeThread::spawn(low, move || -> Result<GgmlExecutor> {
         // On the plan's GPU when it has room; if loading there fails (a driver that cannot run
         // one of the model's operations, say), on the CPU instead of failing the model.
@@ -313,9 +320,42 @@ pub async fn start(cfg: &EngineConfig, a: &Assignment, progress: impl FnMut(u64,
         stall_timeout: clamor_transport::stage::DEFAULT_STALL_TIMEOUT,
         tls: link_tls(cfg, a)?,
     };
-    let h = run_stage(stage_cfg, listener, exec.clone());
-    Ok(Started { head: h.head, exec, abort: h.task.abort_handle(), task: h.task, load_ms, stats: h.stats, path: loaded_from })
+    // The head's guesser, when the coordinator chose one: on the same device as this stage.
+    let draft = match a.draft.clone().filter(|_| a.stage_index == 0) {
+        Some(path) => {
+            let (cfgd, n_ctx) = (cfg.clone(), a.n_ctx);
+            let loaded = tokio::task::spawn_blocking(move || -> Result<clamor_engine_ggml::ModelDrafter> {
+                let p = path.display().to_string();
+                let n_layer = clamor_engine_ggml::LlamaHparams::from_gguf(&clamor_engine_ggml::GgufFile::open(&p).map_err(|e| anyhow!("{e}"))?).map_err(|e| anyhow!("{e}"))?.n_layer;
+                let device = match draft_device {
+                    Some(i) => i,
+                    None => cfgd.device_index()?,
+                };
+                let o = ExecutorOptions { stage: StageOptions { device, n_ctx, n_threads: draft_threads, embed: Some(true), kv_type: clamor_engine_ggml::KvType::F16, ..Default::default() }, wire: DType::F16, sampling: Sampling::default(), eos: None };
+                Ok(clamor_engine_ggml::ModelDrafter::new(GgmlExecutor::load(&p, 0..n_layer, o)?))
+            })
+            .await;
+            match loaded {
+                Ok(Ok(d)) => Some(clamor_transport::stage::DraftConfig { drafter: Box::new(d), guesses: DRAFT_GUESSES, n_ctx: a.n_ctx }),
+                Ok(Err(e)) => {
+                    println!("no draft model: {e:#}");
+                    None
+                }
+                Err(e) => {
+                    println!("no draft model: {e}");
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    let drafting = draft.is_some();
+    let h = clamor_transport::stage::run_stage_with(stage_cfg, listener, exec.clone(), draft);
+    Ok(Started { head: h.head, exec, abort: h.task.abort_handle(), task: h.task, load_ms, stats: h.stats, path: loaded_from, drafting })
 }
+
+/// Words a draft model guesses per trip round the ring.
+pub const DRAFT_GUESSES: usize = 4;
 
 /// How long a private chat's ring waits for its devices to reach each other (the asker's device
 /// may be downloading its two ends of the model; there is no coordinator watchdog for it).
@@ -364,6 +404,7 @@ enum Job {
     Part { request: u64, pos: u32, acts: Acts, layers: std::ops::Range<u32>, reply: std::sync::mpsc::SyncSender<Result<Acts>> },
     Release(u64),
     Params(u64, Vec<u8>),
+    Verify { request: u64, pos: u32, input: OwnedInput, guesses: Vec<u32>, reply: std::sync::mpsc::SyncSender<Result<Vec<(u32, bool)>>> },
 }
 
 /// An engine that can also run part of its layers for another ring.
@@ -418,6 +459,13 @@ impl ComputeThread {
                         }
                         Job::Release(r) => exec.release(r),
                         Job::Params(r, p) => exec.set_params(r, &p),
+                        Job::Verify { request, pos, input, guesses, reply } => {
+                            let input = match &input {
+                                OwnedInput::Tokens(t) => StageInput::Tokens(t),
+                                OwnedInput::Acts(a) => StageInput::Acts(a.clone()),
+                            };
+                            let _ = reply.send(exec.forward_verify(request, pos, input, &guesses));
+                        }
                     }
                 }
             })?;
@@ -442,6 +490,15 @@ impl StageExecutor for ComputeThread {
     }
     fn set_params(&mut self, request: u64, params: &[u8]) {
         let _ = self.jobs.send(Job::Params(request, params.to_vec()));
+    }
+    fn forward_verify(&mut self, request: u64, pos: u32, input: StageInput<'_>, guesses: &[u32]) -> Result<Vec<(u32, bool)>> {
+        let input = match input {
+            StageInput::Tokens(t) => OwnedInput::Tokens(t.to_vec()),
+            StageInput::Acts(a) => OwnedInput::Acts(a),
+        };
+        let (reply, answer) = std::sync::mpsc::sync_channel(1);
+        self.jobs.send(Job::Verify { request, pos, input, guesses: guesses.to_vec(), reply }).map_err(|_| anyhow!("the compute thread has stopped"))?;
+        answer.recv().map_err(|_| anyhow!("the compute thread has stopped"))?
     }
 }
 

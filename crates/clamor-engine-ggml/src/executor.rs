@@ -160,6 +160,40 @@ impl GgmlExecutor {
         Ok(h)
     }
 
+    /// The tail's half of speculative decoding. `input` is the last token's activations and then
+    /// the draft model's guesses (`drafts`, one fewer than the batch); this model picks its own
+    /// token at each position in turn, keeping going while it picks what the draft guessed, and
+    /// stops at the first difference (or an end token). Returns the tokens it picked: the guesses
+    /// it agreed with, then its own. Each pick uses this request's sampling, penalties and random
+    /// numbers exactly as one-at-a-time decoding would, so the reply is the same either way; and
+    /// a following batch at an earlier position rewinds the caches past the guesses it dropped.
+    pub fn forward_verify(&mut self, request: u64, pos: u32, input: StageInput<'_>, drafts: &[u32]) -> Result<Vec<(u32, bool)>> {
+        let res = match input {
+            StageInput::Tokens(t) => self.stage.forward_logits(request, pos, LlamaInput::Tokens(t), Logits::All),
+            StageInput::Acts(a) => {
+                let h = self.decode(&a)?;
+                self.stage.forward_logits(request, pos, LlamaInput::Hidden(&h), Logits::All)
+            }
+        };
+        self.update_live();
+        let LlamaOutput::Logits(l) = res.map_err(|e| anyhow!(e))? else { bail!("only the last stage checks a draft's guesses") };
+        let vocab = self.stage.hparams().n_vocab as usize;
+        let n = l.len() / vocab;
+        if n != drafts.len() + 1 {
+            bail!("a batch of {n} for {} guesses", drafts.len());
+        }
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let id = self.sample(request, &l[i * vocab..(i + 1) * vocab]);
+            let eos = self.eos.contains(&id);
+            out.push((id, eos));
+            if eos || drafts.get(i).is_some_and(|d| *d != id) {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     fn sample(&mut self, request: u64, logits: &[f32]) -> u32 {
         let s = self.per_request.get(&request).copied().unwrap_or(self.sampling);
         let id = self.pick(request, logits, s);

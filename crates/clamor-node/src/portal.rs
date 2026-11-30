@@ -84,6 +84,7 @@ pub async fn serve(bind: String, tls_bind: String, shared: Shared) -> anyhow::Re
         .route("/api/chats/{id}/messages", post(send_chat))
         .route("/api/chats/{id}/stop", post(stop_chat))
         .route("/api/chats/{id}/topic", post(new_topic))
+        .route("/api/chats/{id}/model", post(set_chat_model))
         .route("/api/chats/group/clear", post(clear_group))
         .route("/api/me/prefs", post(set_prefs))
         .route("/api/update/check", post(update_check))
@@ -929,8 +930,17 @@ fn loading_message(sw: &crate::coordinator::Swarm, p: &crate::pipeline::Pipeline
 }
 
 pub(crate) fn ready_pipeline(shared: &Shared) -> Result<(HeadHandle, u32, u32, Option<Arc<Tokenizer>>), (StatusCode, String)> {
+    ready_pipeline_for(shared, None)
+}
+
+/// `ready_pipeline` for the model `want` names (a chat's choice, an app's "model"); the first
+/// running model when it names none that runs.
+pub(crate) fn ready_pipeline_for(shared: &Shared, want: Option<&str>) -> Result<(HeadHandle, u32, u32, Option<Arc<Tokenizer>>), (StatusCode, String)> {
     let sw = shared.lock().unwrap();
-    let p = sw.pipeline().ok_or((StatusCode::SERVICE_UNAVAILABLE, "no pipeline: POST /api/pipeline first".to_string()))?;
+    let p = want
+        .and_then(|w| sw.model_named(w))
+        .or_else(|| sw.pipeline())
+        .ok_or((StatusCode::SERVICE_UNAVAILABLE, "no pipeline: POST /api/pipeline first".to_string()))?;
     // The copy of the model that will answer soonest (the model itself when it has no copies).
     if let Some(c) = crate::copies::pick(&sw, p.group) {
         return Ok((c.head.clone().unwrap(), c.epoch, c.n_ctx, c.tokenizer.clone()));
@@ -1003,6 +1013,7 @@ async fn me(State(shared): State<Shared>, Extension(caller): Extension<Caller>) 
     let reply_style = sw.auth.profile.person(&caller.person).and_then(|p| p.reply_style.clone()).unwrap_or_else(|| "stream".into());
     Json(json!({ "id": caller.person, "name": caller.name, "role": caller.role, "how": caller.how, "device": caller.device, "has_pin": has_pin, "pending_signins": pending, "swarm": sw.name, "reply_style": reply_style, "online": sw.auth.profile.person(&caller.person).is_some_and(|p| p.online),
         "mcp": sw.auth.profile.person(&caller.person).map(|p| p.mcp.clone()).unwrap_or_default(),
+        "last_model": sw.auth.profile.person(&caller.person).and_then(|p| p.last_model.clone()),
         "answer_style": sw.auth.profile.person(&caller.person).and_then(|p| p.answer_style.clone()).unwrap_or_else(|| "balanced".into()),
         "thinking": sw.auth.profile.person(&caller.person).and_then(|p| p.thinking).unwrap_or(true),
         // Where tools on the network reach the OpenAI-compatible API (with an API key).
@@ -1389,7 +1400,11 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
     };
     let (tx, rx) = tokio::sync::watch::channel(Progress::default());
     let stop = Arc::new(tokio::sync::Notify::new());
-    let setup = ready_pipeline(&shared).map_err(|(_, e)| e).and_then(|(head, _, n_ctx, tok)| {
+    // The conversation's model, else the one this person used last, else the first running.
+    let want = conv.model.clone().or_else(|| shared.lock().unwrap().auth.profile.person(&caller.person).and_then(|p| p.last_model.clone()));
+    let mut chosen_epoch = 0;
+    let setup = ready_pipeline_for(&shared, want.as_deref()).map_err(|(_, e)| e).and_then(|(head, epoch, n_ctx, tok)| {
+        chosen_epoch = epoch;
         let tok = tok.ok_or_else(|| "this model's tokenizer is not supported yet".to_string())?;
         let prompt = chat_prompt_opts(&tok, &conv, n_ctx, thinking_for(&shared, &caller.person, &tok))?;
         Ok((head, tok, n_ctx, prompt))
@@ -1405,9 +1420,9 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
             // device in the ring takes a request's own settings).
             let thinking = thinking_for(&shared, &caller.person, &tok);
             let sampling = {
-                let sw = shared.lock().unwrap();
+                let mut sw = shared.lock().unwrap();
                 let style = sw.auth.profile.person(&caller.person).and_then(|p| p.answer_style.clone()).unwrap_or_else(|| "balanced".into());
-                sw.pipeline().filter(|p| p.request_settings).map(|p| chat_sampling(&p.model, &style, thinking != Some(false)))
+                sw.pipeline_at(chosen_epoch).filter(|p| p.request_settings).map(|p| chat_sampling(&p.model, &style, thinking != Some(false)))
             };
             let approval: crate::generate::Approval = Default::default();
             let (online, servers, manager) = {
@@ -1449,6 +1464,23 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
         }
     }
     Ok(progress_body(rx))
+}
+
+/// Choose the model a conversation talks to (`{"model": "Qwen3-4B..."}`, or null for the default):
+/// anyone who can open it. It is also this person's choice for new chats.
+async fn set_chat_model(State(shared): State<Shared>, Extension(caller): Extension<Caller>, Path(id): Path<String>, Json(req): Json<Value>) -> ApiResult {
+    let mut sw = shared.lock().unwrap();
+    open_chat(&sw, &id, &caller)?;
+    let model = match req["model"].as_str() {
+        Some(name) => Some(sw.model_named(name).map(|p| p.model.clone()).ok_or((StatusCode::NOT_FOUND, format!("no running model called {name}")))?),
+        None => None,
+    };
+    sw.chats.set_model(&id, model.clone());
+    if let Some(p) = sw.auth.profile.people.iter_mut().find(|p| p.id == caller.person) {
+        p.last_model = model.clone();
+    }
+    sw.auth.save();
+    Ok(Json(json!({ "ok": true, "model": model })))
 }
 
 /// Start a new topic: a line in the conversation after which the model starts fresh. Anyone who
@@ -1779,6 +1811,14 @@ async fn overview(State(shared): State<Shared>, Extension(caller): Extension<Cal
         "health": { "status": status, "online": up, "total": total, "paused": paused },
         "people": { "here": here, "total": sw.auth.profile.people.len() },
         "model": model,
+        // Every running model, for the chat's model picker (copies counted, not listed).
+        "models": sw.models().iter().map(|p| json!({
+            "name": p.model,
+            "epoch": p.epoch,
+            "state": if p.failure().is_some() { "failed" } else if p.ready() { "ready" } else { "loading" },
+            "devices": p.stages.iter().filter(|s| s.layer_end > s.layer_start).map(|s| s.node.0.clone()).collect::<Vec<_>>(),
+            "copies": sw.pipelines.iter().filter(|c| c.group == p.group && c.epoch != p.epoch && c.ready()).count(),
+        })).collect::<Vec<_>>(),
         "speeds": sw.speeds.iter().map(|(_, s)| s).collect::<Vec<_>>(),
         "memory": { "pooled_bytes": pooled },
         "mine": mine,

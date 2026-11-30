@@ -84,6 +84,14 @@ pub struct Accelerator {
     pub unified: bool,
 }
 
+/// A stage's recent time per word.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StageTime {
+    pub epoch: u32,
+    pub stage_index: u32,
+    pub ms: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PowerState {
     pub on_battery: bool,
@@ -439,6 +447,9 @@ pub enum Message {
         /// A GPU that crashed Clamor while loading a model: plan this node on its CPU.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gpu_failed: Option<String>,
+        /// How long its stages take per word lately (for "where the time goes").
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        stage_ms: Vec<StageTime>,
     },
     Ping {
         seq: u64,

@@ -41,6 +41,9 @@ pub struct PipeStage {
     /// The GPU it runs on (engine device name); None: the CPU.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+    /// Its recent time per word (reported by its device).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ms: Option<f32>,
 }
 
 #[derive(Serialize)]
@@ -676,7 +679,7 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
             tokenizer,
             tokenizer_note,
             local_stats: None,
-            stages: layout.iter().enumerate().map(|(i, (node, a, b))| PipeStage { node: node.clone(), layer_start: *a, layer_end: *b, addr: addr(i), status: StageStatus::Loading, need_bytes: needs[i].unwrap_or(0), device: devices.get(node).cloned() }).collect(),
+            stages: layout.iter().enumerate().map(|(i, (node, a, b))| PipeStage { node: node.clone(), layer_start: *a, layer_end: *b, addr: addr(i), status: StageStatus::Loading, need_bytes: needs[i].unwrap_or(0), device: devices.get(node).cloned(), ms: None }).collect(),
             head: None,
             local: None,
             local_exec: None,
@@ -959,7 +962,7 @@ mod tests {
     /// could arrive before the coordinator saw b's control connection drop.
     #[test]
     fn failure_blames_the_cause_not_the_knock_on_effects() {
-        let st = |n: &str| PipeStage { node: id(n), layer_start: 0, layer_end: 0, addr: String::new(), status: StageStatus::Loading, need_bytes: 0, device: None };
+        let st = |n: &str| PipeStage { node: id(n), layer_start: 0, layer_end: 0, addr: String::new(), status: StageStatus::Loading, need_bytes: 0, device: None, ms: None };
         let mut p = Pipeline { model: "m".into(), epoch: 2, n_ctx: 8, n_layer: 4, act_dtype: ActDType::F16, stages: vec![st("c"), st("a"), st("b")], first_failure: None, failure_is_cause: false, tokenizer: None, local_stats: None, tokenizer_note: None, head: None, local: None, local_exec: None, rings: Vec::new(), model_id: None, spec: None, request_settings: false, group: 2, speed_hint: 0.0, stages_stopped: false, local_path: None, request: None, blamed: None, note: None, retried: false };
         p.mark_failed(2, 0, None, "ring broken: tail link closed".into(), false);
         p.mark_failed(2, 1, Some(&id("a")), "upstream link closed".into(), false);

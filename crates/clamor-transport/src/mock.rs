@@ -250,6 +250,22 @@ mod tests {
         ring.stop();
     }
 
+    /// Where the time goes: each stage times its part of a word, and the head the whole trip
+    /// round the ring, which takes at least the stages' parts (each mock layer takes 1 ms).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn a_ring_times_each_word() {
+        let ring = spawn_mock_ring(&[0, 4, 12, 16], 16, Duration::from_millis(1), VOCAB, 4, 1).await;
+        assert!(ring.stages.iter().all(|s| s.stats.decode_ms().is_none()), "nothing yet");
+        let (_, rx) = ring.head().submit(vec![1, 2, 3], 12);
+        collect(rx).await;
+        let parts: Vec<f32> = ring.stages.iter().map(|s| s.stats.decode_ms().expect("timed")).collect();
+        // 4, 8 and 4 layers of 1 ms each.
+        assert!(parts[1] > parts[0] && parts[1] > parts[2], "{parts:?}");
+        let round = ring.stages[0].stats.round_ms().expect("the trip is timed");
+        assert!(round >= parts.iter().sum::<f32>() * 0.9, "the trip ({round} ms) includes every part {parts:?}");
+        ring.stop();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     async fn many_concurrent_requests_stay_independent() {
         let ring = spawn_mock_ring(&[0, 8, 16, 24, 32], 32, Duration::ZERO, VOCAB, 4, 1).await;

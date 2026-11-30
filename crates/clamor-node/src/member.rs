@@ -16,7 +16,7 @@ use tokio::time::{interval, sleep, timeout};
 
 /// Progress of this node's pipeline stage, reported back into the session loop.
 enum StageEvent {
-    Loaded { model: String, epoch: u32, stage_index: u32, load_ms: u64, abort: AbortHandle, exec: stage::ComputeThread, path: std::path::PathBuf },
+    Loaded { model: String, epoch: u32, stage_index: u32, load_ms: u64, abort: AbortHandle, exec: stage::ComputeThread, path: std::path::PathBuf, stats: std::sync::Arc<clamor_transport::stage::StageStats> },
     /// Its ring links are up.
     Linked { model: String, epoch: u32, stage_index: u32, load_ms: u64 },
     Failed { model: String, epoch: u32, stage_index: u32, error: String, stopped: bool },
@@ -36,6 +36,8 @@ struct Slot {
     rings: std::collections::HashMap<u32, AbortHandle>,
     /// The file the running stage loaded (not deleted when the stored parts are cleared).
     path: Option<std::path::PathBuf>,
+    /// Its stage index and timings (time per word, for the coordinator).
+    timing: Option<(u32, std::sync::Arc<clamor_transport::stage::StageStats>)>,
 }
 /// Tell the phone app what this device is doing (CLAMOR_BUSY_FILE, set by the Android app):
 /// "<starting 0/1> <running 0/1>", over every model it helps with. It keeps Wi-Fi at full speed
@@ -73,7 +75,7 @@ fn spawn_stage(engine: EngineConfig, a: Assignment, tx: UnboundedSender<StageEve
         };
         match stage::start(&engine, &a, progress).await {
             Ok(s) => {
-                let _ = tx.send(StageEvent::Loaded { model: model.clone(), epoch, stage_index, load_ms: s.load_ms, abort: s.abort.clone(), exec: s.exec.clone(), path: s.path.clone() });
+                let _ = tx.send(StageEvent::Loaded { model: model.clone(), epoch, stage_index, load_ms: s.load_ms, abort: s.abort.clone(), exec: s.exec.clone(), path: s.path.clone(), stats: s.stats.clone() });
                 let (ltx, stats, load_ms) = (tx.clone(), s.stats.clone(), s.load_ms);
                 let lmodel = model.clone();
                 let linked = tokio::spawn(async move {
@@ -352,13 +354,14 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
                         write_msg(&mut wr, &Message::ShardProgress { epoch, stage_index, done_bytes: done, total_bytes: total }).await?;
                     }
                 }
-                StageEvent::Loaded { model, epoch, stage_index, load_ms, abort, exec, path } => {
+                StageEvent::Loaded { model, epoch, stage_index, load_ms, abort, exec, path, stats } => {
                     if let Some(slot) = slots.get_mut(&epoch) {
                         println!("stage {stage_index} of {model} ready (epoch {epoch}, loaded in {load_ms} ms)");
                         slot.loading = None;
                         slot.running = Some(abort);
                         slot.exec = Some(exec);
                         slot.path = Some(path);
+                        slot.timing = Some((stage_index, stats));
                         tell_device(&slots);
                         write_msg(&mut wr, &Message::ShardReady { model, epoch, stage_index, load_ms, linked: false }).await?;
                     } else {
@@ -406,7 +409,7 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
                         continue;
                     }
                 }
-                write_msg(&mut wr, &Message::Heartbeat { cpu_load: cpu, ram_available_bytes: ram, power, running_tasks: 0, update_available, paused: now, note: settings_note.clone(), cache_bytes, gpu_failed: crate::stage::crashed_gpu(&engine.cache_dir) }).await?;
+                write_msg(&mut wr, &Message::Heartbeat { cpu_load: cpu, ram_available_bytes: ram, power, running_tasks: 0, update_available, paused: now, note: settings_note.clone(), cache_bytes, gpu_failed: crate::stage::crashed_gpu(&engine.cache_dir), stage_ms: slots.iter().filter_map(|(e, s)| { let (i, st) = s.timing.as_ref()?; Some(StageTime { epoch: *e, stage_index: *i, ms: st.decode_ms()? }) }).collect() }).await?;
             }
             Some(m) = ctl_rx.recv() => {
                 write_msg(&mut wr, &m).await?;

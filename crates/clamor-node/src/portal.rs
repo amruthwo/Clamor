@@ -615,6 +615,15 @@ async fn swarm_map(State(shared): State<Shared>) -> Json<Value> {
             "name": p.model, "n_layer": p.n_layer, "ready": p.ready(), "failure": p.failure(),
             "stages": p.stages.iter().map(|s| json!({ "node": s.node, "layers": [s.layer_start, s.layer_end], "status": s.status, "need_bytes": s.need_bytes, "device": s.device })).collect::<Vec<_>>(),
             "busy": p.head.as_ref().map(|h| h.active()).unwrap_or(0),
+            // Where the time goes, per word lately: each device's part, and the whole trip round
+            // the ring (the rest of it is the network).
+            "timing": json!({
+                "round_ms": p.local_stats.as_ref().and_then(|s| s.round_ms()),
+                "stages": p.stages.iter().enumerate().map(|(i, s)| json!({
+                    "node": s.node,
+                    "ms": if i == 0 { p.local_stats.as_ref().and_then(|st| st.decode_ms()) } else { s.ms },
+                })).collect::<Vec<_>>(),
+            }),
             // Devices running a whole copy of it (they answer requests too).
             "copies": sw.pipelines.iter().filter(|c| c.group == p.group && c.epoch != p.epoch).flat_map(|c| {
                 let busy = c.head.as_ref().map(|h| h.active()).unwrap_or(0);

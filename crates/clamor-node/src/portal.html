@@ -858,6 +858,15 @@ function renderMap() {
   const head = m ? `<div class="row" style="gap:8px"><b>${esc(modelName(m.name))}</b><span class="muted body-s">${plural(m.n_layer, 'layer')}${m.stages.filter(s => s.layers[1] > s.layers[0]).length > 1 ? ', split across ' + plural(m.stages.filter(s => s.layers[1] > s.layers[0]).length, 'device') : ''}${copies.length ? ' · ' + plural(copies.length, 'copy', 'copies') + ' on ' + copies.map(c => dn(c.node)).join(', ') : ''}</span></div>
     <div class="layerbar" title="Which device runs which layers">${m.stages.filter(s => s.layers[1] > s.layers[0]).map(s => `<i title="${esc(dn(s.node))}: layers ${s.layers[0]}–${s.layers[1] - 1}" style="flex:${s.layers[1] - s.layers[0]};background:${colorOf(s.node)}"></i>`).join('')}</div>`
     : `<p class="muted body-s" style="margin:0 0 12px">No model is running. Each device's files are below.</p>`;
+  // Where the time goes: each device's part of a word, the network the rest.
+  const tm = m?.timing, parts = (tm?.stages || []).filter(s => s.ms != null && s.ms >= 0.5);
+  const timing = tm && tm.round_ms && parts.length ? (() => {
+    const busy = parts.reduce((a, s) => a + s.ms, 0), net = Math.max(0, tm.round_ms - busy);
+    const seg = (label, ms, color) => `<i title="${esc(label)}: ${ms.toFixed(0)} ms" style="flex:${ms.toFixed(2)};background:${color}"></i>`;
+    return `<div class="section-title" style="margin:16px 0 4px">Where the time goes</div>
+      <div class="body-s muted" style="margin-bottom:6px">${tm.round_ms.toFixed(0)} ms per word lately (about ${(1000 / tm.round_ms).toFixed(1)} tok/s): ${parts.map(s => `${esc(dn(s.node))} ${s.ms.toFixed(0)} ms`).join(' · ')}${net >= 1 ? ` · network ${net.toFixed(0)} ms` : ''}</div>
+      <div class="layerbar" title="Each device's part of a word, and the network">${parts.map(s => seg(dn(s.node), s.ms, colorOf(s.node))).join('')}${net >= 1 ? seg('Network', net, 'var(--outline-variant)') : ''}</div>`;
+  })() : '';
   const tiles = order.map(d => {
     const s = stageOf(d.id), c = copyOf(d.id), n = s ? s.layers[1] - s.layers[0] : 0, t = inbound(d.id);
     const share = m && n ? n / m.n_layer : c ? 1 : 0;
@@ -874,7 +883,7 @@ function renderMap() {
     return `<div class="transfer"><div class="row" style="gap:8px">${ic(t.kind === 'download' ? 'download' : 'swap_horiz', 's18')}<span style="flex:1;min-width:0">${esc(what(t))}</span><span class="body-s muted">${t.total ? Math.round(f * 100) + '%' : ''}</span></div>
       <div class="meter"><i style="width:${(f * 100).toFixed(1)}%"></i></div><span class="body-s muted">${gib(t.done)} of ${t.total ? gib(t.total) : '?'} GB${t.state === 'verifying' ? ' · checking' : t.bytes_per_s ? ' · ' + speedText(t.bytes_per_s, t.secs_left) : ''}</span></div>`;
   }).join('')}` : '';
-  $('swarm-map').innerHTML = head + `<div class="map-grid">${tiles}</div>` + transfers + `<p class="body-s muted" style="margin:12px 0 0">Tap a device to see what the swarm would lose without it.${devs.some(d => d.models.some(f => f.only_copy)) ? ' Highlighted files exist on that device only.' : ''}</p>`;
+  $('swarm-map').innerHTML = head + timing + `<div class="map-grid">${tiles}</div>` + transfers + `<p class="body-s muted" style="margin:12px 0 0">Tap a device to see what the swarm would lose without it.${devs.some(d => d.models.some(f => f.only_copy)) ? ' Highlighted files exist on that device only.' : ''}</p>`;
 }
 // What the swarm would lose without a device.
 window.impactSheet = async id => {

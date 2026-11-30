@@ -95,9 +95,29 @@ pub struct StageStats {
     pub linked_notify: tokio::sync::Notify,
     /// Why the last try to reach the downstream stage failed (while it is not linked yet).
     pub link_error: std::sync::Mutex<Option<String>>,
+    /// Recent time to compute one word (a one-token step), averaged (ns).
+    pub decode_ns: AtomicU64,
+    /// At the head: recent time for one word to go round the ring, sent to token back (ns).
+    pub round_ns: AtomicU64,
+}
+
+/// A moving average: each new sample counts 1/8.
+fn average_in(cell: &AtomicU64, sample: u64) {
+    let old = cell.load(Relaxed);
+    cell.store(if old == 0 { sample } else { (old * 7 + sample) / 8 }, Relaxed);
 }
 
 impl StageStats {
+    /// Recent milliseconds this stage spends on one word (None before it has made one).
+    pub fn decode_ms(&self) -> Option<f32> {
+        Some(self.decode_ns.load(Relaxed)).filter(|n| *n > 0).map(|n| n as f32 / 1e6)
+    }
+
+    /// At the head: recent milliseconds for one word to go round the ring.
+    pub fn round_ms(&self) -> Option<f32> {
+        Some(self.round_ns.load(Relaxed)).filter(|n| *n > 0).map(|n| n as f32 / 1e6)
+    }
+
     pub fn is_linked(&self) -> bool {
         self.linked.load(Relaxed)
     }
@@ -258,6 +278,8 @@ struct ReqState {
     out: mpsc::UnboundedSender<Event>,
     /// Last time this request moved forward (sent on, or a token back).
     progress: Instant,
+    /// When its latest one-word step left the head (to time the trip round the ring).
+    step_sent: Option<Instant>,
     _busy: Busy,
 }
 
@@ -293,14 +315,20 @@ impl<E: StageExecutor> Head<E> {
     /// head's loop hears commands between tokens. Running them all here kept Stop (and other
     /// requests) waiting until the whole reply was written.
     async fn forward(&mut self, req: u64, pos: u32, tokens: Vec<u32>) -> Result<()> {
+        let one_word = tokens.len() == 1;
         if let Some(st) = self.reqs.get_mut(&req) {
             st.progress = Instant::now();
+            st.step_sent = one_word.then(Instant::now);
         }
         let mut next = Some((pos, tokens));
         if let Some((pos, toks)) = next.take() {
             let t0 = Instant::now();
             let res = tokio::task::block_in_place(|| self.exec.forward(req, pos, StageInput::Tokens(&toks)));
-            self.stats.compute_ns.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+            let took = t0.elapsed().as_nanos() as u64;
+            self.stats.compute_ns.fetch_add(took, Relaxed);
+            if one_word {
+                average_in(&self.stats.decode_ns, took);
+            }
             // An engine error fails this request only; the ring keeps serving the others.
             let out = match res {
                 Ok(o) => o,
@@ -331,6 +359,9 @@ impl<E: StageExecutor> Head<E> {
     /// Record a generated token; returns the next decode step if the request continues.
     fn on_token(&mut self, req: u64, pos: u32, id: u32, eos: bool) -> Option<(u32, Vec<u32>)> {
         let st = self.reqs.get_mut(&req)?; // cancelled or finished: ignore late tokens
+        if let Some(t) = st.step_sent.take() {
+            average_in(&self.stats.round_ns, t.elapsed().as_nanos() as u64);
+        }
         st.generated += 1;
         st.progress = Instant::now();
         let _ = st.out.send(Event::Token { id, pos });
@@ -372,7 +403,7 @@ impl<E: StageExecutor> Head<E> {
     async fn drain_pending(&mut self) -> Result<()> {
         while self.reqs.len() < self.max_active {
             let Some(p) = self.pending.pop_front() else { break };
-            self.reqs.insert(p.req, ReqState { generated: 0, max_new: p.max_new, out: p.out, progress: Instant::now(), _busy: p.busy });
+            self.reqs.insert(p.req, ReqState { generated: 0, max_new: p.max_new, out: p.out, progress: Instant::now(), step_sent: None, _busy: p.busy });
             // Settings first: this stage keeps them (it may be the tail too), and they go down
             // the ring ahead of the request's first data (frames on a link stay in order).
             if let Some(params) = p.params {
@@ -509,7 +540,11 @@ async fn worker_loop<E: StageExecutor>(cfg: StageConfig, mut exec: E, role: Role
                 let acts = f.into_acts();
                 let t0 = Instant::now();
                 let res = tokio::task::block_in_place(|| exec.forward(req, pos, StageInput::Acts(acts)));
-                stats.compute_ns.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+                let took = t0.elapsed().as_nanos() as u64;
+                stats.compute_ns.fetch_add(took, Relaxed);
+                if n_tokens == 1 {
+                    average_in(&stats.decode_ns, took);
+                }
                 let frame = match res {
                     Ok(StageOutput::Acts(a)) => Frame::acts(cfg.epoch, req, pos, &a),
                     Ok(StageOutput::Token { id, eos }) => Frame::token(cfg.epoch, req, pos + n_tokens, id, eos),

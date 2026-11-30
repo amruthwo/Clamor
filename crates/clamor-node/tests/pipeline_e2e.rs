@@ -278,6 +278,13 @@ fn coordinator_and_two_members_generate_through_the_api() {
     // What the person's answer settings can do with the running model (the Models tab card): the
     // test model has no chat template, so no thinking switch, no tools; every device takes settings.
     assert_eq!((o["model"]["can_skip_thinking"].as_bool(), o["model"]["thinks"].as_bool(), o["model"]["uses_tools"].as_bool(), o["model"]["request_settings"].as_bool()), (Some(false), Some(false), Some(false), Some(true)), "{o}");
+    // Where the time goes: the trip round the ring per word, and each member's part (reported
+    // in its heartbeats).
+    wait_for("the members' times per word", Duration::from_secs(30), &all, || {
+        let (_, map) = http(portal, "GET", "/api/swarm/map", None);
+        let t = &map["model"]["timing"];
+        t["round_ms"].as_f64().is_some_and(|r| r > 0.0) && t["stages"].as_array().is_some_and(|s| s.iter().filter(|s| s["node"] != "coord").all(|s| s["ms"].as_f64().is_some_and(|m| m > 0.0)))
+    });
     // Where things are: each device's part of the model, and what the swarm loses without one.
     let (_, map) = http(portal, "GET", "/api/swarm/map", None);
     let stages = map["model"]["stages"].as_array().unwrap();

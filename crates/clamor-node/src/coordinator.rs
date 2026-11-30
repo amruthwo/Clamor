@@ -723,8 +723,13 @@ async fn handle_conn(stream: TcpStream, addr: SocketAddr, shared: Shared) -> Res
             }
         }
         match msg {
-            Message::Heartbeat { cpu_load, ram_available_bytes, power, running_tasks, update_available, paused, note, cache_bytes, gpu_failed } => {
+            Message::Heartbeat { cpu_load, ram_available_bytes, power, running_tasks, update_available, paused, note, cache_bytes, gpu_failed, stage_ms } => {
                 let mut sw = shared.lock().unwrap();
+                for t in stage_ms {
+                    if let Some(s) = sw.pipeline_at(t.epoch).and_then(|p| p.stages.get_mut(t.stage_index as usize)).filter(|s| s.node == id) {
+                        s.ms = Some(t.ms);
+                    }
+                }
                 if let Some(e) = sw.nodes.get_mut(&id) {
                     if e.gpu_failed != gpu_failed {
                         if let Some(g) = &gpu_failed {

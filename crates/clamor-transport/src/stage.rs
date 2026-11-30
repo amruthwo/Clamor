@@ -79,6 +79,29 @@ pub trait StageExecutor: Send + 'static {
     /// A request's settings, sent by the head ahead of its first data (opaque to the ring; the
     /// tail's executor reads them: how it picks words). Stages that do not sample ignore them.
     fn set_params(&mut self, _request: u64, _params: &[u8]) {}
+    /// Speculative decoding, on the tail: run a batch (the last word, then the draft's
+    /// `guesses`) and return the words this model keeps: the guesses it agrees with, then its
+    /// own (with whether it is an end token). Stages that cannot, say so.
+    fn forward_verify(&mut self, _request: u64, _pos: u32, _input: StageInput<'_>, _guesses: &[u32]) -> Result<Vec<(u32, bool)>> {
+        bail!("this stage cannot check a draft's guesses")
+    }
+}
+
+/// Speculative decoding, at the head: a small model of the same family that guesses the next
+/// words cheaply. One trip round the ring then checks them all.
+pub trait Drafter: Send + 'static {
+    /// Up to `n` guesses for what follows `tokens` (the request's prompt and words so far).
+    fn guess(&mut self, request: u64, tokens: &[u32], n: usize) -> Vec<u32>;
+    /// Forget a finished request.
+    fn release(&mut self, request: u64);
+}
+
+/// A drafter for the head, and how many words it guesses per trip.
+pub struct DraftConfig {
+    pub drafter: Box<dyn Drafter>,
+    pub guesses: usize,
+    /// The context size: no batch may reach past it.
+    pub n_ctx: u32,
 }
 
 #[derive(Default)]
@@ -99,6 +122,9 @@ pub struct StageStats {
     pub decode_ns: AtomicU64,
     /// At the head: recent time for one word to go round the ring, sent to token back (ns).
     pub round_ns: AtomicU64,
+    /// Speculative decoding, at the head: guesses sent round the ring, and how many were kept.
+    pub guessed: AtomicU64,
+    pub kept: AtomicU64,
 }
 
 /// A moving average: each new sample counts 1/8.
@@ -227,6 +253,12 @@ impl StageHandle {
 
 /// Start a stage. Returns immediately; the links come up in the background.
 pub fn run_stage<E: StageExecutor>(cfg: StageConfig, listener: TcpListener, exec: E) -> StageHandle {
+    run_stage_with(cfg, listener, exec, None)
+}
+
+/// `run_stage`, with a drafter at the head (speculative decoding; every stage of the ring must
+/// understand Draft and Tokens frames).
+pub fn run_stage_with<E: StageExecutor>(cfg: StageConfig, listener: TcpListener, exec: E, draft: Option<DraftConfig>) -> StageHandle {
     let role = role_of(cfg.stage_index, cfg.stage_count);
     let stats = Arc::new(StageStats::default());
     let (head, cmd_rx) = match role {
@@ -236,11 +268,11 @@ pub fn run_stage<E: StageExecutor>(cfg: StageConfig, listener: TcpListener, exec
         }
         _ => (None, None),
     };
-    let task = tokio::spawn(stage_main(cfg, listener, exec, role, stats.clone(), cmd_rx));
+    let task = tokio::spawn(stage_main(cfg, listener, exec, role, stats.clone(), cmd_rx, draft));
     StageHandle { role, head, stats, task }
 }
 
-async fn stage_main<E: StageExecutor>(cfg: StageConfig, listener: TcpListener, exec: E, role: Role, stats: Arc<StageStats>, cmd_rx: Option<mpsc::UnboundedReceiver<HeadCmd>>) -> Result<()> {
+async fn stage_main<E: StageExecutor>(cfg: StageConfig, listener: TcpListener, exec: E, role: Role, stats: Arc<StageStats>, cmd_rx: Option<mpsc::UnboundedReceiver<HeadCmd>>, draft: Option<DraftConfig>) -> Result<()> {
     let (up, down) = if role == Role::Solo {
         stats.set_linked();
         (None, None)
@@ -267,7 +299,7 @@ async fn stage_main<E: StageExecutor>(cfg: StageConfig, listener: TcpListener, e
         (Some(up), Some(down))
     };
     match role {
-        Role::Solo | Role::Head => head_loop(cfg, exec, up, down, cmd_rx.expect("head has a command channel"), stats).await,
+        Role::Solo | Role::Head => head_loop(cfg, exec, up, down, cmd_rx.expect("head has a command channel"), stats, draft).await,
         Role::Mid | Role::Tail => worker_loop(cfg, exec, role, up.expect("worker has upstream"), down.expect("worker has downstream"), stats).await,
     }
 }
@@ -280,6 +312,10 @@ struct ReqState {
     progress: Instant,
     /// When its latest one-word step left the head (to time the trip round the ring).
     step_sent: Option<Instant>,
+    /// Its prompt and words so far (kept only when drafting: the drafter guesses from them).
+    tokens: Vec<u32>,
+    /// Guesses in its batch going round now.
+    guessing: u32,
     _busy: Busy,
 }
 
@@ -307,6 +343,8 @@ struct Head<E> {
     /// Solo mode (one stage): the next decode steps, taken one at a time by the head's loop, so
     /// commands are heard between tokens.
     solo_next: VecDeque<(u64, u32, Vec<u32>)>,
+    /// Speculative decoding: guesses each one-word step.
+    draft: Option<DraftConfig>,
 }
 
 impl<E: StageExecutor> Head<E> {
@@ -316,10 +354,71 @@ impl<E: StageExecutor> Head<E> {
     /// requests) waiting until the whole reply was written.
     async fn forward(&mut self, req: u64, pos: u32, tokens: Vec<u32>) -> Result<()> {
         let one_word = tokens.len() == 1;
+        // Speculative decoding: the draft's guesses go round with this word.
+        let guesses = if one_word { self.guesses_for(req, pos) } else { Vec::new() };
         if let Some(st) = self.reqs.get_mut(&req) {
             st.progress = Instant::now();
             st.step_sent = one_word.then(Instant::now);
+            st.guessing = guesses.len() as u32;
         }
+        if !guesses.is_empty() {
+            let mut batch = tokens;
+            batch.extend(&guesses);
+            if self.down.is_none() {
+                // One stage: check them here.
+                let t0 = Instant::now();
+                let res = tokio::task::block_in_place(|| self.exec.forward_verify(req, pos, StageInput::Tokens(&batch), &guesses));
+                self.stats.compute_ns.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+                match res {
+                    Ok(kept) => {
+                        if let Some(next) = self.on_tokens(req, pos + 1, &kept) {
+                            self.solo_next.push_back((req, next.0, next.1));
+                        }
+                    }
+                    Err(e) => self.fail(req, format!("stage {}: {e:#}", self.cfg.stage_index)),
+                }
+                return Ok(());
+            }
+            // The guesses travel ahead of the batch (frames on a link stay in order).
+            self.down.as_ref().expect("checked").send_ctrl(Frame::draft(self.cfg.epoch, req, pos, &guesses));
+            return self.run_batch(req, pos, batch, false).await;
+        }
+        self.run_batch(req, pos, tokens, one_word).await
+    }
+
+    /// Up to the drafter's number of guesses for `req`'s next step at `pos`: never more than
+    /// the words it still may write, or than the context holds.
+    fn guesses_for(&mut self, req: u64, pos: u32) -> Vec<u32> {
+        let Some(d) = self.draft.as_mut() else { return Vec::new() };
+        let Some(st) = self.reqs.get(&req) else { return Vec::new() };
+        let left = st.max_new.saturating_sub(st.generated).saturating_sub(1) as usize;
+        let room = d.n_ctx.saturating_sub(pos + 1) as usize;
+        let n = d.guesses.min(left).min(room);
+        if n == 0 || st.tokens.is_empty() {
+            return Vec::new();
+        }
+        let tokens = &st.tokens;
+        let mut g = tokio::task::block_in_place(|| d.drafter.guess(req, tokens, n));
+        g.truncate(n);
+        g
+    }
+
+    /// Several words at once (a checked batch: the kept guesses, then the tail's own word), the
+    /// first at `pos`; returns the next step, as `on_token` does.
+    fn on_tokens(&mut self, req: u64, pos: u32, words: &[(u32, bool)]) -> Option<(u32, Vec<u32>)> {
+        if let Some(st) = self.reqs.get(&req) {
+            let guessed = st.guessing as u64;
+            self.stats.guessed.fetch_add(guessed, Relaxed);
+            self.stats.kept.fetch_add((words.len() as u64).saturating_sub(1).min(guessed), Relaxed);
+        }
+        let mut next = None;
+        for (i, (id, eos)) in words.iter().enumerate() {
+            next = Some(self.on_token(req, pos + i as u32, *id, *eos)?);
+        }
+        next
+    }
+
+    async fn run_batch(&mut self, req: u64, pos: u32, tokens: Vec<u32>, one_word: bool) -> Result<()> {
         let mut next = Some((pos, tokens));
         if let Some((pos, toks)) = next.take() {
             let t0 = Instant::now();
@@ -362,6 +461,9 @@ impl<E: StageExecutor> Head<E> {
         if let Some(t) = st.step_sent.take() {
             average_in(&self.stats.round_ns, t.elapsed().as_nanos() as u64);
         }
+        if !st.tokens.is_empty() {
+            st.tokens.push(id);
+        }
         st.generated += 1;
         st.progress = Instant::now();
         let _ = st.out.send(Event::Token { id, pos });
@@ -394,6 +496,9 @@ impl<E: StageExecutor> Head<E> {
     fn finish(&mut self, req: u64) {
         self.reqs.remove(&req);
         self.exec.release(req);
+        if let Some(d) = self.draft.as_mut() {
+            d.drafter.release(req);
+        }
         if let Some(d) = &self.down {
             d.send_ctrl(Frame::ctrl(Kind::Cancel, self.cfg.epoch, req, 0));
         }
@@ -403,7 +508,7 @@ impl<E: StageExecutor> Head<E> {
     async fn drain_pending(&mut self) -> Result<()> {
         while self.reqs.len() < self.max_active {
             let Some(p) = self.pending.pop_front() else { break };
-            self.reqs.insert(p.req, ReqState { generated: 0, max_new: p.max_new, out: p.out, progress: Instant::now(), step_sent: None, _busy: p.busy });
+            self.reqs.insert(p.req, ReqState { generated: 0, max_new: p.max_new, out: p.out, progress: Instant::now(), step_sent: None, tokens: if self.draft.is_some() { p.prompt.clone() } else { Vec::new() }, guessing: 0, _busy: p.busy });
             // Settings first: this stage keeps them (it may be the tail too), and they go down
             // the ring ahead of the request's first data (frames on a link stay in order).
             if let Some(params) = p.params {
@@ -434,9 +539,9 @@ async fn recv_opt(l: &mut Option<Link>) -> Option<Frame> {
     }
 }
 
-async fn head_loop<E: StageExecutor>(cfg: StageConfig, exec: E, mut up: Option<Link>, down: Option<Link>, mut cmd_rx: mpsc::UnboundedReceiver<HeadCmd>, stats: Arc<StageStats>) -> Result<()> {
+async fn head_loop<E: StageExecutor>(cfg: StageConfig, exec: E, mut up: Option<Link>, down: Option<Link>, mut cmd_rx: mpsc::UnboundedReceiver<HeadCmd>, stats: Arc<StageStats>, draft: Option<DraftConfig>) -> Result<()> {
     let max_active = (cfg.window as usize).max(1);
-    let mut head = Head { cfg, exec, down, reqs: HashMap::new(), pending: VecDeque::new(), max_active, stats, solo_next: VecDeque::new() };
+    let mut head = Head { cfg, exec, down, reqs: HashMap::new(), pending: VecDeque::new(), max_active, stats, solo_next: VecDeque::new(), draft };
     let mut watchdog = tokio::time::interval(Duration::from_secs(1).min(head.cfg.stall_timeout));
     let result: Result<()> = async {
         loop {
@@ -501,6 +606,15 @@ async fn head_loop<E: StageExecutor>(cfg: StageConfig, exec: E, mut up: Option<L
                             head.forward(f.header.request, pos, toks).await?;
                         }
                         head.drain_pending().await?;
+                    } else if f.header.kind == Kind::Tokens {
+                        // A checked batch: several words (the last may be an end token).
+                        let ids = f.ids();
+                        let eos = f.header.flags & FLAG_EOS != 0;
+                        let words: Vec<(u32, bool)> = ids.iter().enumerate().map(|(i, id)| (*id, eos && i + 1 == ids.len())).collect();
+                        if let Some((pos, toks)) = head.on_tokens(f.header.request, f.header.pos, &words) {
+                            head.forward(f.header.request, pos, toks).await?;
+                        }
+                        head.drain_pending().await?;
                     }
                 }
             }
@@ -516,6 +630,8 @@ async fn head_loop<E: StageExecutor>(cfg: StageConfig, exec: E, mut up: Option<L
 async fn worker_loop<E: StageExecutor>(cfg: StageConfig, mut exec: E, role: Role, mut up: Link, down: Link, stats: Arc<StageStats>) -> Result<()> {
     // Requests cancelled or failed here; late activations for them must not resurrect their KV cache.
     let mut released: HashSet<u64> = HashSet::new();
+    // Speculative decoding, at the tail: the guesses for a request's next batch.
+    let mut drafts: HashMap<u64, Vec<u32>> = HashMap::new();
     fn release<E: StageExecutor>(exec: &mut E, released: &mut HashSet<u64>, req: u64) {
         exec.release(req);
         if released.len() > 65_536 {
@@ -539,6 +655,24 @@ async fn worker_loop<E: StageExecutor>(cfg: StageConfig, mut exec: E, role: Role
                 let (pos, n_tokens) = (f.header.pos, f.header.n_tokens);
                 let acts = f.into_acts();
                 let t0 = Instant::now();
+                // A batch with guesses (the tail checks them): several words back.
+                if let Some(guesses) = drafts.remove(&req).filter(|g| g.len() + 1 == n_tokens as usize) {
+                    let res = tokio::task::block_in_place(|| exec.forward_verify(req, pos, StageInput::Acts(acts), &guesses));
+                    stats.compute_ns.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+                    let frame = match res {
+                        Ok(words) => {
+                            let ids: Vec<u32> = words.iter().map(|w| w.0).collect();
+                            Frame::tokens(cfg.epoch, req, pos + 1, &ids, words.last().is_some_and(|w| w.1))
+                        }
+                        Err(e) => {
+                            release(&mut exec, &mut released, req);
+                            Frame::failed(cfg.epoch, req, pos, &format!("stage {}: {e:#}", cfg.stage_index))
+                        }
+                    };
+                    stats.frames_out.fetch_add(1, Relaxed);
+                    down.send_data(frame).await?;
+                    continue;
+                }
                 let res = tokio::task::block_in_place(|| exec.forward(req, pos, StageInput::Acts(acts)));
                 let took = t0.elapsed().as_nanos() as u64;
                 stats.compute_ns.fetch_add(took, Relaxed);
@@ -564,9 +698,18 @@ async fn worker_loop<E: StageExecutor>(cfg: StageConfig, mut exec: E, role: Role
                 down.send_data(f).await?;
             }
             Kind::Cancel => {
+                drafts.remove(&req);
                 release(&mut exec, &mut released, req);
                 if role == Role::Mid {
                     down.send_ctrl(Frame::ctrl(Kind::Cancel, cfg.epoch, req, 0));
+                }
+            }
+            // The guesses for a request's next batch: kept by the tail, passed on by the middle.
+            Kind::Draft => {
+                if role == Role::Tail {
+                    drafts.insert(req, f.ids());
+                } else {
+                    down.send_ctrl(f);
                 }
             }
             // A request's settings: kept here (the tail uses them) and passed on.

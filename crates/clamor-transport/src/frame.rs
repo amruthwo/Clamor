@@ -34,6 +34,12 @@ pub enum Kind {
     /// A request's settings (how the tail picks words), sent ahead of its first data. Only on
     /// rings whose every stage understands it (older stages reject unknown kinds).
     Params = 7,
+    /// Speculative decoding: the draft model's guesses for the batch that follows (u32 token
+    /// ids), passed down to the tail, which checks them. Only on rings that all understand it.
+    Draft = 8,
+    /// The tail's answer to a checked batch: the guesses it kept and then its own word (u32 ids;
+    /// FLAG_EOS: the last is an end token). `pos`: the first word's position.
+    Tokens = 9,
 }
 
 impl Kind {
@@ -46,12 +52,14 @@ impl Kind {
             5 => Kind::Credit,
             6 => Kind::Close,
             7 => Kind::Params,
+            8 => Kind::Draft,
+            9 => Kind::Tokens,
             _ => return None,
         })
     }
     /// Data frames consume flow-control credit; control frames never block.
     pub fn is_data(self) -> bool {
-        matches!(self, Kind::Activations | Kind::Token)
+        matches!(self, Kind::Activations | Kind::Token | Kind::Tokens)
     }
 }
 
@@ -124,6 +132,31 @@ impl Frame {
         f.header.payload_len = payload.len() as u32;
         f.payload = payload;
         f
+    }
+
+    /// The draft model's guesses for `request`'s next batch (at `pos`).
+    pub fn draft(epoch: u32, request: u64, pos: u32, guesses: &[u32]) -> Frame {
+        let payload: Bytes = guesses.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<u8>>().into();
+        let mut f = Self::ctrl(Kind::Draft, epoch, request, 0);
+        f.header.pos = pos;
+        f.header.n_tokens = guesses.len() as u32;
+        f.header.payload_len = payload.len() as u32;
+        f.payload = payload;
+        f
+    }
+
+    /// Several words for `request` (a checked batch), the first at `pos`.
+    pub fn tokens(epoch: u32, request: u64, pos: u32, ids: &[u32], eos: bool) -> Frame {
+        let payload: Bytes = ids.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<u8>>().into();
+        Frame {
+            header: Header { epoch, request, pos, n_tokens: ids.len() as u32, flags: if eos { FLAG_EOS } else { 0 }, payload_len: payload.len() as u32, ..Self::base(Kind::Tokens) },
+            payload,
+        }
+    }
+
+    /// The u32 token ids a Draft or Tokens frame carries.
+    pub fn ids(&self) -> Vec<u32> {
+        self.payload.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
     }
 
     pub fn token(epoch: u32, request: u64, pos: u32, id: u32, eos: bool) -> Frame {

@@ -9,7 +9,7 @@
 //! Needs python3 with numpy + gguf (skips without, unless CLAMOR_REQUIRE_PY=1).
 use clamor_engine_ggml::*;
 use clamor_transport::frame::{Acts, DType};
-use clamor_transport::stage::{run_stage, DoneReason, Event, HeadHandle, StageConfig, StageExecutor, StageHandle, StageInput, StageOutput};
+use clamor_transport::stage::{DoneReason, Event, HeadHandle, StageConfig, StageExecutor, StageHandle, StageInput, StageOutput};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -126,14 +126,30 @@ impl StageExecutor for AnyExec {
             AnyExec::Part(e) => e.set_params(request, params),
         }
     }
+    fn forward_verify(&mut self, request: u64, pos: u32, input: StageInput<'_>, guesses: &[u32]) -> anyhow::Result<Vec<(u32, bool)>> {
+        match self {
+            AnyExec::Plain(e) => e.forward_verify(request, pos, input, guesses),
+            AnyExec::Shared(e) => e.forward_verify(request, pos, input, guesses),
+            AnyExec::Part(e) => e.forward_verify(request, pos, input, guesses),
+        }
+    }
 }
 
 async fn spawn_ring(execs: Vec<GgmlExecutor>, window: u32) -> Ring {
+    spawn_drafted_ring(execs, window, None).await
+}
+
+/// A ring whose head has a drafter (speculative decoding).
+async fn spawn_drafted_ring(execs: Vec<GgmlExecutor>, window: u32, draft: Option<clamor_transport::stage::DraftConfig>) -> Ring {
     let live = execs.iter().map(|e| e.live_requests()).collect();
-    spawn_any_ring(execs.into_iter().map(AnyExec::Plain).collect(), live, window).await
+    spawn_any_ring_with(execs.into_iter().map(AnyExec::Plain).collect(), live, window, draft).await
 }
 
 async fn spawn_any_ring(execs: Vec<AnyExec>, live: Vec<Arc<AtomicUsize>>, window: u32) -> Ring {
+    spawn_any_ring_with(execs, live, window, None).await
+}
+
+async fn spawn_any_ring_with(execs: Vec<AnyExec>, live: Vec<Arc<AtomicUsize>>, window: u32, mut draft: Option<clamor_transport::stage::DraftConfig>) -> Ring {
     let n = execs.len();
     let mut listeners = Vec::new();
     let mut addrs = Vec::new();
@@ -158,7 +174,7 @@ async fn spawn_any_ring(execs: Vec<AnyExec>, live: Vec<Arc<AtomicUsize>>, window
                 stall_timeout: clamor_transport::stage::DEFAULT_STALL_TIMEOUT,
                 tls: None,
             };
-            run_stage(cfg, l, exec)
+            clamor_transport::stage::run_stage_with(cfg, l, exec, if i == 0 { draft.take() } else { None })
         })
         .collect();
     Ring { stages, live }
@@ -562,4 +578,76 @@ fn checking_guesses_works_split_across_stages() {
     got.extend(step(p + 2, &[want[2], want[3], want[4], want[5]], &[want[3], want[4], want[5]]));
     assert_eq!(got, want[..got.len()], "the same as numpy's greedy");
     assert_eq!(got.len(), 7);
+}
+
+/// A drafter from a whole copy of `model` (the same model: every guess right; another: mostly
+/// wrong), guessing `n` words per trip.
+fn drafter(model: &str, n: usize) -> clamor_transport::stage::DraftConfig {
+    let ex = GgmlExecutor::load(model, 0..4, opts(DType::F16, 64)).unwrap();
+    clamor_transport::stage::DraftConfig { drafter: Box::new(ModelDrafter::new(ex)), guesses: n, n_ctx: 64 }
+}
+
+/// A different tiny model (another seed): its guesses are mostly wrong.
+fn other_model() -> String {
+    let dir = std::env::temp_dir().join(format!("clamor-ring-e2e-{}", std::process::id()));
+    let path = dir.join("other.gguf").display().to_string();
+    if !std::path::Path::new(&path).exists() {
+        let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+        let ok = std::process::Command::new("python3").args([format!("{tools}/gen_tiny_llama.py"), path.clone(), "--layers".into(), "4".into(), "--seed".into(), "99".into()]).output().is_ok_and(|o| o.status.success());
+        assert!(ok, "another tiny model");
+    }
+    path
+}
+
+/// Speculative decoding on real rings (one, two and three stages): the reply is numpy's greedy
+/// reply word for word, whether the drafter's guesses are all right (the same model) or mostly
+/// wrong (another model); right guesses are kept, wrong ones dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn speculative_rings_write_the_same_reply() {
+    let Some(f) = fixture() else { return };
+    let other = other_model();
+    for bounds in [vec![0u32, 4], vec![0, 2, 4], vec![0, 1, 3, 4]] {
+        for (label, draft_model) in [("same model", f.model.clone()), ("another model", other.clone())] {
+            let execs = bounds.windows(2).map(|w| GgmlExecutor::load(&f.model, w[0]..w[1], opts(DType::F16, 64)).unwrap()).collect();
+            let ring = spawn_drafted_ring(execs, 4, Some(drafter(&draft_model, 4))).await;
+            let (_, rx) = ring.head().submit(PROMPT.to_vec(), N_GEN);
+            let (toks, reason) = collect(rx).await;
+            assert_eq!(reason, DoneReason::MaxTokens, "{bounds:?} {label}");
+            assert_eq!(toks, f.greedy[..N_GEN as usize], "{bounds:?} {label}: the same reply");
+            let st = &ring.stages[0].stats;
+            let (guessed, kept) = (st.guessed.load(Ordering::Relaxed), st.kept.load(Ordering::Relaxed));
+            assert!(guessed > 0, "{bounds:?} {label}: it guessed");
+            if label == "same model" {
+                assert_eq!(kept, guessed, "{bounds:?}: every right guess kept");
+            } else {
+                assert!(kept < guessed, "{bounds:?}: wrong guesses dropped ({kept} of {guessed} kept)");
+            }
+            drop(ring);
+        }
+    }
+}
+
+/// With sampling (temperature, top-p, a presence penalty, a seed) the reply with guesses is the
+/// reply without, word for word; and several requests at once each get theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn speculative_rings_keep_sampled_and_concurrent_replies() {
+    let Some(f) = fixture() else { return };
+    let other = other_model();
+    let sampling = Sampling { temperature: 0.8, top_p: 0.9, top_k: 30, presence_penalty: 0.8, seed: 11, ..Default::default() };
+    let load = || [0u32, 2, 4].windows(2).map(|w| GgmlExecutor::load(&f.model, w[0]..w[1], opts(DType::F16, 64)).unwrap()).collect::<Vec<_>>();
+    let plain = spawn_ring(load(), 4).await;
+    let (_, rx) = plain.head().submit_with(PROMPT.to_vec(), N_GEN, Some(sampling.to_params()));
+    let (want, _) = collect(rx).await;
+    drop(plain);
+    let drafted = spawn_drafted_ring(load(), 4, Some(drafter(&other, 3))).await;
+    let (_, rx) = drafted.head().submit_with(PROMPT.to_vec(), N_GEN, Some(sampling.to_params()));
+    let (got, _) = collect(rx).await;
+    assert_eq!(got, want, "a sampled reply is the same with guesses");
+    // Four greedy requests at once, each its own reply.
+    let runs: Vec<_> = (0..4).map(|_| drafted.head().submit(PROMPT.to_vec(), N_GEN)).collect();
+    for (_, rx) in runs {
+        let (toks, _) = collect(rx).await;
+        assert_eq!(toks, f.greedy[..N_GEN as usize]);
+    }
+    drop(drafted);
 }

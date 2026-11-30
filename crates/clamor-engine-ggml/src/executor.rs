@@ -167,7 +167,7 @@ impl GgmlExecutor {
     /// it agreed with, then its own. Each pick uses this request's sampling, penalties and random
     /// numbers exactly as one-at-a-time decoding would, so the reply is the same either way; and
     /// a following batch at an earlier position rewinds the caches past the guesses it dropped.
-    pub fn forward_verify(&mut self, request: u64, pos: u32, input: StageInput<'_>, drafts: &[u32]) -> Result<Vec<(u32, bool)>> {
+    pub fn verify_batch(&mut self, request: u64, pos: u32, input: StageInput<'_>, drafts: &[u32]) -> Result<Vec<(u32, bool)>> {
         let res = match input {
             StageInput::Tokens(t) => self.stage.forward_logits(request, pos, LlamaInput::Tokens(t), Logits::All),
             StageInput::Acts(a) => {
@@ -295,6 +295,10 @@ impl StageExecutor for GgmlExecutor {
         }
     }
 
+    fn forward_verify(&mut self, request: u64, pos: u32, input: StageInput<'_>, guesses: &[u32]) -> Result<Vec<(u32, bool)>> {
+        self.verify_batch(request, pos, input, guesses)
+    }
+
     fn release(&mut self, request: u64) {
         self.stage.release(request);
         self.rng.remove(&request);
@@ -346,6 +350,9 @@ impl StageExecutor for SharedExecutor {
     fn set_params(&mut self, request: u64, params: &[u8]) {
         self.0.lock().unwrap().set_params(request, params)
     }
+    fn forward_verify(&mut self, request: u64, pos: u32, input: StageInput<'_>, guesses: &[u32]) -> Result<Vec<(u32, bool)>> {
+        self.0.lock().unwrap().verify_batch(request, pos, input, guesses)
+    }
 }
 
 /// Part of a shared stage, in the middle of another ring.
@@ -376,5 +383,49 @@ impl StageExecutor for PartExecutor {
         if let Ok(id) = self.id(request) {
             self.inner.lock().unwrap().release(id);
         }
+    }
+}
+
+/// Speculative decoding's guesser: a whole small model (the same family as the big one, so the
+/// same words) that guesses the next words greedily. It keeps each request's words so far in its
+/// own cache, and rewinds past its last guesses when it is asked again.
+pub struct ModelDrafter {
+    ex: GgmlExecutor,
+    /// Per request: how many of its words are in this model's cache for sure (guesses after them
+    /// may be wrong).
+    known: HashMap<u64, usize>,
+}
+
+impl ModelDrafter {
+    /// `ex` runs the whole draft model (its sampling is ignored: guesses are greedy).
+    pub fn new(mut ex: GgmlExecutor) -> Self {
+        ex.sampling = Sampling::default();
+        ModelDrafter { ex, known: HashMap::new() }
+    }
+}
+
+impl clamor_transport::stage::Drafter for ModelDrafter {
+    fn guess(&mut self, request: u64, tokens: &[u32], n: usize) -> Vec<u32> {
+        let have = self.known.get(&request).copied().unwrap_or(0).min(tokens.len().saturating_sub(1));
+        let mut out = Vec::with_capacity(n);
+        // The words it has not seen yet (from where it is sure), then one guess at a time.
+        let step = |ex: &mut GgmlExecutor, pos: usize, toks: &[u32]| match ex.forward(request, pos as u32, StageInput::Tokens(toks)) {
+            Ok(StageOutput::Token { id, .. }) => Some(id),
+            _ => None,
+        };
+        let Some(first) = step(&mut self.ex, have, &tokens[have..]) else { return out };
+        self.known.insert(request, tokens.len());
+        out.push(first);
+        while out.len() < n {
+            let pos = tokens.len() + out.len() - 1;
+            let Some(t) = step(&mut self.ex, pos, &[*out.last().unwrap()]) else { break };
+            out.push(t);
+        }
+        out
+    }
+
+    fn release(&mut self, request: u64) {
+        self.known.remove(&request);
+        self.ex.release(request);
     }
 }

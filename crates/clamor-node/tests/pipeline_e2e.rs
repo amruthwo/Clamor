@@ -121,7 +121,21 @@ fn http(port: u16, method: &str, path: &str, body: Option<Value>) -> (u16, Value
 /// `http`, returning the body as text (chunked encoding undone).
 fn http_raw(port: u16, method: &str, path: &str, body: Option<Value>) -> (u16, String) {
     let body = body.map(|b| b.to_string()).unwrap_or_default();
-    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    // A refused connection is retried for a few seconds: under the full suite's load a dashboard
+    // can be briefly busy (this failed now and then with "connection refused"); a dashboard that
+    // is really gone still fails the test.
+    let mut tries = 0;
+    let mut s = loop {
+        match TcpStream::connect(("127.0.0.1", port)) {
+            Ok(s) => break s,
+            Err(e) if tries < 30 => {
+                tries += 1;
+                let _ = e;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => panic!("cannot reach 127.0.0.1:{port}: {e}"),
+        }
+    };
     s.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
     write!(s, "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
     let mut out = String::new();

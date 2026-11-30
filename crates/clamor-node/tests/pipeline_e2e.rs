@@ -1496,6 +1496,11 @@ fn copies_share_the_work() {
     });
     let (_, r) = http(portal, "GET", "/api/pipeline", None);
     assert_eq!(r["pipeline"]["epoch"].as_u64(), Some(first), "the first is still the model: {r}");
+    // The Swarm tab shows them: a whole copy on each member.
+    let (_, map) = http(portal, "GET", "/api/swarm/map", None);
+    let mut on: Vec<&str> = map["model"]["copies"].as_array().unwrap().iter().map(|c| c["node"].as_str().unwrap()).collect();
+    on.sort();
+    assert_eq!(on, ["a", "b"], "{map}");
     assert!(r["pipelines"].as_array().unwrap().iter().all(|p| p["pipeline"]["group"].as_u64() == Some(first)), "{r}");
     // Six requests at once: every answer is right, and they did not all go to one copy.
     let answers: Vec<Vec<u32>> = std::thread::scope(|sc| {

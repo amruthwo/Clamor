@@ -961,10 +961,8 @@ pub(crate) fn ready_pipeline_for(shared: &Shared, want: Option<&str>) -> Result<
         return Err((StatusCode::SERVICE_UNAVAILABLE, loading_message(&sw, p)));
     }
     // A paused device (on battery, owner busy) takes no new requests; running ones finish.
-    for s in &p.stages {
-        if let Some(why) = sw.nodes.get(&s.node).and_then(|e| e.paused.as_ref()) {
-            return Err((StatusCode::SERVICE_UNAVAILABLE, format!("paused: {} is not taking work right now ({why})", s.node)));
-        }
+    if let Some((s, why)) = p.paused_stage(&sw) {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, format!("paused: {} is not taking work right now ({why})", s.node)));
     }
     Ok((p.head.clone().unwrap(), p.epoch, p.n_ctx, p.tokenizer.clone()))
 }

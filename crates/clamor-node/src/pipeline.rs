@@ -118,7 +118,18 @@ pub struct Pipeline {
 impl Pipeline {
     /// Ready, not failed, and no device of it paused: it can take a request now.
     pub fn can_take(&self, sw: &crate::coordinator::Swarm) -> bool {
-        self.ready() && self.failure().is_none() && self.stages.iter().all(|s| sw.nodes.get(&s.node).is_none_or(|e| e.paused.is_none()))
+        self.ready() && self.failure().is_none() && self.paused_stage(sw).is_none()
+    }
+
+    /// A stage whose device is paused (on battery, its owner busy or pausing it), so the model
+    /// takes no new requests; running ones finish. Not the coordinator's embedding-only start
+    /// (no layers): every request enters there, and passing words in and out is light, so a
+    /// paused coordinator still answers (pausing it stopped the whole swarm before).
+    pub fn paused_stage<'a>(&'a self, sw: &'a crate::coordinator::Swarm) -> Option<(&'a PipeStage, &'a str)> {
+        self.stages.iter().find_map(|s| {
+            let why = sw.nodes.get(&s.node)?.paused.as_deref()?;
+            (!(s.node == sw.coordinator && s.layer_end == s.layer_start)).then_some((s, why))
+        })
     }
 
     /// The model runs on one device (one stage holds every layer): it can be copied.

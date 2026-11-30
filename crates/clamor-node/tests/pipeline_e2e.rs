@@ -1623,15 +1623,12 @@ fn a_failed_start_tries_again_without_that_device() {
     let note = r["pipeline"]["note"].as_str().unwrap_or("").to_string();
     assert!(note.starts_with(&format!("Started again without {chosen}: {chosen} disconnected while loading its part")), "{note}");
     assert_eq!(r["pipelines"].as_array().map(|p| p.len()), Some(1), "the failed one is gone: {r}");
-    // Requests enter through the coordinator: it takes work again to answer.
-    let full = json!({ "participation": "full", "max_ram_fraction": 0.5, "max_cpu_fraction": 0.5, "require_plugged_in": false });
-    assert_eq!(http(portal, "POST", "/api/nodes/coord/policy", Some(full)).0, 200);
-    let mut r = json!(null);
-    wait_for("the coordinator to take work again", Duration::from_secs(60), &all, || {
-        let (st, got) = http(portal, "POST", "/api/generate", Some(json!({ "tokens": PROMPT, "max_new": N_GEN })));
-        r = got;
-        st == 200
-    });
+    // The coordinator is still paused (it runs no layers), and the model answers: requests enter
+    // through it, and pausing it used to stop the whole swarm.
+    let (_, roster) = http(portal, "GET", "/api/roster", None);
+    assert!(roster["nodes"].as_array().unwrap().iter().any(|n| n["id"] == "coord" && !n["paused"].is_null()), "{roster}");
+    let (st, r) = http(portal, "POST", "/api/generate", Some(json!({ "tokens": PROMPT, "max_new": N_GEN })));
+    assert_eq!(st, 200, "a paused coordinator still answers: {r}");
     assert_eq!(r["tokens"].as_array().unwrap().iter().map(|t| t.as_u64().unwrap() as u32).collect::<Vec<u32>>(), greedy);
 }
 

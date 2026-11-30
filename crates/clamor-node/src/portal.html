@@ -1833,7 +1833,7 @@ function renderChatHeader() {
   const m = chatModel(), last = o.speeds.length ? o.speeds[o.speeds.length - 1] : null;
   $('mc-dot').className = 'live ' + (!m ? '' : m.state === 'ready' ? 'ok' : m.state === 'loading' ? 'warn' : '');
   $('mc-text').innerHTML = m ? `${m.auto ? 'Auto' : esc(modelName(m.name))}<span class="tps">${last ? ' · ' + last.toFixed(0) + ' tok/s' : ''}</span>` : 'No model running';
-  const h = o.health, [head] = healthText(), used = m ? m.need_bytes : 0, pooled = Math.max(o.memory.pooled_bytes, used, 1);
+  const h = o.health, [head] = healthText(), used = (m && m.need_bytes) || 0, pooled = Math.max(o.memory.pooled_bytes, used, 1);
   const tone = h.status === 'good' ? 'var(--ok)' : h.status === 'problem' ? 'var(--error)' : 'var(--warn)';
   const here = me.device && nodes[me.device];
   const path = sparkPath(o.speeds.slice(-12), 40, 16);

@@ -1678,6 +1678,10 @@ fn chats_and_apps_pick_their_model() {
         let (_, o) = http(portal, "GET", "/api/overview", None);
         o["models"].as_array().is_some_and(|m| m.len() == 2 && m.iter().all(|x| x["state"] == "ready"))
     });
+    // Each running model says how much memory it uses: the chat header's widget showed "NaN"
+    // when the list left it out.
+    let (_, o) = http(portal, "GET", "/api/overview", None);
+    assert!(o["models"].as_array().unwrap().iter().all(|m| m["need_bytes"].as_u64().is_some_and(|b| b > 0)), "{o}");
     // Apps: both listed; "model" picks one (an unknown name: the first).
     let (_, m) = http(portal, "GET", "/v1/models", None);
     let mut ids: Vec<&str> = m["data"].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap()).collect();

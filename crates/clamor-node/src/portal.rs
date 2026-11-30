@@ -1833,6 +1833,8 @@ async fn overview(State(shared): State<Shared>, Extension(caller): Extension<Cal
             "epoch": p.epoch,
             "state": if p.failure().is_some() { "failed" } else if p.ready() { "ready" } else { "loading" },
             "devices": p.stages.iter().filter(|s| s.layer_end > s.layer_start).map(|s| s.node.0.clone()).collect::<Vec<_>>(),
+            // Memory it uses (the chat header's memory widget reads it from here).
+            "need_bytes": p.stages.iter().map(|s| s.need_bytes).sum::<u64>(),
             "copies": sw.pipelines.iter().filter(|c| c.group == p.group && c.epoch != p.epoch && c.ready()).count(),
         })).collect::<Vec<_>>(),
         "speeds": sw.speeds.iter().map(|(_, s)| s).collect::<Vec<_>>(),

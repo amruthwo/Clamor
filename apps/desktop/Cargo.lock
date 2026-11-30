@@ -727,7 +727,7 @@ dependencies = [
 
 [[package]]
 name = "clamor-desktop"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "anyhow",
  "clamor-node",
@@ -744,7 +744,7 @@ dependencies = [
 
 [[package]]
 name = "clamor-engine-ggml"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "anyhow",
  "bytes",
@@ -761,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "clamor-muster"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "anyhow",
  "clamor-proto",
@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "clamor-node"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -810,7 +810,7 @@ dependencies = [
 
 [[package]]
 name = "clamor-proto"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -818,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "clamor-transport"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "anyhow",
  "bytes",

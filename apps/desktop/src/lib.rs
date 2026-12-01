@@ -128,6 +128,38 @@ fn spawn_node(shared: &Shared, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(desktop)]
+/// In a Flatpak: `$XDG_RUNTIME_DIR/app/<app id>/tray-icon`, which the sandbox and the desktop
+/// both see (the tray icon's picture is handed over as a file there).
+fn flatpak_shared_dir() -> Option<std::path::PathBuf> {
+    let dir = shared_tray_dir(std::env::var("FLATPAK_ID").ok().as_deref(), std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).as_deref())?;
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+#[cfg_attr(not(desktop), allow(dead_code))]
+/// Where a Flatpak's tray icon goes (None outside a Flatpak: the default place works there).
+fn shared_tray_dir(flatpak_id: Option<&str>, runtime_dir: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    Some(runtime_dir?.join("app").join(flatpak_id.filter(|i| !i.is_empty())?).join("tray-icon"))
+}
+
+#[cfg(test)]
+mod tray_tests {
+    use super::shared_tray_dir;
+    use std::path::Path;
+
+    /// In a Flatpak the icon file goes where the desktop can read it (KDE showed an empty slot
+    /// when it was in the sandbox's private folder); outside one, the default is kept.
+    #[test]
+    fn a_flatpak_tray_icon_goes_where_the_desktop_can_see_it() {
+        let run = Path::new("/run/user/1000");
+        assert_eq!(shared_tray_dir(Some("io.github.amruthwo.Clamor"), Some(run)).as_deref(), Some(Path::new("/run/user/1000/app/io.github.amruthwo.Clamor/tray-icon")));
+        assert_eq!(shared_tray_dir(None, Some(run)), None, "not a Flatpak");
+        assert_eq!(shared_tray_dir(Some(""), Some(run)), None);
+        assert_eq!(shared_tray_dir(Some("io.github.amruthwo.Clamor"), None), None);
+    }
+}
+
 /// Stop clamor-node, letting a member leave the swarm gracefully (it finishes its work).
 fn stop_node(shared: &Shared) {
     let r = shared.lock().unwrap().runner.take();
@@ -444,19 +476,29 @@ async fn update_install(app: AppHandle, shared: State<'_, Shared>) -> Result<Val
     let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("updates");
     let after = tauri::async_runtime::spawn_blocking(move || updater::install(env!("CARGO_PKG_VERSION"), &dir)).await.map_err(|e| e.to_string())??;
     Ok(match after {
-        updater::After::Restart | updater::After::Quit => {
-            let restart = matches!(after, updater::After::Restart);
+        updater::After::Restart => {
             // Leave the swarm gracefully before the new version takes over.
             stop_node(&shared);
-            if restart {
-                updater::relaunch();
-            }
+            updater::relaunch();
             let a = app.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(300));
                 a.exit(0);
             });
-            serde_json::json!({ "then": if restart { "restart" } else { "quit" } })
+            serde_json::json!({ "then": "restart" })
+        }
+        updater::After::RunInstaller(file) => {
+            // Stop clamor-node and wait until it has exited before the installer starts:
+            // Windows will not overwrite files a running program has open.
+            let s2 = shared.inner().clone();
+            tauri::async_runtime::spawn_blocking(move || stop_node(&s2)).await.map_err(|e| e.to_string())?;
+            updater::run_installer(&file)?;
+            let a = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                a.exit(0);
+            });
+            serde_json::json!({ "then": "quit" })
         }
         updater::After::Open { file, message } => {
             #[cfg(desktop)]
@@ -620,8 +662,14 @@ fn desktop_setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>>
     let tray = if !tray_library_available() {
         Err(tauri::Error::from(std::io::Error::other("no tray library (libayatana-appindicator3) on this system")))
     } else {
-        TrayIconBuilder::with_id("clamor")
-            .icon(app.default_window_icon().cloned().expect("app icon"))
+        let mut builder = TrayIconBuilder::with_id("clamor").icon(app.default_window_icon().cloned().expect("app icon"));
+        // The icon reaches the desktop's panel as a file path. Inside a Flatpak, the default
+        // place for that file is private to the sandbox, so KDE showed an empty slot: use the
+        // folder Flatpak shares with the desktop instead.
+        if let Some(dir) = flatpak_shared_dir() {
+            builder = builder.temp_dir_path(dir);
+        }
+        builder
             .tooltip("Clamor")
             .menu(&menu)
             .on_menu_event(|app, ev| match ev.id().as_ref() {

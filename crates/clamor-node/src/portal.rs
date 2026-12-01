@@ -1528,11 +1528,12 @@ async fn clear_group(State(shared): State<Shared>, Extension(caller): Extension<
     Ok(Json(json!({ "ok": true })))
 }
 
-/// A person's thinking switch, for models whose template can skip thinking: Some(false) when they
-/// turned it off; None otherwise (the template's own default).
+/// A person's thinking switch, for models whose template can switch thinking: Some(on), said
+/// explicitly (templates differ in their default: Qwen3 thinks unless told not to, Qwen3.5 only
+/// when told to). None for templates without the switch.
 fn thinking_for(shared: &Shared, person: &str, tok: &Tokenizer) -> Option<bool> {
-    let off = shared.lock().unwrap().auth.profile.person(person).and_then(|p| p.thinking) == Some(false);
-    (off && clamor_engine_ggml::template_can_skip_thinking(tok)).then_some(false)
+    let on = shared.lock().unwrap().auth.profile.person(person).and_then(|p| p.thinking) != Some(false);
+    clamor_engine_ggml::template_can_skip_thinking(tok).then_some(on)
 }
 
 /// Stop the reply being written in a conversation (what is written so far is kept).

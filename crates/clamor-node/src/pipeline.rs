@@ -309,8 +309,9 @@ pub fn stage_memory(sizes: &HashMap<String, u64>, hp: &LlamaHparams, layers: std
     let names = clamor_engine_ggml::stage_tensors_with(|n| sizes.contains_key(n), hp, layers.clone(), embed).map_err(|e| anyhow!("{e}"))?;
     let weights = names.iter().map(|n| sizes[n]).sum();
     let n_layers = (layers.end - layers.start) as u64;
-    // K and V per layer per position, at the cache's 16 bits (stage.rs: KvType::F16).
-    let kv_per_request = 2 * n_layers * hp.kv_dim() as u64 * n_ctx as u64 * clamor_engine_ggml::KvType::F16.bytes();
+    // K and V per attention layer per position, at the cache's 16 bits (stage.rs: KvType::F16),
+    // plus the fixed-size state of any recurrent (delta net) layers.
+    let kv_per_request = 2 * hp.attention_layers(layers.clone()) as u64 * hp.kv_dim() as u64 * n_ctx as u64 * clamor_engine_ggml::KvType::F16.bytes() + hp.recurrent_bytes(layers.clone());
     // Attention scores and softmax for one prefill chunk against the full context.
     let chunk = clamor_engine_ggml::DEFAULT_PREFILL_CHUNK.min(n_ctx) as u64;
     let scratch = if n_layers > 0 { 2 * chunk * n_ctx as u64 * hp.n_head as u64 * 4 } else { 0 };
@@ -359,8 +360,10 @@ fn model_spec(name: &str, file_size: u64, hp: &LlamaHparams) -> plan::ModelSpec 
         bits_per_weight: 8.0,
         n_layers: hp.n_layer,
         hidden_dim: hp.n_embd,
-        // The engine's KV cache is f32 (the planner assumes f16), hence the factor 2.
-        kv_ratio: 2.0 * hp.n_head_kv as f64 / hp.n_head as f64,
+        // KV width per attention layer (heads may be wider than n_embd / n_head), counting only
+        // the layers that have a KV cache. The factor 2 is margin (the planner assumes f16; the
+        // engine's cache was once f32).
+        kv_ratio: 2.0 * hp.kv_dim() as f64 / hp.n_embd as f64 * hp.attention_layers(0..hp.n_layer) as f64 / hp.n_layer.max(1) as f64,
     }
 }
 
@@ -898,7 +901,7 @@ mod tests {
     }
 
     fn hp() -> LlamaHparams {
-        LlamaHparams { n_layer: 4, n_embd: 64, n_head: 4, n_head_kv: 2, n_ff: 128, n_vocab: 128, n_ctx_train: 64, n_rot: 16, rms_eps: 1e-5, rope_freq_base: 1e4, arch: "llama".into(), rope_neox: false, head_dim: 16 }
+        LlamaHparams { n_layer: 4, n_embd: 64, n_head: 4, n_head_kv: 2, n_ff: 128, n_vocab: 128, n_ctx_train: 64, n_rot: 16, rms_eps: 1e-5, rope_freq_base: 1e4, arch: "llama".into(), rope_neox: false, head_dim: 16, ssm: None }
     }
 
     fn sizes() -> HashMap<String, u64> {
@@ -925,6 +928,26 @@ mod tests {
         let tail = stage_memory(&sizes(), &h, 2..4, false, 64).unwrap();
         assert_eq!(tail.weights, 2 * 9 * 100 + 10 + 900, "plus output norm and lm_head");
         assert!(mid.need(2) > mid.need(1));
+    }
+
+    /// Qwen3.5: only attention layers (every fourth) keep a KV cache that grows with the
+    /// context; delta net layers keep a small fixed state.
+    #[test]
+    fn recurrent_layers_need_no_kv_cache() {
+        let mut h = hp();
+        h.arch = "qwen35".into();
+        h.ssm = Some(clamor_engine_ggml::SsmHparams { conv_kernel: 4, state: 16, key_heads: 2, value_heads: 4, interval: 4 });
+        let mut s = sizes();
+        for l in 0..4 {
+            for t in ["attn_qkv_gate", "ssm_beta_alpha", "ssm_conv1d", "ssm_norm", "ssm_out", "post_attention_norm"] {
+                s.insert(format!("blk.{l}.{t}.weight"), 100);
+            }
+            s.insert(format!("blk.{l}.ssm_dt.bias"), 1);
+            s.insert(format!("blk.{l}.ssm_a"), 1);
+        }
+        let m = stage_memory(&s, &h, 0..4, false, 64).unwrap();
+        let state = 4 * (3 * (2 * 32 + 64) + 16 * 16 * 4);
+        assert_eq!(m.kv_per_request, 2 * 32 * 64 * 2 + 3 * state, "one attention layer's K+V, three delta net states");
     }
 
     #[test]

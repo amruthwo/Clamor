@@ -481,3 +481,95 @@ fn long_prompts_are_processed_in_chunks() {
     let got = logits(ch.forward(2, 5, LlamaInput::Tokens(&TOKENS[5..])).unwrap());
     assert!(max_err(&got, &want) < 1e-5);
 }
+
+/// Qwen3.5 (qwen35): gated delta net layers with a recurrent state, and gated attention with
+/// partial RoPE every fourth layer. Every layer, splits inside and between both kinds of layer,
+/// word-by-word decoding (the state carried from step to step), prompts fed in pieces, and
+/// separate requests must all match the numpy reference; the MTP block at the end of the file is
+/// not run; going back to an earlier position is refused, starting over is not.
+#[test]
+fn qwen35_matches_reference() {
+    if fixture().is_none() {
+        return;
+    }
+    qwen35_check(false);
+}
+
+/// The same with the input projections stored as separate tensors (as the 4B and larger files).
+#[test]
+fn qwen35_with_separate_projections_matches_reference() {
+    if fixture().is_none() {
+        return;
+    }
+    qwen35_check(true);
+}
+
+fn qwen35_check(separate: bool) {
+    let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+    let toks = TOKENS.map(|t| t.to_string()).join(",");
+    let dir = std::env::temp_dir().join(format!("clamor-qwen35-{}-{separate}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = dir.join("m.gguf").display().to_string();
+    let layers = 8u32;
+    let py = |args: &[String]| assert!(std::process::Command::new("python3").args(args).status().unwrap().success());
+    let mut gen = vec![format!("{tools}/gen_tiny_llama.py"), model.clone(), "--layers".into(), layers.to_string(), "--arch".into(), "qwen35".into()];
+    if separate {
+        gen.push("--separate".into());
+    }
+    py(&gen);
+    py(&[format!("{tools}/ref_forward.py"), model.clone(), dir.join("r.npz").display().to_string(), "--tokens".into(), toks, "--raw".into(), dir.display().to_string()]);
+    let ref_hidden = read_f32(dir.join("hidden.f32"));
+    let want = read_f32(dir.join("logits.f32"));
+    let per = TOKENS.len() * E;
+    let o = || StageOptions { device: cpu(), n_ctx: 32, ..Default::default() };
+
+    let mut full = LlamaStage::load(&model, 0..layers, o()).unwrap();
+    let hp = full.hparams().clone();
+    assert_eq!(hp.n_layer, layers, "the MTP block is not one of the model's layers");
+    assert!(hp.is_recurrent(0) && !hp.is_recurrent(3) && hp.is_recurrent(4) && !hp.is_recurrent(7));
+    assert!(!full.can_rewind());
+    let (out, traced) = full.forward_traced(1, 0, LlamaInput::Tokens(&TOKENS)).unwrap();
+    assert_eq!(traced.len(), layers as usize);
+    for (l, h) in traced.iter().enumerate() {
+        let err = max_err(h, &ref_hidden[l * per..(l + 1) * per]);
+        assert!(err < 1e-4, "layer {l} err {err}");
+    }
+    assert!(max_err(&logits(out), &want) < 1e-4, "logits");
+
+    // Splits: inside a run of delta nets (2), just after attention (4), three stages.
+    for cuts in [vec![0, 2, layers], vec![0, 4, layers], vec![0, 3, 6, layers]] {
+        let mut x: Option<Vec<f32>> = None;
+        let mut out: Option<Vec<f32>> = None;
+        for w in cuts.windows(2) {
+            let mut s = LlamaStage::load(&model, w[0]..w[1], o()).unwrap();
+            let r = match &x {
+                None => s.forward(1, 0, LlamaInput::Tokens(&TOKENS)).unwrap(),
+                Some(h) => s.forward(1, 0, LlamaInput::Hidden(h)).unwrap(),
+            };
+            match r {
+                LlamaOutput::Hidden(h) => x = Some(h),
+                LlamaOutput::Logits(l) => out = Some(l),
+            }
+        }
+        assert!(max_err(&out.unwrap(), &want) < 1e-4, "split {cuts:?}");
+    }
+
+    // Word by word: the convolution and recurrent states carry over between steps.
+    let mut s = LlamaStage::load(&model, 0..layers, o()).unwrap();
+    for p in 0..TOKENS.len() {
+        let got = logits(s.forward(9, p as u32, LlamaInput::Tokens(&TOKENS[p..p + 1])).unwrap());
+        assert!(max_err(&got, rows(&want, V, p..p + 1)) < 1e-4, "decode pos {p}");
+    }
+    // Another request starts from an empty state, unaffected by request 9.
+    let got = logits(s.forward(10, 0, LlamaInput::Tokens(&TOKENS)).unwrap());
+    assert!(max_err(&got, &want) < 1e-4, "a second request");
+    // Going back is refused (the state holds every word); starting over from 0 works.
+    assert!(s.forward(9, 2, LlamaInput::Tokens(&TOKENS[2..3])).is_err(), "no rewinding a recurrent state");
+    let got = logits(s.forward(9, 0, LlamaInput::Tokens(&TOKENS)).unwrap());
+    assert!(max_err(&got, &want) < 1e-4, "starting over");
+
+    // A prompt fed two words at a time.
+    let mut c = LlamaStage::load(&model, 0..layers, StageOptions { prefill_chunk: 2, ..o() }).unwrap();
+    assert!(max_err(&logits(c.forward(1, 0, LlamaInput::Tokens(&TOKENS)).unwrap()), &want) < 1e-4, "chunked prefill");
+    let _ = std::fs::remove_dir_all(&dir);
+}

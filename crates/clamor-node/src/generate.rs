@@ -200,15 +200,16 @@ pub fn spawn_reply(
 ) {
     tokio::spawn(async move {
         let room = n_ctx - prompt.len() as u32;
+        let opened = prompt_opens_thinking(&tok, &prompt);
         let (tx2, tok2, conv2) = (tx.clone(), tok.clone(), conv.clone());
         // All the room the context has left: a fixed cap (it was 1024) stopped thinking models
         // before they had finished thinking, so they never answered.
         let r = run_with(head, prompt, room, Some(stop), sampling, move |tokens| {
-            let text = crate::chats::tidy_reply(&conv2, &tok2.decode(tokens, true));
+            let text = crate::chats::tidy_reply(&conv2, &with_opening(opened, tok2.decode(tokens, true)));
             tx2.send_replace(Progress { text, tokens: tokens.len() as u32, ..Default::default() });
         })
         .await;
-        let text = crate::chats::tidy_reply(&conv, &tok.decode(&r.tokens, true));
+        let text = crate::chats::tidy_reply(&conv, &with_opening(opened, tok.decode(&r.tokens, true)));
         let at = clamor_proto::unix_now();
         let mut msg = match &r.error {
             Some(e) => crate::chats::ChatMsg { role: "assistant".into(), content: text, by: None, at, tok_s: None, error: Some(e.clone()), stopped: false, ..Default::default() },
@@ -304,18 +305,19 @@ pub fn spawn_reply_online(
                 Err(e) => break failed(e),
             };
             let room = n_ctx.saturating_sub(prompt.len() as u32).max(1);
+            let opened = prompt_opens_thinking(&tok, &prompt);
             let (tx2, tok2, conv2, srcs) = (tx.clone(), tok.clone(), conv.clone(), sources.clone());
             let prompt_again = prompt.clone();
             let (tx3, tok3, conv3, srcs3) = (tx.clone(), tok.clone(), conv.clone(), sources.clone());
             let mut r = run_with(head.clone(), prompt, room, Some(stop.clone()), sampling, move |tokens| {
-                let text = tok2.decode(tokens, true);
+                let text = with_opening(opened, tok2.decode(tokens, true));
                 // A tool call is never shown as text.
                 let visible = &text[..tool_parse::text_len_before_calls(&text)];
                 tx2.send_replace(Progress { text: crate::chats::tidy_reply(&conv2, visible), tokens: tokens.len() as u32, sources: srcs.clone(), ..Default::default() });
             })
             .await;
             total_tokens += r.tokens.len() as u32;
-            let mut text = tok.decode(&r.tokens, true);
+            let mut text = with_opening(opened, tok.decode(&r.tokens, true));
             // Small thinking models sometimes end their turn halfway through thinking (seen after a
             // tool result): close the thinking for them and let them write the answer.
             if r.done == "eos" && r.error.is_none() && unfinished_thinking(&text) {
@@ -433,6 +435,23 @@ pub fn spawn_reply_online(
 }
 
 /// The reply opened a thinking block and never closed it.
+/// The prompt ends by opening a thinking block (R1 distills always; Qwen3.5 with thinking on), so
+/// the reply holds only the closing "</think>".
+pub fn prompt_opens_thinking(tok: &Tokenizer, prompt: &[u32]) -> bool {
+    // The last few tokens: one for "<think>" in real vocabularies, several in a byte-level one.
+    tok.decode(&prompt[prompt.len().saturating_sub(16)..], true).trim_end().ends_with("<think>")
+}
+
+/// Put the opening back, so the chat screen, the history and the checks below all see a normal
+/// thinking block (shown folded while it is written, not as the answer).
+fn with_opening(opened: bool, text: String) -> String {
+    if opened && !text.trim_start().starts_with("<think>") {
+        format!("<think>\n{text}")
+    } else {
+        text
+    }
+}
+
 fn unfinished_thinking(text: &str) -> bool {
     text.trim_start().starts_with("<think>") && !text.contains("</think>")
 }
@@ -530,6 +549,17 @@ mod tool_tests {
     fn unfinished_thinking_is_noticed() {
         assert!(unfinished_thinking("<think>\nOkay, the user"));
         assert!(!unfinished_thinking("<think>\nhm\n</think>\n\nDone."));
+        // Whether a prompt opened the thinking, on a byte-level vocabulary ("<think>" is 7 tokens).
+        let bytes: Vec<String> = (0u8..=255).map(|b| if b.is_ascii_graphic() { (b as char).to_string() } else { format!("<0x{b:02X}>") }).collect();
+        let tok = Tokenizer::from_parts(bytes, &[], vec![1; 256], "gpt2").unwrap();
+        assert!(prompt_opens_thinking(&tok, &tok.encode("assistant\n<think>\n", false)));
+        assert!(!prompt_opens_thinking(&tok, &tok.encode("assistant\n<think>\n\n</think>\n\n", false)), "thinking switched off");
+        assert!(!prompt_opens_thinking(&tok, &tok.encode("assistant\n", false)));
+        // A prompt that opened the thinking: the reply gets its opening back, once.
+        assert_eq!(with_opening(true, "hm\n</think>\n\nDone.".into()), "<think>\nhm\n</think>\n\nDone.");
+        assert!(unfinished_thinking(&with_opening(true, "still thinking".into())));
+        assert_eq!(with_opening(true, "<think>x</think>y".into()), "<think>x</think>y");
+        assert_eq!(with_opening(false, "plain".into()), "plain");
         assert!(!unfinished_thinking("Plain answer."));
     }
 }

@@ -37,29 +37,35 @@ def kv(k):
     f = r.fields[k]
     return f.contents()
 arch = str(kv("general.architecture"))
-assert arch in ("llama", "qwen2", "qwen3"), f"unsupported architecture {arch}"
+assert arch in ("llama", "qwen2", "qwen3", "qwen35"), f"unsupported architecture {arch}"
 P = arch + "."
-n_layer = int(kv(P + "block_count")); E = int(kv(P + "embedding_length"))
+def kv_or(k, d):
+    return kv(k) if k in r.fields else d
+# Qwen3.5 files append MTP (draft) blocks after the model's own: they are not run.
+n_layer = int(kv(P + "block_count")) - int(kv_or(P + "nextn_predict_layers", 0)); E = int(kv(P + "embedding_length"))
 H = int(kv(P + "attention.head_count")); HKV = int(kv(P + "attention.head_count_kv"))
 eps = float(kv(P + "attention.layer_norm_rms_epsilon")); base = float(kv(P + "rope.freq_base"))
 # Qwen3 states its head size (key_length); otherwise it is embedding / heads.
 HD = int(kv(P + "attention.key_length")) if (P + "attention.key_length") in r.fields else E // H
 # Qwen2/3 rotate the two halves of each head (NEOX); llama.cpp's converter permutes Llama's q/k
 # weights so Llama rotates adjacent pairs (NORM).
-NEOX = arch in ("qwen2", "qwen3")
+NEOX = arch in ("qwen2", "qwen3", "qwen35")
+# Dimensions of each head that RoPE rotates (Qwen3.5: the first quarter; the rest pass through).
+ROT = int(kv_or(P + "rope.dimension_count", HD))
 # Llama 3 RoPE scaling: frequency i is divided by rope_freqs[i].
-FF = np.array(next(t.data for t in r.tensors if t.name == "rope_freqs.weight"), dtype=np.float64) if any(t.name == "rope_freqs.weight" for t in r.tensors) else np.ones(HD // 2)
+FF = np.array(next(t.data for t in r.tensors if t.name == "rope_freqs.weight"), dtype=np.float64) if any(t.name == "rope_freqs.weight" for t in r.tensors) else np.ones(ROT // 2)
 
 def rms(x, g): return x / np.sqrt((x * x).mean(-1, keepdims=True) + eps) * g
-def rope(x, pos):  # x: [T, heads, HD]
-    i = np.arange(HD // 2)
-    ang = pos[:, None] * base ** (-2.0 * i / HD) / FF
+def rope(x, pos):  # x: [T, heads, HD]; rotates the first ROT dims
+    R = ROT
+    i = np.arange(R // 2)
+    ang = pos[:, None] * base ** (-2.0 * i / R) / FF
     c, s = np.cos(ang)[:, None, :], np.sin(ang)[:, None, :]
-    out = np.empty_like(x)
-    if NEOX:  # pairs (i, i + HD/2)
-        x0, x1 = x[..., : HD // 2], x[..., HD // 2 :]
-        out[..., : HD // 2] = x0 * c - x1 * s
-        out[..., HD // 2 :] = x0 * s + x1 * c
+    out = x.copy()
+    if NEOX:  # pairs (i, i + R/2)
+        x0, x1 = x[..., : R // 2], x[..., R // 2 : R]
+        out[..., : R // 2] = x0 * c - x1 * s
+        out[..., R // 2 : R] = x0 * s + x1 * c
     else:  # adjacent pairs (2i, 2i+1)
         x0, x1 = x[..., 0::2], x[..., 1::2]
         out[..., 0::2] = x0 * c - x1 * s
@@ -68,6 +74,56 @@ def rope(x, pos):  # x: [T, heads, HD]
 def bias(l, name):
     return T.get(f"blk.{l}.{name}.bias", 0.0)
 def silu(x): return x / (1 + np.exp(-x))
+def sigmoid(x): return 1 / (1 + np.exp(-x))
+def softplus(x): return np.log1p(np.exp(x))
+
+# Qwen3.5 (qwen35). Every `interval`-th layer is attention; the others are gated delta nets.
+if arch == "qwen35":
+    interval = int(kv_or(P + "full_attention_interval", 4))
+    SS = int(kv(P + "ssm.state_size")); NG = int(kv(P + "ssm.group_count")); NV = int(kv(P + "ssm.time_step_rank"))
+    KCONV = int(kv(P + "ssm.conv_kernel")); KD, VD = SS * NG, SS * NV
+def is_recurrent(l):
+    return arch == "qwen35" and (l + 1) % interval != 0
+
+def l2norm(x):  # ggml_l2_norm: x / max(|x|, eps)
+    return x / np.maximum(np.sqrt((x * x).sum(-1, keepdims=True)), eps)
+
+def delta_net(l, h):
+    """A gated delta net layer (Qwen3.5) on h [n, E], from an empty state. As transformers'
+    torch_recurrent_gated_delta_rule, with GGUF's layout: value head j uses key head j % NG."""
+    g = lambda s: T[f"blk.{l}.{s}.weight"]
+    n = h.shape[0]
+    # Fused (attn_qkv_gate, ssm_beta_alpha) or separate (attn_qkv + attn_gate, ssm_beta + ssm_alpha).
+    if f"blk.{l}.attn_qkv_gate.weight" in T:
+        qkvz = h @ g("attn_qkv_gate").T
+    else:
+        qkvz = np.concatenate([h @ g("attn_qkv").T, h @ g("attn_gate").T], axis=1)
+    mixed, z = qkvz[:, : 2 * KD + VD], qkvz[:, 2 * KD + VD :]
+    if f"blk.{l}.ssm_beta_alpha.weight" in T:
+        ba = h @ g("ssm_beta_alpha").T
+    else:
+        ba = np.concatenate([h @ g("ssm_beta").T, h @ g("ssm_alpha").T], axis=1)
+    beta, alpha = sigmoid(ba[:, :NV]), ba[:, NV:]
+    decay = softplus(alpha + T[f"blk.{l}.ssm_dt.bias"]) * T[f"blk.{l}.ssm_a"]  # [n, NV], <= 0
+    # Causal depthwise convolution over the last KCONV inputs (zeros before the start), then SiLU.
+    w = g("ssm_conv1d")  # [channels, KCONV]
+    padded = np.concatenate([np.zeros((KCONV - 1, mixed.shape[1]), np.float32), mixed])
+    conv = silu(np.stack([(padded[t : t + KCONV] * w.T).sum(0) for t in range(n)]))
+    q = l2norm(conv[:, :KD].reshape(n, NG, SS))
+    k = l2norm(conv[:, KD : 2 * KD].reshape(n, NG, SS))
+    v = conv[:, 2 * KD :].reshape(n, NV, SS)
+    out = np.zeros((n, NV, SS), np.float32)
+    for j in range(NV):
+        S = np.zeros((SS, SS))  # S[i][jj]: key dim i, value dim jj
+        kh = j % NG
+        for t in range(n):
+            S = S * np.exp(decay[t, j])
+            delta = (v[t, j] - k[t, kh] @ S) * beta[t, j]
+            S = S + np.outer(k[t, kh], delta)
+            out[t, j] = (q[t, kh] @ S) / np.sqrt(SS)
+    # Norm each head, gate it with SiLU(z), project out.
+    o = rms(out, T[f"blk.{l}.ssm_norm.weight"]) * silu(z.reshape(n, NV, SS))
+    return o.reshape(n, VD) @ g("ssm_out").T
 
 def forward(toks):
     """Full forward pass (no cache). Returns per-layer hidden states and logits for every token."""
@@ -78,7 +134,18 @@ def forward(toks):
     for l in range(n_layer):
         g = lambda s: T[f"blk.{l}.{s}.weight"]
         h = rms(x, g("attn_norm"))
-        q = (h @ g("attn_q").T + bias(l, "attn_q")).reshape(n, H, HD)
+        if is_recurrent(l):
+            x = x + delta_net(l, h)
+            h = rms(x, g("post_attention_norm"))
+            x = x + (silu(h @ g("ffn_gate").T) * (h @ g("ffn_up").T)) @ g("ffn_down").T
+            hidden.append(x.copy())
+            continue
+        gate = None
+        if arch == "qwen35":  # q and an output gate, interleaved per head
+            qg = (h @ g("attn_q").T).reshape(n, H, 2 * HD)
+            q, gate = qg[..., :HD], qg[..., HD:].reshape(n, H * HD)
+        else:
+            q = (h @ g("attn_q").T + bias(l, "attn_q")).reshape(n, H, HD)
         k = (h @ g("attn_k").T + bias(l, "attn_k")).reshape(n, HKV, HD)
         if f"blk.{l}.attn_q_norm.weight" in T:  # Qwen3: RMS norm over each head, before RoPE
             q, k = rms(q, g("attn_q_norm")), rms(k, g("attn_k_norm"))
@@ -89,8 +156,10 @@ def forward(toks):
         sc = np.einsum("qhd,khd->hqk", q, k) / np.sqrt(HD) + mask
         sc = np.exp(sc - sc.max(-1, keepdims=True)); sc /= sc.sum(-1, keepdims=True)
         att = np.einsum("hqk,khd->qhd", sc, v).reshape(n, H * HD)
+        if gate is not None:
+            att = att * sigmoid(gate)
         x = x + att @ g("attn_output").T
-        h = rms(x, g("ffn_norm"))
+        h = rms(x, g("post_attention_norm" if arch == "qwen35" else "ffn_norm"))
         x = x + (silu(h @ g("ffn_gate").T) * (h @ g("ffn_up").T)) @ g("ffn_down").T
         hidden.append(x.copy())
     lm_head = T.get("output.weight", T["token_embd.weight"])  # tied when output.weight is absent

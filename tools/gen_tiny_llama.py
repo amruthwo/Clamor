@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Write a tiny random-weight Llama-architecture GGUF (f32) for engine tests.
 
-Usage: gen_tiny_llama.py OUT.gguf [--layers 4] [--seed 0] [--tied] [--bytes-vocab] [--arch qwen2|qwen3] [--rope-freqs]
+Usage: gen_tiny_llama.py OUT.gguf [--layers 4] [--seed 0] [--tied] [--bytes-vocab] [--arch qwen2|qwen3|qwen35] [--rope-freqs]
+--arch qwen35 (Qwen3.5/3.8): three of every four layers are gated delta nets (a short convolution and
+a fixed-size recurrent state instead of attention); every fourth is attention with a sigmoid output
+gate, Q/K norms and RoPE on part of each head. One extra MTP (draft) block is appended, as in the real
+files, and must not be run.
 --tied omits output.weight, so lm_head reuses token_embd.weight (as many small models do).
 Weights are in ggml convention (RoPE on adjacent pairs), so ref_forward.py and the
 Rust graph must agree on exactly this definition.
@@ -15,9 +19,10 @@ p.add_argument("out")
 p.add_argument("--layers", type=int, default=4)
 p.add_argument("--seed", type=int, default=0)
 p.add_argument("--tied", action="store_true", help="omit output.weight (lm_head tied to token_embd)")
-p.add_argument("--arch", choices=["llama", "qwen2", "qwen3"], default="llama",
+p.add_argument("--arch", choices=["llama", "qwen2", "qwen3", "qwen35"], default="llama",
                help="qwen2: q/k/v biases and NEOX RoPE (as Qwen2/2.5); qwen3: per-head RMS norm on q and k, "
                     "NEOX RoPE, and a head size that is not embedding / heads (as Qwen3)")
+p.add_argument("--separate", action="store_true", help="qwen35: write attn_qkv + attn_gate and ssm_beta + ssm_alpha (as the 4B and larger files) instead of the fused attn_qkv_gate and ssm_beta_alpha")
 p.add_argument("--rope-freqs", action="store_true", help="add a rope_freqs.weight tensor (Llama 3 RoPE scaling)")
 p.add_argument("--ctx", type=int, default=64, help="context_length to declare (the weights do not depend on it)")
 p.add_argument("--alignment", type=int, default=0, help="GGUF data alignment (default: the format's 32)")
@@ -32,6 +37,14 @@ if a.bytes_vocab:
 HD = E // H
 if a.arch == "qwen3":
     HD = 24  # q is H * HD = 96 wide while the embedding is 64: the head size is stated, not derived
+# qwen35: attention heads of 32 with 8 rotated dims; delta nets with 2 key heads and 4 value heads of
+# 16 (each key head serves value heads h with h % 2 == its index), convolution over 4 tokens.
+ROT = HD
+if a.arch == "qwen35":
+    HD, ROT = 32, 8
+    SS, NG, NV, KCONV = 16, 2, 4, 4
+    KD, VD = SS * NG, SS * NV
+INTERVAL = 4
 rng = np.random.default_rng(a.seed)
 
 def w(*shape, scale=None):
@@ -53,12 +66,22 @@ wr.add_tensor = add_tensor
 wr.add_name("clamor-tiny-llama")
 wr.add_context_length(CTX)
 wr.add_embedding_length(E)
-wr.add_block_count(a.layers)
+wr.add_block_count(a.layers + (1 if a.arch == "qwen35" else 0))
 wr.add_feed_forward_length(FF)
 wr.add_head_count(H)
 wr.add_head_count_kv(HKV)
 wr.add_layer_norm_rms_eps(1e-5)
-wr.add_rope_dimension_count(HD)
+wr.add_rope_dimension_count(ROT)
+if a.arch == "qwen35":
+    wr.add_key_length(HD)
+    wr.add_value_length(HD)
+    wr.add_uint32("qwen35.ssm.conv_kernel", KCONV)
+    wr.add_uint32("qwen35.ssm.state_size", SS)
+    wr.add_uint32("qwen35.ssm.group_count", NG)
+    wr.add_uint32("qwen35.ssm.time_step_rank", NV)
+    wr.add_uint32("qwen35.ssm.inner_size", VD)
+    wr.add_uint32("qwen35.full_attention_interval", INTERVAL)
+    wr.add_uint32("qwen35.nextn_predict_layers", 1)
 if a.arch == "qwen3":
     wr.add_key_length(HD)
     wr.add_value_length(HD)
@@ -84,7 +107,50 @@ if a.bytes_vocab:
     wr.add_eos_token_id(258)
 
 wr.add_tensor("token_embd.weight", w(V, E, scale=0.5))
-for i in range(a.layers):
+def qwen35_block(i, attention):
+    norm = lambda n: (1 + 0.1 * rng.standard_normal(n)).astype(np.float32)
+    wr.add_tensor(f"blk.{i}.attn_norm.weight", norm(E))
+    if attention:
+        # q and its output gate interleaved per head: [q_h (HD), gate_h (HD)] for each head h.
+        wr.add_tensor(f"blk.{i}.attn_q.weight", w(H * HD * 2, E))
+        wr.add_tensor(f"blk.{i}.attn_k.weight", w(HKV * HD, E))
+        wr.add_tensor(f"blk.{i}.attn_v.weight", w(HKV * HD, E))
+        wr.add_tensor(f"blk.{i}.attn_q_norm.weight", (1 + 0.2 * rng.standard_normal(HD)).astype(np.float32))
+        wr.add_tensor(f"blk.{i}.attn_k_norm.weight", (1 + 0.2 * rng.standard_normal(HD)).astype(np.float32))
+        wr.add_tensor(f"blk.{i}.attn_output.weight", w(E, H * HD))
+    else:
+        # Rows: q (KD), k (KD), v (VD), then the output gate z (VD).
+        qkvz = w(2 * KD + 2 * VD, E)
+        # Rows: beta (NV), then alpha (NV).
+        ba = w(2 * NV, E)
+        if a.separate:
+            wr.add_tensor(f"blk.{i}.attn_qkv.weight", np.ascontiguousarray(qkvz[: 2 * KD + VD]))
+            wr.add_tensor(f"blk.{i}.attn_gate.weight", np.ascontiguousarray(qkvz[2 * KD + VD :]))
+            wr.add_tensor(f"blk.{i}.ssm_beta.weight", np.ascontiguousarray(ba[:NV]))
+            wr.add_tensor(f"blk.{i}.ssm_alpha.weight", np.ascontiguousarray(ba[NV:]))
+        else:
+            wr.add_tensor(f"blk.{i}.attn_qkv_gate.weight", qkvz)
+            wr.add_tensor(f"blk.{i}.ssm_beta_alpha.weight", ba)
+        wr.add_tensor(f"blk.{i}.ssm_conv1d.weight", w(2 * KD + VD, KCONV, scale=0.5))
+        wr.add_tensor(f"blk.{i}.ssm_dt.bias", (0.5 * rng.standard_normal(NV)).astype(np.float32))
+        # -exp(A_log): negative, so the state decays.
+        wr.add_tensor(f"blk.{i}.ssm_a", (-np.exp(0.5 * rng.standard_normal(NV))).astype(np.float32))
+        wr.add_tensor(f"blk.{i}.ssm_norm.weight", norm(SS))
+        wr.add_tensor(f"blk.{i}.ssm_out.weight", w(E, VD))
+    wr.add_tensor(f"blk.{i}.post_attention_norm.weight", norm(E))
+    wr.add_tensor(f"blk.{i}.ffn_gate.weight", w(FF, E))
+    wr.add_tensor(f"blk.{i}.ffn_up.weight", w(FF, E))
+    wr.add_tensor(f"blk.{i}.ffn_down.weight", w(E, FF))
+
+for i in range(a.layers if a.arch == "qwen35" else 0):
+    qwen35_block(i, (i + 1) % INTERVAL == 0)
+if a.arch == "qwen35":
+    # The MTP draft block (not part of the model's forward pass).
+    qwen35_block(a.layers, True)
+    wr.add_tensor(f"blk.{a.layers}.nextn.eh_proj.weight", w(E, 2 * E))
+    wr.add_tensor(f"blk.{a.layers}.nextn.enorm.weight", np.ones(E, dtype=np.float32))
+    wr.add_tensor(f"blk.{a.layers}.nextn.hnorm.weight", np.ones(E, dtype=np.float32))
+for i in range(0 if a.arch == "qwen35" else a.layers):
     wr.add_tensor(f"blk.{i}.attn_norm.weight", (1 + 0.1 * rng.standard_normal(E)).astype(np.float32))
     wr.add_tensor(f"blk.{i}.attn_q.weight", w(H * HD, E))
     wr.add_tensor(f"blk.{i}.attn_k.weight", w(HKV * HD, E))

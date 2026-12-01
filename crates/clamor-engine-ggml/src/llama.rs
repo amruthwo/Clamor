@@ -22,6 +22,11 @@
 //! attention whose output is gated by a sigmoid of a second q projection, with RoPE on part of
 //! each head. The files append MTP (draft) blocks after the model's own, which are not run. A
 //! recurrent state cannot be wound back, so these models refuse an earlier position (other than 0).
+//!
+//! `qwen3moe` (Qwen3-30B-A3B, Qwen3-Coder-30B-A3B) is Qwen3 with a mixture-of-experts feed-forward
+//! block: a router scores every expert per token, the top few run (each a SwiGLU block of its own),
+//! and their outputs are added up weighted by the router's (renormalized) probabilities. All of a
+//! layer's experts live in its stage, so splitting by layers works as for dense models.
 use crate::{gguf::GgufFile, sys, Error, Result};
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -50,8 +55,20 @@ pub struct LlamaHparams {
     pub head_dim: u32,
     /// Rotate the two halves of each head (NEOX) rather than adjacent pairs.
     pub rope_neox: bool,
+    /// Mixture of experts (None for dense feed-forward blocks).
+    pub moe: Option<MoeHparams>,
     /// Qwen3.5: the gated delta net layers' sizes (None for attention-only models).
     pub ssm: Option<SsmHparams>,
+}
+
+/// A mixture-of-experts feed-forward block's sizes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MoeHparams {
+    pub experts: u32,
+    /// Experts each token runs.
+    pub used: u32,
+    /// Width of one expert's feed-forward block.
+    pub ff: u32,
 }
 
 /// Sizes of Qwen3.5's gated delta net layers.
@@ -91,7 +108,7 @@ impl LlamaHparams {
         // llama.cpp converts Llama's q/k weights to rotate adjacent pairs; Qwen2 keeps halves.
         let rope_neox = match arch.as_str() {
             "llama" => false,
-            "qwen2" | "qwen3" | "qwen35" => true,
+            "qwen2" | "qwen3" | "qwen35" | "qwen3moe" => true,
             _ => return Err(Error::Gguf(format!("unsupported architecture {arch:?} (supported: {})", crate::ARCHITECTURES.join(", ")))),
         };
         let key = |k: &str| format!("{arch}.{k}");
@@ -106,6 +123,15 @@ impl LlamaHparams {
             .or_else(|| g.tensor_ne("output.weight").map(|ne| ne[1] as u32))
             .or_else(|| g.get_arr_str("tokenizer.ggml.tokens").map(|t| t.len() as u32))
             .ok_or_else(|| Error::Gguf("no vocab size".into()))?;
+        let moe = match (g.get_u32(&key("expert_count")), g.get_u32(&key("expert_used_count"))) {
+            (Some(experts), Some(used)) if experts > 0 => {
+                if used == 0 || used > experts {
+                    return Err(Error::Gguf(format!("{used} of {experts} experts per token?")));
+                }
+                Some(MoeHparams { experts, used, ff: g.get_u32(&key("expert_feed_forward_length")).unwrap_or(0) })
+            }
+            _ => None,
+        };
         let ssm = if arch == "qwen35" {
             Some(SsmHparams {
                 conv_kernel: req("ssm.conv_kernel")?,
@@ -127,6 +153,7 @@ impl LlamaHparams {
         Ok(Self {
             n_layer,
             ssm,
+            moe,
             n_embd,
             n_head,
             n_head_kv: g.get_u32(&key("attention.head_count_kv")).unwrap_or(n_head),
@@ -278,9 +305,20 @@ struct DeltaW {
     out: T,
 }
 
+/// A mixture-of-experts block's weights: the router `[experts, n_embd]` and every expert's
+/// matrices stacked (`[experts, out, in]`).
+struct MoeW {
+    router: T,
+    gate: T,
+    up: T,
+    down: T,
+}
+
 struct LayerW {
     /// Some: a gated delta net layer, and the attention weights below are unused (null).
     delta: Option<DeltaW>,
+    /// Some: the feed-forward block is a mixture of experts (w_gate, w_up, w_down are null).
+    moe: Option<MoeW>,
     attn_norm: T,
     wq: T,
     wk: T,
@@ -414,7 +452,8 @@ pub fn stage_tensors_with(has: impl Fn(&str) -> bool, hp: &LlamaHparams, layers:
             names.push(format!("blk.{l}.ssm_a"));
             continue;
         }
-        for s in ["attn_norm", "attn_q", "attn_k", "attn_v", "attn_output", hp.ffn_norm_name(), "ffn_gate", "ffn_up", "ffn_down"] {
+        let ffn: &[&str] = if hp.moe.is_some() { &["ffn_gate_inp", "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"] } else { &["ffn_gate", "ffn_up", "ffn_down"] };
+        for s in ["attn_norm", "attn_q", "attn_k", "attn_v", "attn_output", hp.ffn_norm_name()].iter().chain(ffn) {
             names.push(format!("blk.{l}.{s}.weight"));
         }
         for s in ["attn_q", "attn_k", "attn_v"] {
@@ -568,9 +607,12 @@ impl LlamaStage {
                         bv: None,
                         q_norm: None,
                         k_norm: None,
+                        moe: None,
                     });
                     continue;
                 }
+                let moe = hp.moe.map(|_| MoeW { router: w("ffn_gate_inp"), gate: w("ffn_gate_exps"), up: w("ffn_up_exps"), down: w("ffn_down_exps") });
+                let dense = |s: &str| if moe.is_some() { null_mut() } else { w(s) };
                 stage.blocks.push(LayerW {
                     delta: None,
                     attn_norm: w("attn_norm"),
@@ -579,14 +621,15 @@ impl LlamaStage {
                     wv: w("attn_v"),
                     wo: w("attn_output"),
                     ffn_norm: w(hp.ffn_norm_name()),
-                    w_gate: w("ffn_gate"),
-                    w_up: w("ffn_up"),
-                    w_down: w("ffn_down"),
+                    w_gate: dense("ffn_gate"),
+                    w_up: dense("ffn_up"),
+                    w_down: dense("ffn_down"),
                     bq: b("attn_q"),
                     bk: b("attn_k"),
                     bv: b("attn_v"),
                     q_norm: by_name.get(&format!("blk.{l}.attn_q_norm.weight")).copied(),
                     k_norm: by_name.get(&format!("blk.{l}.attn_k_norm.weight")).copied(),
+                    moe,
                 });
             }
             stage.rope_freqs = by_name.get("rope_freqs.weight").copied();
@@ -960,10 +1003,32 @@ impl LlamaStage {
                 x = sys::ggml_add(ctx, x, sys::ggml_mul_mat(ctx, w.wo, att));
                 }
 
-                // Feed-forward (SwiGLU).
+                // Feed-forward (SwiGLU), or a mixture of SwiGLU experts.
                 let h = sys::ggml_mul(ctx, sys::ggml_rms_norm(ctx, x, hp.rms_eps), w.ffn_norm);
-                let ff = sys::ggml_swiglu_split(ctx, sys::ggml_mul_mat(ctx, w.w_gate, h), sys::ggml_mul_mat(ctx, w.w_up, h));
-                x = sys::ggml_add(ctx, x, sys::ggml_mul_mat(ctx, w.w_down, ff));
+                if let (Some(m), Some(mh)) = (&w.moe, hp.moe) {
+                    let (ne, used) = (mh.experts as i64, mh.used as i64);
+                    // The router's probabilities [experts, n], the top `used` per token, and their
+                    // weights renormalized to sum to one.
+                    let probs = sys::ggml_soft_max(ctx, sys::ggml_mul_mat(ctx, m.router, h));
+                    let chosen = sys::ggml_argsort_top_k(ctx, probs, used as i32); // [used, n] i32
+                    let wts = sys::ggml_get_rows(ctx, sys::ggml_reshape_3d(ctx, probs, 1, ne, n64), chosen); // [1, used, n]
+                    let wts2 = sys::ggml_reshape_2d(ctx, wts, used, n64);
+                    let wts = sys::ggml_reshape_3d(ctx, sys::ggml_div(ctx, wts2, sys::ggml_sum_rows(ctx, wts2)), 1, used, n64);
+                    // Each token through its own experts: [ff, used, n], then down to [e, used, n].
+                    let h3 = sys::ggml_reshape_3d(ctx, h, e, 1, n64);
+                    let gate = sys::ggml_mul_mat_id(ctx, m.gate, h3, chosen);
+                    let up = sys::ggml_mul_mat_id(ctx, m.up, h3, chosen);
+                    let down = sys::ggml_mul(ctx, sys::ggml_mul_mat_id(ctx, m.down, sys::ggml_swiglu_split(ctx, gate, up), chosen), wts);
+                    // Add up the experts' outputs.
+                    let mut sum = sys::ggml_view_2d(ctx, down, e, n64, (*down).nb[2], 0);
+                    for i in 1..used {
+                        sum = sys::ggml_add(ctx, sum, sys::ggml_view_2d(ctx, down, e, n64, (*down).nb[2], i as usize * (*down).nb[1]));
+                    }
+                    x = sys::ggml_add(ctx, x, sum);
+                } else {
+                    let ff = sys::ggml_swiglu_split(ctx, sys::ggml_mul_mat(ctx, w.w_gate, h), sys::ggml_mul_mat(ctx, w.w_up, h));
+                    x = sys::ggml_add(ctx, x, sys::ggml_mul_mat(ctx, w.w_down, ff));
+                }
                 if trace {
                     sys::ggml_set_output(x);
                     sys::ggml_build_forward_expand(gf, x);

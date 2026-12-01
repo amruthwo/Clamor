@@ -19,7 +19,7 @@ p.add_argument("out")
 p.add_argument("--layers", type=int, default=4)
 p.add_argument("--seed", type=int, default=0)
 p.add_argument("--tied", action="store_true", help="omit output.weight (lm_head tied to token_embd)")
-p.add_argument("--arch", choices=["llama", "qwen2", "qwen3", "qwen35"], default="llama",
+p.add_argument("--arch", choices=["llama", "qwen2", "qwen3", "qwen35", "qwen3moe"], default="llama",
                help="qwen2: q/k/v biases and NEOX RoPE (as Qwen2/2.5); qwen3: per-head RMS norm on q and k, "
                     "NEOX RoPE, and a head size that is not embedding / heads (as Qwen3)")
 p.add_argument("--separate", action="store_true", help="qwen35: write attn_qkv + attn_gate and ssm_beta + ssm_alpha (as the 4B and larger files) instead of the fused attn_qkv_gate and ssm_beta_alpha")
@@ -35,7 +35,7 @@ E, H, HKV, FF, V, CTX = 64, 4, 2, 128, 128, a.ctx
 if a.bytes_vocab:
     V = 259
 HD = E // H
-if a.arch == "qwen3":
+if a.arch in ("qwen3", "qwen3moe"):
     HD = 24  # q is H * HD = 96 wide while the embedding is 64: the head size is stated, not derived
 # qwen35: attention heads of 32 with 8 rotated dims; delta nets with 2 key heads and 4 value heads of
 # 16 (each key head serves value heads h with h % 2 == its index), convolution over 4 tokens.
@@ -45,6 +45,9 @@ if a.arch == "qwen35":
     SS, NG, NV, KCONV = 16, 2, 4, 4
     KD, VD = SS * NG, SS * NV
 INTERVAL = 4
+# qwen3moe (Qwen3-30B-A3B, Qwen3-Coder-30B-A3B): Qwen3's attention; the feed-forward block is 8
+# experts of width 32, of which a router picks 2 per token.
+NEXP, NUSED, FFE = 8, 2, 32
 rng = np.random.default_rng(a.seed)
 
 def w(*shape, scale=None):
@@ -82,7 +85,11 @@ if a.arch == "qwen35":
     wr.add_uint32("qwen35.ssm.inner_size", VD)
     wr.add_uint32("qwen35.full_attention_interval", INTERVAL)
     wr.add_uint32("qwen35.nextn_predict_layers", 1)
-if a.arch == "qwen3":
+if a.arch == "qwen3moe":
+    wr.add_uint32("qwen3moe.expert_count", NEXP)
+    wr.add_uint32("qwen3moe.expert_used_count", NUSED)
+    wr.add_uint32("qwen3moe.expert_feed_forward_length", FFE)
+if a.arch in ("qwen3", "qwen3moe"):
     wr.add_key_length(HD)
     wr.add_value_length(HD)
 wr.add_rope_freq_base(10000.0)
@@ -158,11 +165,18 @@ for i in range(0 if a.arch == "qwen35" else a.layers):
     if a.arch == "qwen2":
         for nm, rows in (("attn_q", H * HD), ("attn_k", HKV * HD), ("attn_v", HKV * HD)):
             wr.add_tensor(f"blk.{i}.{nm}.bias", (0.5 * rng.standard_normal(rows)).astype(np.float32))
-    if a.arch == "qwen3":
+    if a.arch in ("qwen3", "qwen3moe"):
         wr.add_tensor(f"blk.{i}.attn_q_norm.weight", (1 + 0.2 * rng.standard_normal(HD)).astype(np.float32))
         wr.add_tensor(f"blk.{i}.attn_k_norm.weight", (1 + 0.2 * rng.standard_normal(HD)).astype(np.float32))
     wr.add_tensor(f"blk.{i}.attn_output.weight", w(E, H * HD))
     wr.add_tensor(f"blk.{i}.ffn_norm.weight", (1 + 0.1 * rng.standard_normal(E)).astype(np.float32))
+    if a.arch == "qwen3moe":
+        # The router [experts, E], and every expert's matrices stacked: [experts, out, in].
+        wr.add_tensor(f"blk.{i}.ffn_gate_inp.weight", w(NEXP, E, scale=1.0))
+        wr.add_tensor(f"blk.{i}.ffn_gate_exps.weight", w(NEXP, FFE, E))
+        wr.add_tensor(f"blk.{i}.ffn_up_exps.weight", w(NEXP, FFE, E))
+        wr.add_tensor(f"blk.{i}.ffn_down_exps.weight", w(NEXP, E, FFE))
+        continue
     wr.add_tensor(f"blk.{i}.ffn_gate.weight", w(FF, E))
     wr.add_tensor(f"blk.{i}.ffn_up.weight", w(FF, E))
     wr.add_tensor(f"blk.{i}.ffn_down.weight", w(E, FF))

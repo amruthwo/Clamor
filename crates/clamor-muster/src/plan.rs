@@ -115,6 +115,14 @@ pub struct ModelSpec {
     pub hidden_dim: u32,
     /// KV-cache width relative to `hidden_dim` (grouped-query attention makes this small).
     pub kv_ratio: f64,
+    /// Share of the weights one token reads: 1 for dense models; less for a mixture of experts,
+    /// where each token runs only a few experts (what makes them fast for their size).
+    #[serde(default = "all_weights")]
+    pub active: f64,
+}
+
+fn all_weights() -> f64 {
+    1.0
 }
 
 impl ModelSpec {
@@ -126,6 +134,10 @@ impl ModelSpec {
     }
     pub fn per_layer_weight_bytes(&self) -> f64 {
         self.weight_bytes() / self.n_layers as f64
+    }
+    /// Bytes one token reads from a layer's weights (decode speed is bound by this).
+    pub fn per_layer_read_bytes(&self) -> f64 {
+        self.per_layer_weight_bytes() * self.active.clamp(0.01, 1.0)
     }
     /// Weights plus KV cache plus runtime overhead, per layer.
     pub fn per_layer_total_bytes(&self, ctx: u32) -> f64 {
@@ -160,6 +172,7 @@ pub fn catalog(q: Quant) -> Vec<ModelSpec> {
             n_layers,
             hidden_dim,
             kv_ratio: 0.125,
+            active: 1.0,
         })
         .collect()
 }
@@ -364,7 +377,7 @@ fn evaluate<'a>(model: &ModelSpec, ctx: u32, subset: &[&'a PlanNode], topo: Topo
         .iter()
         .enumerate()
         .map(|(i, (n, layers))| {
-            let read = *layers as f64 * model.per_layer_weight_bytes() / (n.mem_bw_gbps * 1e9 * MEM_EFFICIENCY);
+            let read = *layers as f64 * model.per_layer_read_bytes() / (n.mem_bw_gbps * 1e9 * MEM_EFFICIENCY);
             read + hop_seconds(topo, &stages, i, act)
         })
         .sum();
@@ -428,7 +441,7 @@ pub fn plan_model_with(model: &ModelSpec, ctx: u32, nodes: &[PlanNode], topo: To
     let mut prefill_s = 0.0;
     for (i, (n, layers)) in ev.stages.iter().enumerate() {
         let weight = *layers as f64 * model.per_layer_weight_bytes();
-        let read = weight / (n.mem_bw_gbps * 1e9 * MEM_EFFICIENCY);
+        let read = *layers as f64 * model.per_layer_read_bytes() / (n.mem_bw_gbps * 1e9 * MEM_EFFICIENCY);
         let hop = hop_seconds(topo, &ev.stages, i, act);
         read_total += read;
         hop_total += hop;

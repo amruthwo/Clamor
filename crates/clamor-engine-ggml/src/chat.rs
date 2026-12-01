@@ -187,8 +187,25 @@ pub fn template_can_skip_thinking(tok: &Tokenizer) -> bool {
     tok.chat_template.as_deref().is_some_and(|t| t.contains("enable_thinking"))
 }
 
+/// Hugging Face's `{% generation %}...{% endgeneration %}` (transformers' AssistantTracker: it
+/// marks the assistant's text for training masks and renders its body unchanged), which minijinja
+/// does not know. Rewritten as an `if true` block with the same whitespace control, so the output
+/// is exactly what Hugging Face renders. (Qwen3.6's template uses it.)
+fn without_generation_tags(template: &str) -> std::borrow::Cow<'_, str> {
+    use std::sync::LazyLock;
+    static OPEN: LazyLock<fancy_regex::Regex> = LazyLock::new(|| fancy_regex::Regex::new(r"\{%(-?)\s*generation\s*(-?)%\}").unwrap());
+    static CLOSE: LazyLock<fancy_regex::Regex> = LazyLock::new(|| fancy_regex::Regex::new(r"\{%(-?)\s*endgeneration\s*(-?)%\}").unwrap());
+    if !template.contains("generation") {
+        return std::borrow::Cow::Borrowed(template);
+    }
+    let t = OPEN.replace_all(template, "{%${1} if true ${2}%}");
+    std::borrow::Cow::Owned(CLOSE.replace_all(&t, "{%${1} endif ${2}%}").into_owned())
+}
+
 pub fn render_opts(template: Option<&str>, messages: &[ChatMessage], opts: &ChatOptions, bos: &str, eos: &str) -> Result<String> {
     let env = environment();
+    let template = template.map(without_generation_tags);
+    let template = template.as_deref();
     let base = minijinja::context! {
         messages => Value::from(minijinja::value::Serde(messages)),
         tools => opts.tools.as_ref().map(|t| Value::from(minijinja::value::Serde(t))),

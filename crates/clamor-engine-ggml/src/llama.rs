@@ -69,6 +69,8 @@ pub struct MoeHparams {
     pub used: u32,
     /// Width of one expert's feed-forward block.
     pub ff: u32,
+    /// Width of the shared expert every token runs as well (Qwen3.5 MoE), 0 for none.
+    pub shared_ff: u32,
 }
 
 /// Sizes of Qwen3.5's gated delta net layers.
@@ -108,7 +110,7 @@ impl LlamaHparams {
         // llama.cpp converts Llama's q/k weights to rotate adjacent pairs; Qwen2 keeps halves.
         let rope_neox = match arch.as_str() {
             "llama" => false,
-            "qwen2" | "qwen3" | "qwen35" | "qwen3moe" => true,
+            "qwen2" | "qwen3" | "qwen35" | "qwen3moe" | "qwen35moe" => true,
             _ => return Err(Error::Gguf(format!("unsupported architecture {arch:?} (supported: {})", crate::ARCHITECTURES.join(", ")))),
         };
         let key = |k: &str| format!("{arch}.{k}");
@@ -128,11 +130,11 @@ impl LlamaHparams {
                 if used == 0 || used > experts {
                     return Err(Error::Gguf(format!("{used} of {experts} experts per token?")));
                 }
-                Some(MoeHparams { experts, used, ff: g.get_u32(&key("expert_feed_forward_length")).unwrap_or(0) })
+                Some(MoeHparams { experts, used, ff: g.get_u32(&key("expert_feed_forward_length")).unwrap_or(0), shared_ff: g.get_u32(&key("expert_shared_feed_forward_length")).unwrap_or(0) })
             }
             _ => None,
         };
-        let ssm = if arch == "qwen35" {
+        let ssm = if arch == "qwen35" || arch == "qwen35moe" {
             Some(SsmHparams {
                 conv_kernel: req("ssm.conv_kernel")?,
                 state: req("ssm.state_size")?,
@@ -188,11 +190,11 @@ impl LlamaHparams {
     }
     /// Attention's q projection also gives a sigmoid gate for its output (Qwen3.5).
     pub fn gated_attention(&self) -> bool {
-        self.arch == "qwen35"
+        self.arch == "qwen35" || self.arch == "qwen35moe"
     }
     /// The norm before the feed-forward block: Qwen3.5 calls it post_attention_norm.
     fn ffn_norm_name(&self) -> &'static str {
-        if self.arch == "qwen35" {
+        if self.arch == "qwen35" || self.arch == "qwen35moe" {
             "post_attention_norm"
         } else {
             "ffn_norm"
@@ -312,6 +314,9 @@ struct MoeW {
     gate: T,
     up: T,
     down: T,
+    /// The shared expert: its gate `[n_embd]` (one value per token, through a sigmoid) and its
+    /// SwiGLU matrices.
+    shared: Option<[T; 4]>,
 }
 
 struct LayerW {
@@ -413,6 +418,15 @@ pub fn plan_stage_slice(src: &GgufFile, layers: Range<u32>, embed: bool) -> Resu
     src.plan_slice(&names, &[(key.as_str(), hp.n_vocab)])
 }
 
+/// A layer's feed-forward tensors: dense, or a mixture of experts (plus its shared expert).
+fn ffn_names(hp: &LlamaHparams) -> &'static [&'static str] {
+    match hp.moe {
+        Some(m) if m.shared_ff > 0 => &["ffn_gate_inp", "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_inp_shexp", "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp"],
+        Some(_) => &["ffn_gate_inp", "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"],
+        None => &["ffn_gate", "ffn_up", "ffn_down"],
+    }
+}
+
 /// The tensors a stage needs: layers `layers`, plus the embedding if it embeds, the output norm
 /// and lm_head if it holds the last layer, and RoPE frequency factors if it holds any layer.
 /// Shared by the loader and by slice building (`write_stage_slice`), so they always agree.
@@ -445,14 +459,14 @@ pub fn stage_tensors_with(has: impl Fn(&str) -> bool, hp: &LlamaHparams, layers:
             // Converters write the input projections fused or separate (larger files: separate).
             let qkv: &[&str] = if has(&format!("blk.{l}.attn_qkv_gate.weight")) { &["attn_qkv_gate"] } else { &["attn_qkv", "attn_gate"] };
             let ba: &[&str] = if has(&format!("blk.{l}.ssm_beta_alpha.weight")) { &["ssm_beta_alpha"] } else { &["ssm_beta", "ssm_alpha"] };
-            for s in ["attn_norm"].iter().chain(qkv).chain(ba).chain(&["ssm_conv1d", "ssm_norm", "ssm_out", "post_attention_norm", "ffn_gate", "ffn_up", "ffn_down"]) {
+            for s in ["attn_norm"].iter().chain(qkv).chain(ba).chain(&["ssm_conv1d", "ssm_norm", "ssm_out", "post_attention_norm"]).chain(ffn_names(hp)) {
                 names.push(format!("blk.{l}.{s}.weight"));
             }
             names.push(format!("blk.{l}.ssm_dt.bias"));
             names.push(format!("blk.{l}.ssm_a"));
             continue;
         }
-        let ffn: &[&str] = if hp.moe.is_some() { &["ffn_gate_inp", "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"] } else { &["ffn_gate", "ffn_up", "ffn_down"] };
+        let ffn = ffn_names(hp);
         for s in ["attn_norm", "attn_q", "attn_k", "attn_v", "attn_output", hp.ffn_norm_name()].iter().chain(ffn) {
             names.push(format!("blk.{l}.{s}.weight"));
         }
@@ -576,6 +590,14 @@ impl LlamaStage {
             for l in layers.clone() {
                 let w = |s: &str| get(format!("blk.{l}.{s}.weight"));
                 let b = |s: &str| by_name.get(&format!("blk.{l}.{s}.bias")).copied();
+                let moe = hp.moe.map(|m| MoeW {
+                    router: w("ffn_gate_inp"),
+                    gate: w("ffn_gate_exps"),
+                    up: w("ffn_up_exps"),
+                    down: w("ffn_down_exps"),
+                    shared: (m.shared_ff > 0).then(|| [w("ffn_gate_inp_shexp"), w("ffn_gate_shexp"), w("ffn_up_shexp"), w("ffn_down_shexp")]),
+                });
+                let dense = |s: &str| if moe.is_some() { null_mut() } else { w(s) };
                 if hp.is_recurrent(l) {
                     stage.blocks.push(LayerW {
                         delta: Some(DeltaW {
@@ -599,20 +621,18 @@ impl LlamaStage {
                         wv: null_mut(),
                         wo: null_mut(),
                         ffn_norm: w("post_attention_norm"),
-                        w_gate: w("ffn_gate"),
-                        w_up: w("ffn_up"),
-                        w_down: w("ffn_down"),
+                        w_gate: dense("ffn_gate"),
+                        w_up: dense("ffn_up"),
+                        w_down: dense("ffn_down"),
                         bq: None,
                         bk: None,
                         bv: None,
                         q_norm: None,
                         k_norm: None,
-                        moe: None,
+                        moe,
                     });
                     continue;
                 }
-                let moe = hp.moe.map(|_| MoeW { router: w("ffn_gate_inp"), gate: w("ffn_gate_exps"), up: w("ffn_up_exps"), down: w("ffn_down_exps") });
-                let dense = |s: &str| if moe.is_some() { null_mut() } else { w(s) };
                 stage.blocks.push(LayerW {
                     delta: None,
                     attn_norm: w("attn_norm"),
@@ -1023,6 +1043,12 @@ impl LlamaStage {
                     let mut sum = sys::ggml_view_2d(ctx, down, e, n64, (*down).nb[2], 0);
                     for i in 1..used {
                         sum = sys::ggml_add(ctx, sum, sys::ggml_view_2d(ctx, down, e, n64, (*down).nb[2], i as usize * (*down).nb[1]));
+                    }
+                    // The shared expert, which every token runs, scaled by sigmoid(its gate).
+                    if let Some([gi, g, u, d]) = m.shared {
+                        let ff = sys::ggml_swiglu_split(ctx, sys::ggml_mul_mat(ctx, g, h), sys::ggml_mul_mat(ctx, u, h));
+                        let gate = sys::ggml_sigmoid(ctx, sys::ggml_mul_mat(ctx, gi, h)); // [1, n]
+                        sum = sys::ggml_add(ctx, sum, sys::ggml_mul(ctx, sys::ggml_mul_mat(ctx, d, ff), gate));
                     }
                     x = sys::ggml_add(ctx, x, sum);
                 } else {

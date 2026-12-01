@@ -433,7 +433,7 @@ fn architecture_variants_match_reference() {
             assert_eq!(full.hparams().head_dim(), 24, "the stated head size");
         }
         if label == "qwen3moe" {
-            assert_eq!(full.hparams().moe, Some(MoeHparams { experts: 8, used: 2, ff: 32 }));
+            assert_eq!(full.hparams().moe, Some(MoeHparams { experts: 8, used: 2, ff: 32, shared_ff: 0 }));
         }
         let (out, traced) = full.forward_traced(1, 0, LlamaInput::Tokens(&TOKENS)).unwrap();
         for (l, h) in traced.iter().enumerate() {
@@ -496,7 +496,7 @@ fn qwen35_matches_reference() {
     if fixture().is_none() {
         return;
     }
-    qwen35_check(false);
+    qwen35_check("qwen35", false);
 }
 
 /// The same with the input projections stored as separate tensors (as the 4B and larger files).
@@ -505,18 +505,28 @@ fn qwen35_with_separate_projections_matches_reference() {
     if fixture().is_none() {
         return;
     }
-    qwen35_check(true);
+    qwen35_check("qwen35", true);
 }
 
-fn qwen35_check(separate: bool) {
+/// Qwen3.6-35B-A3B's architecture (qwen35moe): the same layers with a mixture of experts (2 of
+/// 8 per token) and a shared expert as the feed-forward block.
+#[test]
+fn qwen35moe_matches_reference() {
+    if fixture().is_none() {
+        return;
+    }
+    qwen35_check("qwen35moe", true);
+}
+
+fn qwen35_check(arch: &str, separate: bool) {
     let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
     let toks = TOKENS.map(|t| t.to_string()).join(",");
-    let dir = std::env::temp_dir().join(format!("clamor-qwen35-{}-{separate}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("clamor-{arch}-{}-{separate}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let model = dir.join("m.gguf").display().to_string();
     let layers = 8u32;
     let py = |args: &[String]| assert!(std::process::Command::new("python3").args(args).status().unwrap().success());
-    let mut gen = vec![format!("{tools}/gen_tiny_llama.py"), model.clone(), "--layers".into(), layers.to_string(), "--arch".into(), "qwen35".into()];
+    let mut gen = vec![format!("{tools}/gen_tiny_llama.py"), model.clone(), "--layers".into(), layers.to_string(), "--arch".into(), arch.into()];
     if separate {
         gen.push("--separate".into());
     }
@@ -535,8 +545,11 @@ fn qwen35_check(separate: bool) {
     let (out, traced) = full.forward_traced(1, 0, LlamaInput::Tokens(&TOKENS)).unwrap();
     assert_eq!(traced.len(), layers as usize);
     for (l, h) in traced.iter().enumerate() {
-        let err = max_err(h, &ref_hidden[l * per..(l + 1) * per]);
-        assert!(err < 1e-4, "layer {l} err {err}");
+        // f32 rounding grows with the values (|hidden| reaches ~9 with experts): relative.
+        let want = &ref_hidden[l * per..(l + 1) * per];
+        let scale = want.iter().fold(1f32, |m, v| m.max(v.abs()));
+        let err = max_err(h, want) / scale;
+        assert!(err < 2e-5, "layer {l} relative err {err}");
     }
     assert!(max_err(&logits(out), &want) < 1e-4, "logits");
 

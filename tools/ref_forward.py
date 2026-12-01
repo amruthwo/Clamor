@@ -55,7 +55,7 @@ def kv(k):
     f = r.fields[k]
     return f.contents()
 arch = str(kv("general.architecture"))
-assert arch in ("llama", "qwen2", "qwen3", "qwen35", "qwen3moe"), f"unsupported architecture {arch}"
+assert arch in ("llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe"), f"unsupported architecture {arch}"
 P = arch + "."
 def kv_or(k, d):
     return kv(k) if k in r.fields else d
@@ -67,7 +67,8 @@ eps = float(kv(P + "attention.layer_norm_rms_epsilon")); base = float(kv(P + "ro
 HD = int(kv(P + "attention.key_length")) if (P + "attention.key_length") in r.fields else E // H
 # Qwen2/3 rotate the two halves of each head (NEOX); llama.cpp's converter permutes Llama's q/k
 # weights so Llama rotates adjacent pairs (NORM).
-NEOX = arch in ("qwen2", "qwen3", "qwen35", "qwen3moe")
+NEOX = arch in ("qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe")
+Q35 = arch in ("qwen35", "qwen35moe")
 # Dimensions of each head that RoPE rotates (Qwen3.5: the first quarter; the rest pass through).
 ROT = int(kv_or(P + "rope.dimension_count", HD))
 # Llama 3 RoPE scaling: frequency i is divided by rope_freqs[i].
@@ -109,16 +110,20 @@ def ffn(l, h):
         for e, wt in zip(top, wts):
             gate, up, down = g("ffn_gate_exps")[e], g("ffn_up_exps")[e], g("ffn_down_exps")[e]
             out[t] += wt * ((silu(gate @ h[t]) * (up @ h[t])) @ down.T)
+    if f"blk.{l}.ffn_gate_inp_shexp.weight" in T:
+        # The shared expert, every token, scaled by sigmoid(its gate).
+        shared = (silu(h @ g("ffn_gate_shexp").T) * (h @ g("ffn_up_shexp").T)) @ g("ffn_down_shexp").T
+        out += shared * sigmoid(h @ g("ffn_gate_inp_shexp"))[:, None]
     return out
 def softplus(x): return np.log1p(np.exp(x))
 
 # Qwen3.5 (qwen35). Every `interval`-th layer is attention; the others are gated delta nets.
-if arch == "qwen35":
+if Q35:
     interval = int(kv_or(P + "full_attention_interval", 4))
     SS = int(kv(P + "ssm.state_size")); NG = int(kv(P + "ssm.group_count")); NV = int(kv(P + "ssm.time_step_rank"))
     KCONV = int(kv(P + "ssm.conv_kernel")); KD, VD = SS * NG, SS * NV
 def is_recurrent(l):
-    return arch == "qwen35" and (l + 1) % interval != 0
+    return Q35 and (l + 1) % interval != 0
 
 def l2norm(x):  # ggml_l2_norm: x / max(|x|, eps)
     return x / np.maximum(np.sqrt((x * x).sum(-1, keepdims=True)), eps)
@@ -172,11 +177,11 @@ def forward(toks):
         if is_recurrent(l):
             x = x + delta_net(l, h)
             h = rms(x, g("post_attention_norm"))
-            x = x + (silu(h @ g("ffn_gate").T) * (h @ g("ffn_up").T)) @ g("ffn_down").T
+            x = x + ffn(l, h)
             hidden.append(x.copy())
             continue
         gate = None
-        if arch == "qwen35":  # q and an output gate, interleaved per head
+        if Q35:  # q and an output gate, interleaved per head
             qg = (h @ g("attn_q").T).reshape(n, H, 2 * HD)
             q, gate = qg[..., :HD], qg[..., HD:].reshape(n, H * HD)
         else:
@@ -194,7 +199,7 @@ def forward(toks):
         if gate is not None:
             att = att * sigmoid(gate)
         x = x + att @ g("attn_output").T
-        h = rms(x, g("post_attention_norm" if arch == "qwen35" else "ffn_norm"))
+        h = rms(x, g("post_attention_norm" if Q35 else "ffn_norm"))
         x = x + ffn(l, h)
         hidden.append(x.copy())
     lm_head = T.get("output.weight", T["token_embd.weight"])  # tied when output.weight is absent

@@ -273,7 +273,10 @@ pub async fn start(cfg: &EngineConfig, a: &Assignment, progress: impl FnMut(u64,
             let marker = gpu_marker(&cfg2.cache_dir);
             let _ = std::fs::create_dir_all(&cfg2.cache_dir);
             let _ = std::fs::write(&marker, name);
-            let loaded = GgmlExecutor::load(&p, layers.clone(), o);
+            // Loaded, then one full-size batch through it (warm_up): a GPU without room for the
+            // stage's working memory fails (or crashes) now, under the marker, not on the first
+            // request.
+            let loaded = GgmlExecutor::load(&p, layers.clone(), o).and_then(|mut e| e.warm_up().map(|_| e));
             let _ = std::fs::remove_file(&marker);
             match loaded {
                 Ok(e) => {

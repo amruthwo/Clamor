@@ -83,6 +83,11 @@ pub struct GgmlExecutor {
 }
 
 impl GgmlExecutor {
+    /// See `LlamaStage::warm_up`.
+    pub fn warm_up(&mut self) -> Result<()> {
+        Ok(self.stage.warm_up()?)
+    }
+
     /// Load layers `layers` of the GGUF model at `path`.
     pub fn load(path: &str, layers: Range<u32>, opts: ExecutorOptions) -> Result<Self> {
         if !matches!(opts.wire, DType::F16 | DType::I8) {

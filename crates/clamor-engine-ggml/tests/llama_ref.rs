@@ -174,6 +174,25 @@ fn the_direct_cpu_route_matches_the_reference() {
     assert!(err < 1e-4, "logits err {err}");
 }
 
+/// warm_up runs a full-size batch through the stage and forgets it: no request is kept, and the
+/// first real request (head and non-head stages) still matches the reference.
+#[test]
+fn warming_up_leaves_nothing_behind() {
+    let Some(f) = fixture() else { return };
+    for d in usable_devices(f) {
+        let mut s = stage(f, 0..N_LAYER, d.index);
+        s.warm_up().unwrap();
+        assert_eq!(s.live_requests(), 0);
+        assert!(max_err(&logits(s.forward(1, 0, LlamaInput::Tokens(&TOKENS)).unwrap()), &f.logits) < tol(&d), "{}", d.name);
+        let mut a = stage(f, 0..2, d.index);
+        let mut b = stage(f, 2..N_LAYER, d.index);
+        a.warm_up().unwrap();
+        b.warm_up().unwrap();
+        let h = hidden(a.forward(1, 0, LlamaInput::Tokens(&TOKENS)).unwrap());
+        assert!(max_err(&logits(b.forward(1, 0, LlamaInput::Hidden(&h)).unwrap()), &f.logits) < tol(&d), "{}: split", d.name);
+    }
+}
+
 #[test]
 fn full_model_matches_reference_per_layer() {
     let Some(f) = fixture() else { return };
@@ -538,6 +557,8 @@ fn qwen35_check(arch: &str, separate: bool) {
     let o = || StageOptions { device: cpu(), n_ctx: 32, ..Default::default() };
 
     let mut full = LlamaStage::load(&model, 0..layers, o()).unwrap();
+    // Warming up must leave the recurrent states empty for the first real request.
+    full.warm_up().unwrap();
     let hp = full.hparams().clone();
     assert_eq!(hp.n_layer, layers, "the MTP block is not one of the model's layers");
     assert!(hp.is_recurrent(0) && !hp.is_recurrent(3) && hp.is_recurrent(4) && !hp.is_recurrent(7));

@@ -410,7 +410,9 @@ pub fn active_share(hp: &LlamaHparams) -> f64 {
     let attention = e * (hp.head_dim * hp.n_head) as f64 * 2.0 + e * hp.kv_dim() as f64 * 2.0;
     let experts = 3.0 * e * m.ff as f64 * m.experts as f64;
     let embeddings = 2.0 * hp.n_vocab as f64 * e;
-    let total = layers * (attention + experts + e * m.experts as f64) + embeddings;
+    // The shared expert (Qwen3.5 MoE) runs for every token.
+    let shared = 3.0 * e * m.shared_ff as f64;
+    let total = layers * (attention + experts + shared + e * m.experts as f64) + embeddings;
     let skipped = layers * 3.0 * e * m.ff as f64 * (m.experts - m.used) as f64;
     ((total - skipped) / total).clamp(0.01, 1.0)
 }
@@ -1037,9 +1039,13 @@ mod tests {
     fn a_mixture_of_experts_reads_a_fraction_of_its_weights() {
         let mut h = hp();
         assert_eq!(active_share(&h), 1.0, "dense");
-        h = LlamaHparams { n_layer: 48, n_embd: 2048, n_head: 32, n_head_kv: 4, head_dim: 128, n_vocab: 151936, moe: Some(clamor_engine_ggml::MoeHparams { experts: 128, used: 8, ff: 768 }), ..h };
+        h = LlamaHparams { n_layer: 48, n_embd: 2048, n_head: 32, n_head_kv: 4, head_dim: 128, n_vocab: 151936, moe: Some(clamor_engine_ggml::MoeHparams { experts: 128, used: 8, ff: 768, shared_ff: 0 }), ..h };
         let a = active_share(&h);
         assert!((0.08..0.13).contains(&a), "{a}");
+        // Qwen3.6-35B-A3B: 8 of 256 experts plus a shared one; about 3B of 35B.
+        h = LlamaHparams { n_layer: 40, n_embd: 2048, n_head: 16, n_head_kv: 2, head_dim: 256, n_vocab: 248320, moe: Some(clamor_engine_ggml::MoeHparams { experts: 256, used: 8, ff: 512, shared_ff: 512 }), ..h };
+        let a = active_share(&h);
+        assert!((0.06..0.12).contains(&a), "{a}");
     }
 
     /// Speculative decoding needs both models to go back over wrong guesses: a model with a

@@ -38,7 +38,15 @@ Guessing costs time too: the draft model has to run, and checking several words 
 model a little longer than checking one. Clamor measures how long each word takes with and without
 guessing, tries the other way now and then, and keeps guessing only while it is at least 5% faster.
 So on one fast device, where guessing tends to lose, it quietly stays off; across slow links, where
-it saves whole trips, it stays on.
+it saves whole trips, it stays on. When it keeps losing, it tries ever less often (after 64 words, then 128,
+256 ... up to every 4096), so a model where it never pays costs almost nothing.
+
+**Measured on a real swarm** (Qwen3-4B split between a laptop on Wi-Fi and a wired desktop, Qwen3-0.6B
+as the draft, all on CPUs): without guessing, 13.5 words a second. Each guessing step took about 200 ms
+longer (the draft model's guesses, and both devices checking 5 words instead of 1), and only a third
+of the guesses were kept, so guessing was slower and Clamor kept it off. A draft helps when a trip
+round the ring is slow compared with the draft's guessing: slow or busy Wi-Fi links, phones in the
+ring, or a draft that runs on a GPU.
 
 ## Settings, for apps
 

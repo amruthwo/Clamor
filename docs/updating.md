@@ -23,7 +23,7 @@ download yourself:
 | AppImage | The AppImage file is replaced and Clamor restarts. |
 | `.rpm` (Fedora, openSUSE) | The new package is installed with `dnf` or `zypper`; your computer asks for your password. Then Clamor restarts. |
 | `.deb` (Debian, Ubuntu) | The same, with `apt`. |
-| Flatpak | The new bundle opens in your software app (Discover, GNOME Software): install it there, then start Clamor again. |
+| Flatpak | Clamor installs the new bundle over itself (`flatpak install --reinstall`, run on your computer, not in the sandbox) and starts again. Installed for all users: it asks for your password. (Software apps such as Bazaar, Discover or GNOME Software cannot update from a bundle: they say "already installed".) |
 | Android (`.apk`) | Android asks "Update this app?": tap **Update**. The first time, Android may ask you to allow Clamor to install apps. |
 
 The swarm keeps running until the update installs. A member device leaves the swarm properly

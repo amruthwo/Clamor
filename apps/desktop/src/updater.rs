@@ -9,7 +9,7 @@
 //! | dmg (macOS)  | swapping the .app bundle from the mounted image, then restarting|
 //! | appimage     | replacing the AppImage file, then restarting                    |
 //! | rpm / deb    | `pkexec dnf/zypper/apt install` (asks for the password)         |
-//! | flatpak      | opening the new bundle in the software app (Discover, Software) |
+//! | flatpak      | `flatpak install --reinstall` of the bundle on the host, restart |
 //! | apk          | handing the APK to Android's installer ("Update this app?")     |
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -152,9 +152,37 @@ pub fn install(current: &str, dir: &Path) -> Result<After, String> {
             swap.map(|_| After::Restart)
         }
         "nsis" => Ok(After::RunInstaller(file)),
-        "flatpak" => Ok(After::Open { file, message: "The new version opened in your software app: install it there, then start Clamor again.".into() }),
+        "flatpak" => {
+            // Software apps cannot do this: a bundle for an app that is installed already is
+            // "already installed" to them (and to plain `flatpak install`), whatever its version.
+            // A reinstall replaces it. Run on the host (flatpak-spawn; the manifest allows
+            // org.freedesktop.Flatpak), into the installation Clamor is in (the system one asks
+            // for the password). The file is under ~/.var/app/<id>/cache: the same path there.
+            let info = std::fs::read_to_string("/.flatpak-info").unwrap_or_default();
+            let st = Command::new("flatpak-spawn")
+                .args(["--host", "flatpak", "install", flatpak_installation(&info), "--reinstall", "-y"])
+                .arg(&file)
+                .output()
+                .map_err(|e| format!("could not run flatpak on the host: {e}"))?;
+            if !st.status.success() {
+                let why = String::from_utf8_lossy(&st.stderr);
+                return Err(format!("flatpak could not install the update: {}", why.trim()));
+            }
+            Ok(After::Restart)
+        }
         "apk" => Ok(After::Open { file, message: "Android asks whether to update Clamor: tap Update.".into() }),
         other => Err(format!("cannot update a {other} installation")),
+    }
+}
+
+/// `--user` or `--system`: the installation this Flatpak runs from (`/.flatpak-info`'s
+/// app-path is under the system's /var/lib/flatpak, or under the person's own).
+fn flatpak_installation(flatpak_info: &str) -> &'static str {
+    let path = flatpak_info.lines().find_map(|l| l.strip_prefix("app-path=")).unwrap_or("");
+    if path.starts_with("/var/lib/flatpak/") {
+        "--system"
+    } else {
+        "--user"
     }
 }
 
@@ -166,6 +194,12 @@ pub fn run_installer(file: &Path) -> Result<(), String> {
 
 /// Start the (new) app again after a moment, so this one can quit first (one instance at a time).
 pub fn relaunch() {
+    // A Flatpak starts the new version through flatpak on the host (this sandbox is the old
+    // version's). Detached, so it survives this app quitting.
+    if let Ok(id) = std::env::var("FLATPAK_ID") {
+        let _ = Command::new("flatpak-spawn").args(["--host", "sh", "-c", &format!("sleep 2; setsid flatpak run {id} >/dev/null 2>&1 &")]).spawn();
+        return;
+    }
     #[cfg(target_os = "macos")]
     if let Some(b) = bundle_path() {
         let _ = Command::new("sh").arg("-c").arg(format!("sleep 2; open -n {:?}", b)).spawn();
@@ -179,5 +213,20 @@ pub fn relaunch() {
             let path = exe.display().to_string().trim_end_matches(" (deleted)").to_string();
             let _ = Command::new("sh").arg("-c").arg(format!("sleep 2; exec {path:?}")).spawn();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::flatpak_installation;
+
+    /// The reinstall goes into the installation Clamor runs from.
+    #[test]
+    fn a_flatpak_updates_where_it_is_installed() {
+        let user = "[Application]\nname=io.github.amruthwo.Clamor\n\n[Instance]\napp-path=/home/m/.local/share/flatpak/app/io.github.amruthwo.Clamor/x86_64/master/abc/files\n";
+        let system = "[Instance]\napp-path=/var/lib/flatpak/app/io.github.amruthwo.Clamor/x86_64/master/abc/files\n";
+        assert_eq!(flatpak_installation(user), "--user");
+        assert_eq!(flatpak_installation(system), "--system");
+        assert_eq!(flatpak_installation(""), "--user");
     }
 }

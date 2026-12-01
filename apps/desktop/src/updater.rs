@@ -5,7 +5,7 @@
 //!
 //! | installed as | installs by                                                    |
 //! |--------------|----------------------------------------------------------------|
-//! | nsis (Win)   | running the new installer (passive), then the app quits         |
+//! | nsis (Win)   | stopping clamor-node, running the new installer (passive), quit |
 //! | dmg (macOS)  | swapping the .app bundle from the mounted image, then restarting|
 //! | appimage     | replacing the AppImage file, then restarting                    |
 //! | rpm / deb    | `pkexec dnf/zypper/apt install` (asks for the password)         |
@@ -85,8 +85,9 @@ fn download(kind: &str, current: &str, dir: &Path) -> Result<PathBuf, String> {
 pub enum After {
     /// Restart (the new version is in place).
     Restart,
-    /// Quit: the installer that was started finishes the job (Windows).
-    Quit,
+    /// Run this installer, then quit (Windows). The caller stops clamor-node first and waits
+    /// for it to exit: while it runs, its files (vulkan-1.dll, itself) cannot be overwritten.
+    RunInstaller(PathBuf),
     /// Another app takes over: open `file` with it (Flatpak's software app, Android's
     /// installer); `message` says what to do there.
     Open { file: PathBuf, message: String },
@@ -150,15 +151,17 @@ pub fn install(current: &str, dir: &Path) -> Result<After, String> {
             let _ = Command::new("hdiutil").args(["detach", "-quiet"]).arg(&mount).status();
             swap.map(|_| After::Restart)
         }
-        "nsis" => {
-            // Passive: a progress window, no questions; it replaces the files once the app has quit.
-            Command::new(&file).arg("/P").spawn().map_err(|e| format!("could not start the installer: {e}"))?;
-            Ok(After::Quit)
-        }
+        "nsis" => Ok(After::RunInstaller(file)),
         "flatpak" => Ok(After::Open { file, message: "The new version opened in your software app: install it there, then start Clamor again.".into() }),
         "apk" => Ok(After::Open { file, message: "Android asks whether to update Clamor: tap Update.".into() }),
         other => Err(format!("cannot update a {other} installation")),
     }
+}
+
+/// Start a downloaded Windows installer: passive (a progress window, no questions); it replaces
+/// the files once the app has quit.
+pub fn run_installer(file: &Path) -> Result<(), String> {
+    Command::new(file).arg("/P").spawn().map(|_| ()).map_err(|e| format!("could not start the installer: {e}"))
 }
 
 /// Start the (new) app again after a moment, so this one can quit first (one instance at a time).

@@ -4,6 +4,7 @@
   verified.
 - [Connecting apps](api.md): the OpenAI-compatible API, API keys, and examples.
 - [Models](models.md): finding, downloading and running models; what Clamor runs today.
+- [Faster replies with a draft model](speculative-decoding.md): speculative decoding, when it helps and how to turn it off.
 - [Device settings](device-settings.md): how much of each device Clamor may use, pausing,
   battery, priority, and where settings are kept.
 - [Clamor Code](clamor-code.md): coding tools (Aider, Continue, opencode, Zed) on your swarm:

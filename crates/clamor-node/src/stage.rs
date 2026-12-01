@@ -336,7 +336,7 @@ pub async fn start(cfg: &EngineConfig, a: &Assignment, progress: impl FnMut(u64,
             })
             .await;
             match loaded {
-                Ok(Ok(d)) => Some(clamor_transport::stage::DraftConfig { drafter: Box::new(d), guesses: DRAFT_GUESSES, n_ctx: a.n_ctx }),
+                Ok(Ok(d)) => Some(clamor_transport::stage::DraftConfig { drafter: Box::new(d), guesses: DRAFT_GUESSES, n_ctx: a.n_ctx, paced: true }),
                 Ok(Err(e)) => {
                     println!("no draft model: {e:#}");
                     None

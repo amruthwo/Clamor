@@ -257,6 +257,11 @@ pub struct PipelineRequest {
     pub attempt: u32,
 }
 
+/// Whether a model can go back to an earlier position (a KV cache can; a recurrent state cannot).
+pub fn can_rewind(hp: &LlamaHparams) -> bool {
+    hp.ssm.is_none()
+}
+
 /// A draft model for `target` (speculative decoding): a model file in `dir` with exactly its
 /// words, at most 1/`at_most` of its size (quick enough to be worth it); the smallest.
 pub fn find_draft(dir: &std::path::Path, target: &str, target_size: u64, tok: &Tokenizer, at_most: u64) -> Option<(std::path::PathBuf, String)> {
@@ -267,6 +272,10 @@ pub fn find_draft(dir: &std::path::Path, target: &str, target_size: u64, tok: &T
         }
         let Ok(path) = stage::resolve_model(dir, &m.name) else { continue };
         let Ok(g) = GgufFile::open(&path.display().to_string()) else { continue };
+        // The draft goes back over its own wrong guesses too.
+        if !LlamaHparams::from_gguf(&g).is_ok_and(|h| can_rewind(&h)) {
+            continue;
+        }
         if Tokenizer::from_gguf(&g).is_ok_and(|t| t.same_words(tok)) {
             best = Some((m.size, path, m.name));
         }
@@ -629,8 +638,10 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
         d.dedup();
         d.len()
     };
+    // Not for models with a recurrent state (Qwen3.5): checking guesses means going back over the
+    // ones that were wrong, which their state cannot do (yet).
     let draft: Option<(std::path::PathBuf, String)> = match (&tokenizer, req.draft, req.group) {
-        (Some(tok), None | Some(true), None) => {
+        (Some(tok), None | Some(true), None) if can_rewind(&hp) => {
             let (dir, tok, name, size) = (engine.models_dir.clone(), tok.clone(), req.model.clone(), info.size);
             let at_most = if on_devices > 1 { 3 } else { 10 };
             tokio::task::spawn_blocking(move || find_draft(&dir, &name, size, &tok, at_most)).await.unwrap_or(None)
@@ -1029,6 +1040,35 @@ mod tests {
         h = LlamaHparams { n_layer: 48, n_embd: 2048, n_head: 32, n_head_kv: 4, head_dim: 128, n_vocab: 151936, moe: Some(clamor_engine_ggml::MoeHparams { experts: 128, used: 8, ff: 768 }), ..h };
         let a = active_share(&h);
         assert!((0.08..0.13).contains(&a), "{a}");
+    }
+
+    /// Speculative decoding needs both models to go back over wrong guesses: a model with a
+    /// recurrent state (Qwen3.5) is never chosen as a draft, though its words match, while a
+    /// small model with a KV cache is.
+    #[test]
+    fn drafts_must_be_able_to_go_back() {
+        let dir = std::env::temp_dir().join(format!("clamor-draft-rewind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+        let make = |name: &str, extra: &[&str]| {
+            let mut args = vec![format!("{tools}/gen_tiny_llama.py"), dir.join(name).display().to_string(), "--bytes-vocab".into()];
+            args.extend(extra.iter().map(|s| s.to_string()));
+            std::process::Command::new("python3").args(&args).output().is_ok_and(|o| o.status.success())
+        };
+        if !make("big.gguf", &["--layers", "40"]) || !make("q35.gguf", &["--arch", "qwen35", "--layers", "1"]) {
+            assert!(std::env::var("CLAMOR_REQUIRE_PY").as_deref() != Ok("1"), "python3 with numpy+gguf is required");
+            return;
+        }
+        let g = GgufFile::open(&dir.join("big.gguf").display().to_string()).unwrap();
+        let (tok, size) = (Tokenizer::from_gguf(&g).unwrap(), std::fs::metadata(dir.join("big.gguf")).unwrap().len());
+        assert!(can_rewind(&LlamaHparams::from_gguf(&g).unwrap()));
+        let q = GgufFile::open(&dir.join("q35.gguf").display().to_string()).unwrap();
+        assert!(!can_rewind(&LlamaHparams::from_gguf(&q).unwrap()));
+        assert_eq!(find_draft(&dir, "big.gguf", size, &tok, 3), None, "the qwen35 model cannot be a draft");
+        assert!(make("small.gguf", &["--layers", "1"]));
+        assert_eq!(find_draft(&dir, "big.gguf", size, &tok, 3).map(|d| d.1), Some("small.gguf".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

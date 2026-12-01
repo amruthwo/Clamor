@@ -102,6 +102,8 @@ pub struct DraftConfig {
     pub guesses: usize,
     /// The context size: no batch may reach past it.
     pub n_ctx: u32,
+    /// Guess only while it is measured faster (`Pacer`); false guesses every step (tests).
+    pub paced: bool,
 }
 
 #[derive(Default)]
@@ -456,7 +458,8 @@ impl<E: StageExecutor> Head<E> {
             self.stats.drafting_now.store(false, Relaxed);
             return Vec::new();
         }
-        let use_it = self.pacer.guess_now(&self.stats);
+        let paced = self.draft.as_ref().is_some_and(|d| d.paced);
+        let use_it = !paced || self.pacer.guess_now(&self.stats);
         self.stats.drafting_now.store(use_it, Relaxed);
         if !use_it {
             return Vec::new();

@@ -159,7 +159,13 @@ impl LlamaHparams {
             n_embd,
             n_head,
             n_head_kv: g.get_u32(&key("attention.head_count_kv")).unwrap_or(n_head),
-            n_ff: req("feed_forward_length")?,
+            // Models whose every layer is a mixture of experts (Qwen3.6) state only the experts'
+            // width.
+            n_ff: match (g.get_u32(&key("feed_forward_length")), moe) {
+                (Some(ff), _) => ff,
+                (None, Some(m)) => m.ff,
+                (None, None) => return Err(Error::Gguf(format!("missing {}", key("feed_forward_length")))),
+            },
             n_vocab,
             n_ctx_train: req("context_length")?,
             n_rot: g.get_u32(&key("rope.dimension_count")).unwrap_or(g.get_u32(&key("attention.key_length")).unwrap_or(n_embd / n_head)),

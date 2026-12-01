@@ -32,12 +32,30 @@ def tensor_f32(t):
     else:
         x = gguf.quants.dequantize(t.data, t.tensor_type).astype(np.float32)
     return x.reshape(tuple(reversed(t.shape.tolist())))
-T = {t.name: tensor_f32(t) for t in r.tensors}
+class Weights(dict):
+    """Tensors as f32, dequantized when first used and only the last few kept: a real model's
+    weights as f32 can be larger than the memory there is (the forward pass goes layer by layer)."""
+    def __init__(self, tensors, keep=40):
+        super().__init__()
+        self.src = {t.name: t for t in tensors}
+        self.order, self.keep = [], keep
+    def __contains__(self, k):
+        return k in self.src
+    def __getitem__(self, k):
+        if not dict.__contains__(self, k):
+            dict.__setitem__(self, k, tensor_f32(self.src[k]))
+            self.order.append(k)
+            if len(self.order) > self.keep:
+                dict.__delitem__(self, self.order.pop(0))
+        return dict.__getitem__(self, k)
+    def get(self, k, d=None):
+        return self[k] if k in self.src else d
+T = Weights(r.tensors)
 def kv(k):
     f = r.fields[k]
     return f.contents()
 arch = str(kv("general.architecture"))
-assert arch in ("llama", "qwen2", "qwen3", "qwen35"), f"unsupported architecture {arch}"
+assert arch in ("llama", "qwen2", "qwen3", "qwen35", "qwen3moe"), f"unsupported architecture {arch}"
 P = arch + "."
 def kv_or(k, d):
     return kv(k) if k in r.fields else d
@@ -49,7 +67,7 @@ eps = float(kv(P + "attention.layer_norm_rms_epsilon")); base = float(kv(P + "ro
 HD = int(kv(P + "attention.key_length")) if (P + "attention.key_length") in r.fields else E // H
 # Qwen2/3 rotate the two halves of each head (NEOX); llama.cpp's converter permutes Llama's q/k
 # weights so Llama rotates adjacent pairs (NORM).
-NEOX = arch in ("qwen2", "qwen3", "qwen35")
+NEOX = arch in ("qwen2", "qwen3", "qwen35", "qwen3moe")
 # Dimensions of each head that RoPE rotates (Qwen3.5: the first quarter; the rest pass through).
 ROT = int(kv_or(P + "rope.dimension_count", HD))
 # Llama 3 RoPE scaling: frequency i is divided by rope_freqs[i].
@@ -75,6 +93,23 @@ def bias(l, name):
     return T.get(f"blk.{l}.{name}.bias", 0.0)
 def silu(x): return x / (1 + np.exp(-x))
 def sigmoid(x): return 1 / (1 + np.exp(-x))
+
+def ffn(l, h):
+    """The feed-forward block: SwiGLU, or (MoE) the router's top experts, weighted."""
+    g = lambda s: T[f"blk.{l}.{s}.weight"]
+    if f"blk.{l}.ffn_gate_inp.weight" not in T:
+        return (silu(h @ g("ffn_gate").T) * (h @ g("ffn_up").T)) @ g("ffn_down").T
+    used = int(kv(P + "expert_used_count"))
+    logits = h @ g("ffn_gate_inp").T  # [n, experts]
+    p = np.exp(logits - logits.max(-1, keepdims=True)); p /= p.sum(-1, keepdims=True)
+    out = np.zeros_like(h)
+    for t in range(h.shape[0]):
+        top = np.argsort(-p[t])[:used]
+        wts = p[t, top] / p[t, top].sum()  # Qwen3 MoE renormalizes the chosen experts' weights
+        for e, wt in zip(top, wts):
+            gate, up, down = g("ffn_gate_exps")[e], g("ffn_up_exps")[e], g("ffn_down_exps")[e]
+            out[t] += wt * ((silu(gate @ h[t]) * (up @ h[t])) @ down.T)
+    return out
 def softplus(x): return np.log1p(np.exp(x))
 
 # Qwen3.5 (qwen35). Every `interval`-th layer is attention; the others are gated delta nets.
@@ -160,7 +195,7 @@ def forward(toks):
             att = att * sigmoid(gate)
         x = x + att @ g("attn_output").T
         h = rms(x, g("post_attention_norm" if arch == "qwen35" else "ffn_norm"))
-        x = x + (silu(h @ g("ffn_gate").T) * (h @ g("ffn_up").T)) @ g("ffn_down").T
+        x = x + ffn(l, h)
         hidden.append(x.copy())
     lm_head = T.get("output.weight", T["token_embd.weight"])  # tied when output.weight is absent
     return hidden, rms(x, T["output_norm.weight"]) @ lm_head.T

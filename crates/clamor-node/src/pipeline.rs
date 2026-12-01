@@ -364,7 +364,21 @@ fn model_spec(name: &str, file_size: u64, hp: &LlamaHparams) -> plan::ModelSpec 
         // the layers that have a KV cache. The factor 2 is margin (the planner assumes f16; the
         // engine's cache was once f32).
         kv_ratio: 2.0 * hp.kv_dim() as f64 / hp.n_embd as f64 * hp.attention_layers(0..hp.n_layer) as f64 / hp.n_layer.max(1) as f64,
+        active: active_share(hp),
     }
+}
+
+/// Share of the weights one token reads: for a mixture of experts, all but the experts it does
+/// not run (counted from the model's sizes: attention, router, experts, embedding and lm_head).
+pub fn active_share(hp: &LlamaHparams) -> f64 {
+    let Some(m) = hp.moe else { return 1.0 };
+    let (e, layers) = (hp.n_embd as f64, hp.n_layer as f64);
+    let attention = e * (hp.head_dim * hp.n_head) as f64 * 2.0 + e * hp.kv_dim() as f64 * 2.0;
+    let experts = 3.0 * e * m.ff as f64 * m.experts as f64;
+    let embeddings = 2.0 * hp.n_vocab as f64 * e;
+    let total = layers * (attention + experts + e * m.experts as f64) + embeddings;
+    let skipped = layers * 3.0 * e * m.ff as f64 * (m.experts - m.used) as f64;
+    ((total - skipped) / total).clamp(0.01, 1.0)
 }
 
 /// The nodes holding `name`. If the coordinator has it, its copy defines the model; otherwise the
@@ -901,7 +915,7 @@ mod tests {
     }
 
     fn hp() -> LlamaHparams {
-        LlamaHparams { n_layer: 4, n_embd: 64, n_head: 4, n_head_kv: 2, n_ff: 128, n_vocab: 128, n_ctx_train: 64, n_rot: 16, rms_eps: 1e-5, rope_freq_base: 1e4, arch: "llama".into(), rope_neox: false, head_dim: 16, ssm: None }
+        LlamaHparams { n_layer: 4, n_embd: 64, n_head: 4, n_head_kv: 2, n_ff: 128, n_vocab: 128, n_ctx_train: 64, n_rot: 16, rms_eps: 1e-5, rope_freq_base: 1e4, arch: "llama".into(), rope_neox: false, head_dim: 16, ssm: None, moe: None }
     }
 
     fn sizes() -> HashMap<String, u64> {
@@ -948,6 +962,17 @@ mod tests {
         let m = stage_memory(&s, &h, 0..4, false, 64).unwrap();
         let state = 4 * (3 * (2 * 32 + 64) + 16 * 16 * 4);
         assert_eq!(m.kv_per_request, 2 * 32 * 64 * 2 + 3 * state, "one attention layer's K+V, three delta net states");
+    }
+
+    /// A mixture of experts reads only the experts it runs: Qwen3-30B-A3B's sizes give about a
+    /// tenth of its weights per token (its name says 3B of 30B active).
+    #[test]
+    fn a_mixture_of_experts_reads_a_fraction_of_its_weights() {
+        let mut h = hp();
+        assert_eq!(active_share(&h), 1.0, "dense");
+        h = LlamaHparams { n_layer: 48, n_embd: 2048, n_head: 32, n_head_kv: 4, head_dim: 128, n_vocab: 151936, moe: Some(clamor_engine_ggml::MoeHparams { experts: 128, used: 8, ff: 768 }), ..h };
+        let a = active_share(&h);
+        assert!((0.08..0.13).contains(&a), "{a}");
     }
 
     #[test]

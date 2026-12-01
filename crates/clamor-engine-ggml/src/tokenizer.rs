@@ -30,10 +30,18 @@ pub mod token_type {
 const GPT2: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
 const LLAMA3: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const QWEN2: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// Qwen3.5: Qwen2's, with combining marks (\p{M}) counted as part of words.
+const QWEN35: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 /// Whether this tokenizer handles a model's `tokenizer.ggml.pre` (its pre-tokenizer).
 pub fn supports_pre(pre: &str) -> bool {
     pre_rules(pre).is_some()
+}
+
+/// Whether the family's tokenizer composes text to NFC first (Hugging Face's tokenizer.json has an
+/// NFC normalizer for every Qwen family; GGUF does not record it).
+fn normalizes_nfc(pre: &str) -> bool {
+    matches!(pre, "qwen2" | "deepseek-r1-qwen" | "qwen35")
 }
 
 /// (regexes applied in sequence, ignore_merges) for a `tokenizer.ggml.pre` value.
@@ -47,6 +55,7 @@ fn pre_rules(pre: &str) -> Option<(&'static [&'static str], bool)> {
         // DeepSeek's R1 distills of Qwen2.5 name their own, but use exactly Qwen2's rules
         // (checked against their tokenizer.json; tests/tokenizer_ref.rs).
         "qwen2" | "deepseek-r1-qwen" => (&[QWEN2], false),
+        "qwen35" => (&[QWEN35], false),
         _ => return None,
     })
 }
@@ -79,6 +88,9 @@ pub struct Tokenizer {
     specials: Vec<(String, u32, bool)>,
     pre: Vec<Regex>,
     ignore_merges: bool,
+    /// Compose text to Unicode NFC before splitting it (Qwen's tokenizers do: "e" + a combining
+    /// accent becomes "é", so decomposed text gives the same tokens as composed text).
+    nfc: bool,
     enc: [char; 256],
     dec: HashMap<char, u8>,
     cache: Mutex<HashMap<String, Vec<u32>>>,
@@ -118,7 +130,7 @@ impl Tokenizer {
         if types.len() != tokens.len() {
             return Err(Error::Gguf(format!("{} token types for {} tokens", types.len(), tokens.len())));
         }
-        let pre = rules.iter().map(|r| Regex::new(r).expect("built-in pre-tokenizer regex")).collect();
+        let pre_rx = rules.iter().map(|r| Regex::new(r).expect("built-in pre-tokenizer regex")).collect();
         let ids = tokens.iter().enumerate().map(|(i, t)| (t.clone(), i as u32)).collect();
         let mut ranks = HashMap::with_capacity(merges.len());
         for (r, m) in merges.iter().enumerate() {
@@ -134,7 +146,7 @@ impl Tokenizer {
             .collect();
         specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.1.cmp(&b.1)));
         let (enc, dec) = byte_alphabet();
-        Ok(Self { tokens, types, ids, ranks, specials, pre, ignore_merges, enc, dec, cache: Mutex::new(HashMap::new()), bos: None, eos: None, eot: None, add_bos: false, chat_template: None })
+        Ok(Self { tokens, types, ids, ranks, specials, pre: pre_rx, ignore_merges, nfc: normalizes_nfc(pre), enc, dec, cache: Mutex::new(HashMap::new()), bos: None, eos: None, eot: None, add_bos: false, chat_template: None })
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -185,6 +197,14 @@ impl Tokenizer {
             match f {
                 Err(id) => out.push(id),
                 Ok(t) => {
+                    let composed: String;
+                    let t = if self.nfc && !unicode_normalization::is_nfc(t) {
+                        use unicode_normalization::UnicodeNormalization;
+                        composed = t.nfc().collect();
+                        composed.as_str()
+                    } else {
+                        t
+                    };
                     for piece in self.pre_tokenize(t) {
                         self.bpe(piece, &mut out);
                     }

@@ -18,6 +18,8 @@ const CORPUS: &[&str] = &[
     "Emoji: 😀👍🏽👨‍👩‍👧‍👦 🇳🇿 ❤️",
     "中文测试：你好，世界。日本語のテキスト。한국어 문장.",
     "Ünïcödé àccénts naïve café façade Æsir straße",
+    // Combining marks inside words (Qwen3.5 counts them as letters; Qwen2's rule splits there).
+    "cafe\u{301} nai\u{308}ve नमस्ते दुनिया ภาษาไทย 'su\u{301}per'",
     "العربية من اليمين إلى اليسار",
     "fn main() {\n    println!(\"{}\", x.iter().map(|v| v * 2).sum::<i32>());\n}\n",
     "def f(x):\n\treturn {'a': [1, 2, 3], \"b\": None}  # comment\n",
@@ -42,6 +44,7 @@ const FAMILIES: &[Family] = &[
     Family { repo: "Qwen/Qwen2.5-0.5B-Instruct", pre: "qwen2" },
     Family { repo: "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B", pre: "deepseek-r1-qwen" },
     Family { repo: "Qwen/Qwen3-0.6B", pre: "qwen2" },
+    Family { repo: "Qwen/Qwen3.5-0.8B", pre: "qwen35" },
     Family { repo: "unsloth/Llama-3.2-1B-Instruct", pre: "llama-bpe" },
     Family { repo: "openai-community/gpt2", pre: "gpt2" },
 ];
@@ -105,9 +108,12 @@ fn matches_hugging_face_on_every_supported_family() {
                     failures.push(format!("  [{key}] {text:?}\n    got  {got:?}\n    want {want:?}"));
                 }
             }
-            // Round trip: decoding the plain ids gives the text back exactly.
+            // Round trip: decoding the plain ids gives the text back exactly (composed to NFC for
+            // the families whose tokenizer does that first, as Hugging Face's does).
             let back = tok.decode(&tok.encode(text, false), false);
-            if back != text {
+            let nfc = matches!(f.pre, "qwen2" | "deepseek-r1-qwen" | "qwen35");
+            let expect: String = if nfc { unicode_normalization::UnicodeNormalization::nfc(text).collect() } else { text.to_string() };
+            if back != expect {
                 failures.push(format!("  [roundtrip] {text:?} -> {back:?}"));
             }
         }

@@ -20,6 +20,7 @@ anyhow = "1.0.104"
 bytes = "1.12.1"
 clamor-transport = { path = "../clamor-transport" }
 fancy-regex = "0.14"
+unicode-normalization = "0.1.26"
 minijinja = { version = "3.1.0", features = ["json", "loop_controls", "serde", "preserve_order"] }
 minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }
 serde = { version = "1", features = ["derive"] }

@@ -1760,3 +1760,57 @@ fn auto_sends_each_question_to_the_model_that_suits_it() {
         assert_eq!((st, r["model"].as_str()), (200, Some(want)), "{q}: {r}");
     }
 }
+
+/// Qwen3.5 (gated delta nets + gated attention) split between the coordinator and a member: the
+/// ring writes numpy's greedy reply word for word, every time (each request starts from an empty
+/// recurrent state), and planner-chosen layouts work too.
+#[test]
+fn a_qwen35_model_runs_split_across_devices() {
+    let dir = std::env::temp_dir().join(format!("clamor-node-qwen35-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+    let model = dir.join("q35.gguf").display().to_string();
+    let py = |args: Vec<String>| Command::new("python3").args(&args).output().map(|o| o.status.success()).unwrap_or(false);
+    let ok = py(vec![format!("{tools}/gen_tiny_llama.py"), model.clone(), "--layers".into(), "8".into(), "--arch".into(), "qwen35".into(), "--bytes-vocab".into(), "--ctx".into(), "4096".into()])
+        && py(vec![format!("{tools}/ref_forward.py"), model.clone(), dir.join("ref.npz").display().to_string(), "--tokens".into(), PROMPT.map(|t| t.to_string()).join(","), "--generate".into(), N_GEN.to_string(), "--raw".into(), dir.join("ref").display().to_string()]);
+    if !ok {
+        assert!(std::env::var("CLAMOR_REQUIRE_PY").as_deref() != Ok("1"), "python3 with numpy+gguf is required");
+        return;
+    }
+    let greedy: Vec<u32> = std::fs::read_to_string(dir.join("ref/generated.txt")).unwrap().split(',').map(|t| t.parse().unwrap()).collect();
+    let models = dir.display().to_string();
+    let (ctrl, portal, data) = (free_port(), free_port(), free_port_run(4));
+    let (ctrl_s, portal_s, data_s) = (format!("127.0.0.1:{ctrl}"), format!("127.0.0.1:{portal}"), data.to_string());
+    let coord = spawn(&dir, "coordinator", &["coordinator", "--swarm", "t", "--passphrase", "tiny-test-words", "--id", "coord", "--bind", &ctrl_s, "--portal", &portal_s, "--models", &models, "--data-port", &data_s, "--quick-bench", "--no-update-check", "--config-dir", &cfg_dir(&dir, "coordinator"), "--participation", "full", "--allow-battery"]);
+    wait_for("the portal", Duration::from_secs(120), &[&coord], || TcpStream::connect(("127.0.0.1", portal)).is_ok());
+    let a = spawn(&dir, "a", &["join", &ctrl_s, "--passphrase", "tiny-test-words", "--id", "a", "--models", &models, "--no-update-check", "--config-dir", &cfg_dir(&dir, "a"), "--participation", "full", "--allow-battery"]);
+    let all = [&coord, &a];
+    wait_for("a's muster", Duration::from_secs(120), &all, || {
+        let (_, r) = http(portal, "GET", "/api/roster", None);
+        r["nodes"].as_array().is_some_and(|ns| ns.iter().any(|n| n["id"] == "a" && n["state"] == "ready"))
+    });
+    let start = |body: Value| {
+        let (st, r) = http(portal, "POST", "/api/pipeline", Some(body));
+        assert_eq!(st, 200, "{r}");
+        wait_for("the model", Duration::from_secs(180), &all, || {
+            let (_, r) = http(portal, "GET", "/api/pipeline", None);
+            assert!(r["failure"].is_null(), "pipeline failed: {r}");
+            r["ready"] == true
+        });
+    };
+    let generate = || {
+        let (st, r) = http(portal, "POST", "/api/generate", Some(json!({ "tokens": PROMPT, "max_new": N_GEN })));
+        assert_eq!(st, 200, "{r}");
+        r["tokens"].as_array().unwrap().iter().map(|t| t.as_u64().unwrap() as u32).collect::<Vec<u32>>()
+    };
+    // Split just before an attention layer (3) and after it: delta nets on both devices.
+    start(json!({ "model": "q35.gguf", "ctx": 64, "stages": [{ "node": "coord", "layers": [0, 3] }, { "node": "a", "layers": [3, 8] }] }));
+    assert_eq!(generate(), greedy, "split 0..3 | 3..8");
+    assert_eq!(generate(), greedy, "a second request starts from an empty state");
+    // The planner's own layout (it must count the model's 8 layers, not the MTP block).
+    start(json!({ "model": "q35.gguf", "ctx": 256 }));
+    let (_, p) = http(portal, "GET", "/api/pipeline", None);
+    assert_eq!(p["pipeline"]["n_layer"], 8, "{p}");
+    assert_eq!(generate(), greedy, "planned layout");
+}

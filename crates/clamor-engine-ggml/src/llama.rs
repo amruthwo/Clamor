@@ -14,6 +14,14 @@
 //! Architectures: `llama` (Llama 1-3, SmolLM, ...) and `qwen2` (Qwen2/2.5), which adds q/k/v
 //! biases and rotates the two halves of each head (NEOX RoPE). Llama 3's RoPE scaling comes as a
 //! `rope_freqs.weight` tensor of per-frequency divisors, which ggml's rope takes directly.
+//! `qwen3` adds per-head RMS norms on q and k.
+//!
+//! `qwen35` (Qwen3.5/3.8) is a hybrid: three of every four layers are gated delta nets, which keep
+//! a fixed-size recurrent state per request (a short convolution's last inputs, and one
+//! `[state x state]` matrix per value head) instead of a growing KV cache; every fourth layer is
+//! attention whose output is gated by a sigmoid of a second q projection, with RoPE on part of
+//! each head. The files append MTP (draft) blocks after the model's own, which are not run. A
+//! recurrent state cannot be wound back, so these models refuse an earlier position (other than 0).
 use crate::{gguf::GgufFile, sys, Error, Result};
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -42,6 +50,39 @@ pub struct LlamaHparams {
     pub head_dim: u32,
     /// Rotate the two halves of each head (NEOX) rather than adjacent pairs.
     pub rope_neox: bool,
+    /// Qwen3.5: the gated delta net layers' sizes (None for attention-only models).
+    pub ssm: Option<SsmHparams>,
+}
+
+/// Sizes of Qwen3.5's gated delta net layers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SsmHparams {
+    /// Tokens the convolution looks at (its state keeps one fewer).
+    pub conv_kernel: u32,
+    /// Size of each key and value head (the state is `state x state` per value head).
+    pub state: u32,
+    /// Key heads, and value heads (each key head serves value heads `j` with `j % key_heads`).
+    pub key_heads: u32,
+    pub value_heads: u32,
+    /// Every `interval`-th layer (counting from 1) is attention; the others are delta nets.
+    pub interval: u32,
+}
+
+impl SsmHparams {
+    pub fn key_dim(&self) -> u32 {
+        self.state * self.key_heads
+    }
+    pub fn value_dim(&self) -> u32 {
+        self.state * self.value_heads
+    }
+    /// Channels of the convolution: q, k and v.
+    pub fn conv_dim(&self) -> u32 {
+        2 * self.key_dim() + self.value_dim()
+    }
+    /// Bytes of one request's state in one delta net layer (f32).
+    pub fn state_bytes(&self) -> u64 {
+        4 * ((self.conv_kernel - 1) as u64 * self.conv_dim() as u64 + (self.state * self.state * self.value_heads) as u64)
+    }
 }
 
 impl LlamaHparams {
@@ -50,7 +91,7 @@ impl LlamaHparams {
         // llama.cpp converts Llama's q/k weights to rotate adjacent pairs; Qwen2 keeps halves.
         let rope_neox = match arch.as_str() {
             "llama" => false,
-            "qwen2" | "qwen3" => true,
+            "qwen2" | "qwen3" | "qwen35" => true,
             _ => return Err(Error::Gguf(format!("unsupported architecture {arch:?} (supported: {})", crate::ARCHITECTURES.join(", ")))),
         };
         let key = |k: &str| format!("{arch}.{k}");
@@ -65,8 +106,27 @@ impl LlamaHparams {
             .or_else(|| g.tensor_ne("output.weight").map(|ne| ne[1] as u32))
             .or_else(|| g.get_arr_str("tokenizer.ggml.tokens").map(|t| t.len() as u32))
             .ok_or_else(|| Error::Gguf("no vocab size".into()))?;
+        let ssm = if arch == "qwen35" {
+            Some(SsmHparams {
+                conv_kernel: req("ssm.conv_kernel")?,
+                state: req("ssm.state_size")?,
+                key_heads: req("ssm.group_count")?,
+                value_heads: req("ssm.time_step_rank")?,
+                interval: g.get_u32(&key("full_attention_interval")).unwrap_or(4).max(1),
+            })
+        } else {
+            None
+        };
+        if let Some(s) = ssm {
+            if s.conv_kernel < 2 || s.state == 0 || s.key_heads == 0 || s.value_heads % s.key_heads != 0 {
+                return Err(Error::Gguf(format!("unusual delta net sizes {s:?}")));
+            }
+        }
+        // Qwen3.5 files count their MTP (draft) blocks in block_count; they come last.
+        let n_layer = req("block_count")?.saturating_sub(g.get_u32(&key("nextn_predict_layers")).unwrap_or(0));
         Ok(Self {
-            n_layer: req("block_count")?,
+            n_layer,
+            ssm,
             n_embd,
             n_head,
             n_head_kv: g.get_u32(&key("attention.head_count_kv")).unwrap_or(n_head),
@@ -83,6 +143,33 @@ impl LlamaHparams {
     }
     pub fn head_dim(&self) -> u32 {
         self.head_dim
+    }
+    /// Layer `l` is a gated delta net (Qwen3.5), not attention.
+    pub fn is_recurrent(&self, l: u32) -> bool {
+        self.ssm.is_some_and(|s| (l + 1) % s.interval != 0)
+    }
+    /// How many of `layers` are attention layers (with a KV cache).
+    pub fn attention_layers(&self, layers: Range<u32>) -> u32 {
+        layers.filter(|&l| !self.is_recurrent(l)).count() as u32
+    }
+    /// Bytes of one request's recurrent state in `layers` (their delta net layers).
+    pub fn recurrent_bytes(&self, layers: Range<u32>) -> u64 {
+        match self.ssm {
+            Some(s) => (layers.len() as u64 - self.attention_layers(layers) as u64) * s.state_bytes(),
+            None => 0,
+        }
+    }
+    /// Attention's q projection also gives a sigmoid gate for its output (Qwen3.5).
+    pub fn gated_attention(&self) -> bool {
+        self.arch == "qwen35"
+    }
+    /// The norm before the feed-forward block: Qwen3.5 calls it post_attention_norm.
+    fn ffn_norm_name(&self) -> &'static str {
+        if self.arch == "qwen35" {
+            "post_attention_norm"
+        } else {
+            "ffn_norm"
+        }
     }
     /// Width of one layer's K (or V) row: all KV heads for one position.
     pub fn kv_dim(&self) -> u32 {
@@ -170,7 +257,30 @@ pub enum LlamaOutput {
     Logits(Vec<f32>),
 }
 
+/// An input projection stored fused (one matrix, outputs one after the other) or as two.
+#[derive(Clone, Copy)]
+enum Proj {
+    Fused(T),
+    Pair(T, T),
+}
+
+/// A gated delta net layer's weights (Qwen3.5).
+struct DeltaW {
+    /// q, k, v (the convolution's input), then the output gate z.
+    qkvz: Proj,
+    /// beta, then alpha (per value head).
+    beta_alpha: Proj,
+    conv: T,
+    dt_bias: T,
+    /// -exp(A_log), per value head.
+    a: T,
+    norm: T,
+    out: T,
+}
+
 struct LayerW {
+    /// Some: a gated delta net layer, and the attention weights below are unused (null).
+    delta: Option<DeltaW>,
     attn_norm: T,
     wq: T,
     wk: T,
@@ -192,9 +302,13 @@ struct LayerW {
 struct KvCache {
     ctx: *mut sys::ggml_context,
     buf: sys::ggml_backend_buffer_t,
-    /// Per local layer: `[kv_dim, n_ctx]`.
+    /// Per local layer: `[kv_dim, n_ctx]` (null for delta net layers).
     k: Vec<T>,
     v: Vec<T>,
+    /// Per local delta net layer (null for attention layers): the convolution's last inputs
+    /// `[conv_kernel - 1, conv_dim]`, and the recurrent state `[state, state, value_heads]`.
+    conv: Vec<T>,
+    ssm: Vec<T>,
     n_past: u32,
 }
 impl Drop for KvCache {
@@ -289,7 +403,18 @@ pub fn stage_tensors_with(has: impl Fn(&str) -> bool, hp: &LlamaHparams, layers:
         names.push("token_embd.weight".into());
     }
     for l in layers.clone() {
-        for s in ["attn_norm", "attn_q", "attn_k", "attn_v", "attn_output", "ffn_norm", "ffn_gate", "ffn_up", "ffn_down"] {
+        if hp.is_recurrent(l) {
+            // Converters write the input projections fused or separate (larger files: separate).
+            let qkv: &[&str] = if has(&format!("blk.{l}.attn_qkv_gate.weight")) { &["attn_qkv_gate"] } else { &["attn_qkv", "attn_gate"] };
+            let ba: &[&str] = if has(&format!("blk.{l}.ssm_beta_alpha.weight")) { &["ssm_beta_alpha"] } else { &["ssm_beta", "ssm_alpha"] };
+            for s in ["attn_norm"].iter().chain(qkv).chain(ba).chain(&["ssm_conv1d", "ssm_norm", "ssm_out", "post_attention_norm", "ffn_gate", "ffn_up", "ffn_down"]) {
+                names.push(format!("blk.{l}.{s}.weight"));
+            }
+            names.push(format!("blk.{l}.ssm_dt.bias"));
+            names.push(format!("blk.{l}.ssm_a"));
+            continue;
+        }
+        for s in ["attn_norm", "attn_q", "attn_k", "attn_v", "attn_output", hp.ffn_norm_name(), "ffn_gate", "ffn_up", "ffn_down"] {
             names.push(format!("blk.{l}.{s}.weight"));
         }
         for s in ["attn_q", "attn_k", "attn_v"] {
@@ -412,13 +537,48 @@ impl LlamaStage {
             for l in layers.clone() {
                 let w = |s: &str| get(format!("blk.{l}.{s}.weight"));
                 let b = |s: &str| by_name.get(&format!("blk.{l}.{s}.bias")).copied();
+                if hp.is_recurrent(l) {
+                    stage.blocks.push(LayerW {
+                        delta: Some(DeltaW {
+                            qkvz: match by_name.get(&format!("blk.{l}.attn_qkv_gate.weight")) {
+                                Some(&t) => Proj::Fused(t),
+                                None => Proj::Pair(w("attn_qkv"), w("attn_gate")),
+                            },
+                            beta_alpha: match by_name.get(&format!("blk.{l}.ssm_beta_alpha.weight")) {
+                                Some(&t) => Proj::Fused(t),
+                                None => Proj::Pair(w("ssm_beta"), w("ssm_alpha")),
+                            },
+                            conv: w("ssm_conv1d"),
+                            dt_bias: get(format!("blk.{l}.ssm_dt.bias")),
+                            a: get(format!("blk.{l}.ssm_a")),
+                            norm: w("ssm_norm"),
+                            out: w("ssm_out"),
+                        }),
+                        attn_norm: w("attn_norm"),
+                        wq: null_mut(),
+                        wk: null_mut(),
+                        wv: null_mut(),
+                        wo: null_mut(),
+                        ffn_norm: w("post_attention_norm"),
+                        w_gate: w("ffn_gate"),
+                        w_up: w("ffn_up"),
+                        w_down: w("ffn_down"),
+                        bq: None,
+                        bk: None,
+                        bv: None,
+                        q_norm: None,
+                        k_norm: None,
+                    });
+                    continue;
+                }
                 stage.blocks.push(LayerW {
+                    delta: None,
                     attn_norm: w("attn_norm"),
                     wq: w("attn_q"),
                     wk: w("attn_k"),
                     wv: w("attn_v"),
                     wo: w("attn_output"),
-                    ffn_norm: w("ffn_norm"),
+                    ffn_norm: w(hp.ffn_norm_name()),
                     w_gate: w("ffn_gate"),
                     w_up: w("ffn_up"),
                     w_down: w("ffn_down"),
@@ -472,6 +632,12 @@ impl LlamaStage {
         }
     }
 
+    /// Whether `rewind` can go back to any position. Not with recurrent (delta net) layers: their
+    /// state holds every token so far, and only a restart from 0 is possible.
+    pub fn can_rewind(&self) -> bool {
+        self.hp.ssm.is_none()
+    }
+
     /// Free `request`'s KV cache. Unknown ids are ignored.
     pub fn release(&mut self, request: u64) {
         self.caches.remove(&request);
@@ -515,16 +681,27 @@ impl LlamaStage {
             let n = self.blocks.len();
             if n == 0 {
                 // Embedding-only head: nothing to cache, but track the position.
-                self.caches.insert(request, KvCache { ctx: null_mut(), buf: null_mut(), k: Vec::new(), v: Vec::new(), n_past: 0 });
+                self.caches.insert(request, KvCache { ctx: null_mut(), buf: null_mut(), k: Vec::new(), v: Vec::new(), conv: Vec::new(), ssm: Vec::new(), n_past: 0 });
                 return Ok(self.caches.get_mut(&request).unwrap());
             }
             unsafe {
                 let ctx = sys::ggml_init(sys::ggml_init_params { mem_size: sys::ggml_tensor_overhead() * 2 * n, mem_buffer: null_mut(), no_alloc: true });
-                let mut k = Vec::with_capacity(n);
-                let mut v = Vec::with_capacity(n);
-                for _ in 0..n {
-                    k.push(sys::ggml_new_tensor_2d(ctx, self.kv_type.ggml(), self.hp.kv_dim() as i64, self.n_ctx as i64));
-                    v.push(sys::ggml_new_tensor_2d(ctx, self.kv_type.ggml(), self.hp.kv_dim() as i64, self.n_ctx as i64));
+                let (mut k, mut v, mut conv, mut ssm) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+                for b in &self.blocks {
+                    match (&b.delta, self.hp.ssm) {
+                        (Some(_), Some(s)) => {
+                            k.push(null_mut());
+                            v.push(null_mut());
+                            conv.push(sys::ggml_new_tensor_2d(ctx, sys::ggml_type::GGML_TYPE_F32, (s.conv_kernel - 1) as i64, s.conv_dim() as i64));
+                            ssm.push(sys::ggml_new_tensor_4d(ctx, sys::ggml_type::GGML_TYPE_F32, s.state as i64, s.state as i64, s.value_heads as i64, 1));
+                        }
+                        _ => {
+                            k.push(sys::ggml_new_tensor_2d(ctx, self.kv_type.ggml(), self.hp.kv_dim() as i64, self.n_ctx as i64));
+                            v.push(sys::ggml_new_tensor_2d(ctx, self.kv_type.ggml(), self.hp.kv_dim() as i64, self.n_ctx as i64));
+                            conv.push(null_mut());
+                            ssm.push(null_mut());
+                        }
+                    }
                 }
                 let buf = sys::ggml_backend_alloc_ctx_tensors(ctx, self.backend);
                 if buf.is_null() {
@@ -532,8 +709,9 @@ impl LlamaStage {
                     return Err(Error::Ggml("cannot allocate KV cache".into()));
                 }
                 // Unwritten cells are masked out, but NaN garbage times a zero weight is still NaN.
+                // Recurrent states start from zero.
                 sys::ggml_backend_buffer_clear(buf, 0);
-                self.caches.insert(request, KvCache { ctx, buf, k, v, n_past: 0 });
+                self.caches.insert(request, KvCache { ctx, buf, k, v, conv, ssm, n_past: 0 });
             }
         }
         Ok(self.caches.get_mut(&request).unwrap())
@@ -608,9 +786,17 @@ impl LlamaStage {
         let n_ctx = self.n_ctx;
         let past = self.n_past(request);
         if pos < past {
-            // Back to an earlier position (speculative decoding: guesses the model did not keep).
-            // Reads only reach pos + n, and the batch overwrites the cells it needs.
-            self.rewind(request, pos);
+            if !self.can_rewind() {
+                if pos != 0 {
+                    return Err(Error::Ggml(format!("request {request}: this model cannot go back to position {pos} (it keeps a running state, not a cache of every word)")));
+                }
+                // Starting over: the recurrent states go back to zero.
+                self.release(request);
+            } else {
+                // Back to an earlier position (speculative decoding: guesses the model did not
+                // keep). Reads only reach pos + n, and the batch overwrites the cells it needs.
+                self.rewind(request, pos);
+            }
         } else if pos != past {
             return Err(Error::Ggml(format!("request {request}: got position {pos}, but {past} tokens are cached")));
         }
@@ -618,12 +804,12 @@ impl LlamaStage {
             return Err(Error::Ggml(format!("request {request}: context full ({} > {n_ctx})", pos + n)));
         }
         let n_kv = (pos + n) as i64;
-        let (kc, vc) = {
+        let (kc, vc, conv_st, ssm_st) = {
             let kv = self.kv_for(request)?;
-            (kv.k.clone(), kv.v.clone())
+            (kv.k.clone(), kv.v.clone(), kv.conv.clone(), kv.ssm.clone())
         };
 
-        let graph_size = 64 * self.blocks.len() + 64;
+        let graph_size = 128 * self.blocks.len() + 64;
         unsafe {
             let ctx = sys::ggml_init(sys::ggml_init_params {
                 mem_size: sys::ggml_tensor_overhead() * graph_size + sys::ggml_graph_overhead_custom(graph_size, false),
@@ -666,12 +852,65 @@ impl LlamaStage {
             };
 
             let mut traced = Vec::new();
+            // Positions and the mask are graph inputs only when an attention layer runs.
+            let mut any_attention = false;
             for (li, w) in self.blocks.iter().enumerate() {
                 if !runs(li) {
                     continue;
                 }
-                // Attention.
+                any_attention |= w.delta.is_none();
                 let h = sys::ggml_mul(ctx, sys::ggml_rms_norm(ctx, x, hp.rms_eps), w.attn_norm);
+                if let (Some(d), Some(s)) = (&w.delta, hp.ssm) {
+                    // Gated delta net (Qwen3.5); see tools/ref_forward.py's delta_net.
+                    let f = 4usize;
+                    let (st, ng, nv, kc1) = (s.state as i64, s.key_heads as i64, s.value_heads as i64, (s.conv_kernel - 1) as i64);
+                    let (kd, vd, c) = (s.key_dim() as i64, s.value_dim() as i64, s.conv_dim() as i64);
+                    // q, k, v for the convolution ([c, n]), and the output gate z ([st, nv, n]).
+                    let (mixed, z) = match d.qkvz {
+                        Proj::Fused(wt) => {
+                            let qkvz = sys::ggml_mul_mat(ctx, wt, h); // [2kd + 2vd, n]
+                            (sys::ggml_view_2d(ctx, qkvz, c, n64, (*qkvz).nb[1], 0), sys::ggml_cont(ctx, sys::ggml_view_3d(ctx, qkvz, st, nv, n64, st as usize * f, (*qkvz).nb[1], c as usize * f)))
+                        }
+                        Proj::Pair(wqkv, wz) => (sys::ggml_mul_mat(ctx, wqkv, h), sys::ggml_reshape_3d(ctx, sys::ggml_mul_mat(ctx, wz, h), st, nv, n64)),
+                    };
+                    // Causal convolution over the last kernel inputs: the stored ones, then this
+                    // batch's (time along dim 0). Keep the last kernel - 1 for the next batch.
+                    let conv_in = sys::ggml_concat(ctx, conv_st[li], sys::ggml_cont(ctx, sys::ggml_transpose(ctx, mixed)), 0); // [kc1 + n, c]
+                    let keep = sys::ggml_view_2d(ctx, conv_in, kc1, c, (*conv_in).nb[1], n as usize * f);
+                    sys::ggml_build_forward_expand(gf, sys::ggml_cpy(ctx, keep, conv_st[li]));
+                    let conv = sys::ggml_silu(ctx, sys::ggml_ssm_conv(ctx, sys::ggml_reshape_3d(ctx, conv_in, kc1 + n64, c, 1), d.conv)); // [c, n, 1]
+                    let part = |heads: i64, off: i64| sys::ggml_cont(ctx, sys::ggml_view_4d(ctx, conv, st, heads, n64, 1, st as usize * f, c as usize * f, (c * n64) as usize * f, off as usize * f));
+                    let q = sys::ggml_l2_norm(ctx, part(ng, 0), hp.rms_eps);
+                    let k = sys::ggml_l2_norm(ctx, part(ng, kd), hp.rms_eps);
+                    let v = part(nv, 2 * kd);
+                    let (beta, alpha) = match d.beta_alpha {
+                        Proj::Fused(wt) => {
+                            let ba = sys::ggml_mul_mat(ctx, wt, h); // [2nv, n]
+                            (sys::ggml_cont(ctx, sys::ggml_view_2d(ctx, ba, nv, n64, (*ba).nb[1], 0)), sys::ggml_cont(ctx, sys::ggml_view_2d(ctx, ba, nv, n64, (*ba).nb[1], nv as usize * f)))
+                        }
+                        Proj::Pair(wb, wa) => (sys::ggml_mul_mat(ctx, wb, h), sys::ggml_mul_mat(ctx, wa, h)),
+                    };
+                    let beta = sys::ggml_sigmoid(ctx, beta);
+                    let decay = sys::ggml_mul(ctx, sys::ggml_softplus(ctx, sys::ggml_add(ctx, alpha, d.dt_bias)), d.a);
+                    let r = sys::ggml_gated_delta_net(
+                        ctx,
+                        q,
+                        k,
+                        v,
+                        sys::ggml_reshape_4d(ctx, decay, 1, nv, n64, 1),
+                        sys::ggml_reshape_4d(ctx, beta, 1, nv, n64, 1),
+                        ssm_st[li],
+                        1,
+                    );
+                    // The output: [st, nv, n], then the new state.
+                    let out = sys::ggml_view_3d(ctx, r, st, nv, n64, st as usize * f, (st * nv) as usize * f, 0);
+                    let new_state = sys::ggml_view_4d(ctx, r, st, st, nv, 1, st as usize * f, (st * st) as usize * f, (st * st * nv) as usize * f, (st * nv * n64) as usize * f);
+                    sys::ggml_build_forward_expand(gf, sys::ggml_cpy(ctx, new_state, ssm_st[li]));
+                    // Norm each head, gate with SiLU(z), project back.
+                    let o = sys::ggml_mul(ctx, sys::ggml_mul(ctx, sys::ggml_rms_norm(ctx, sys::ggml_cont(ctx, out), hp.rms_eps), d.norm), sys::ggml_silu(ctx, z));
+                    x = sys::ggml_add(ctx, x, sys::ggml_mul_mat(ctx, d.out, sys::ggml_reshape_2d(ctx, o, vd, n64)));
+                } else {
+                // Attention.
                 let proj = |wt: T, bias: Option<T>| {
                     let y = sys::ggml_mul_mat(ctx, wt, h);
                     match bias {
@@ -684,7 +923,16 @@ impl LlamaStage {
                     Some(g) => sys::ggml_mul(ctx, sys::ggml_rms_norm(ctx, t, hp.rms_eps), g),
                     None => t,
                 };
-                let q = rope(head_norm(sys::ggml_reshape_3d(ctx, proj(w.wq, w.bq), hd, nh, n64), w.q_norm));
+                // Qwen3.5: q and an output gate interleaved per head, [q_h, gate_h] for each head h.
+                let (q, gate) = if hp.gated_attention() {
+                    let qg = proj(w.wq, w.bq);
+                    let q = sys::ggml_view_3d(ctx, qg, hd, nh, n64, 2 * hd as usize * 4, (*qg).nb[1], 0);
+                    let g = sys::ggml_cont(ctx, sys::ggml_view_3d(ctx, qg, hd, nh, n64, 2 * hd as usize * 4, (*qg).nb[1], hd as usize * 4));
+                    (q, Some(sys::ggml_reshape_2d(ctx, g, hd * nh, n64)))
+                } else {
+                    (sys::ggml_reshape_3d(ctx, proj(w.wq, w.bq), hd, nh, n64), None)
+                };
+                let q = rope(head_norm(q, w.q_norm));
                 let k = rope(head_norm(sys::ggml_reshape_3d(ctx, proj(w.wk, w.bk), hd, nkv, n64), w.k_norm));
                 let v = proj(w.wv, w.bv);
                 // Write this batch's K/V into rows [pos, pos+n) of the cache. set_rows returns a
@@ -705,7 +953,12 @@ impl LlamaStage {
                 let att = sys::ggml_mul_mat(ctx, vv, kq);
                 // [hd * nh, n]: not always the embedding width (Qwen3 states its head size).
                 let att = sys::ggml_reshape_2d(ctx, sys::ggml_cont(ctx, sys::ggml_permute(ctx, att, 0, 2, 1, 3)), hd * nh, n64);
+                let att = match gate {
+                    Some(g) => sys::ggml_mul(ctx, att, sys::ggml_sigmoid(ctx, g)),
+                    None => att,
+                };
                 x = sys::ggml_add(ctx, x, sys::ggml_mul_mat(ctx, w.wo, att));
+                }
 
                 // Feed-forward (SwiGLU).
                 let h = sys::ggml_mul(ctx, sys::ggml_rms_norm(ctx, x, hp.rms_eps), w.ffn_norm);
@@ -749,8 +1002,8 @@ impl LlamaStage {
                 }
                 LlamaInput::Hidden(h) => sys::ggml_backend_tensor_set(in_x, h.as_ptr().cast(), 0, h.len() * 4),
             }
-            // With no layers these inputs are not in the graph and have no memory: skip them.
-            if !self.blocks.is_empty() {
+            // Without attention layers these inputs are not in the graph and have no memory.
+            if any_attention {
                 let positions: Vec<i32> = (pos..pos + n).map(|p| p as i32).collect();
                 sys::ggml_backend_tensor_set(in_pos, positions.as_ptr().cast(), 0, positions.len() * 4);
                 let rows: Vec<i64> = (pos..pos + n).map(|p| p as i64).collect();

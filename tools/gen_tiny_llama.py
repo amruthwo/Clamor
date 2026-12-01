@@ -71,7 +71,8 @@ wr.add_name("clamor-tiny-llama")
 wr.add_context_length(CTX)
 wr.add_embedding_length(E)
 wr.add_block_count(a.layers + (1 if Q35 else 0))
-wr.add_feed_forward_length(FF)
+if a.arch != "qwen35moe":  # as the real Qwen3.6 files: experts only, no dense width
+    wr.add_feed_forward_length(FF)
 wr.add_head_count(H)
 wr.add_head_count_kv(HKV)
 wr.add_layer_norm_rms_eps(1e-5)
@@ -97,7 +98,8 @@ if a.arch in ("qwen3", "qwen3moe"):
     wr.add_key_length(HD)
     wr.add_value_length(HD)
 wr.add_rope_freq_base(10000.0)
-wr.add_vocab_size(V)
+if a.arch != "qwen35moe":  # the real Qwen3.6 files leave it out too
+    wr.add_vocab_size(V)
 if a.bytes_vocab:
     # GPT-2's byte alphabet, in byte order, then the ChatML control tokens.
     printable = list(range(ord("!"), ord("~") + 1)) + list(range(0xA1, 0xAD)) + list(range(0xAE, 0x100))

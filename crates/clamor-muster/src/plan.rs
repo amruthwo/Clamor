@@ -231,7 +231,14 @@ pub fn plan_nodes(reports: &[NodeReport], coordinator: Option<&NodeId>) -> Vec<P
             let ram = ram_budget(r.policy.max_ram_fraction, r.info.ram_available_bytes, r.info.ram_total_bytes);
             let mut options = vec![(ram, bench.mem_bw_gbps, bench.cpu_gflops_mt, None)];
             if let (Some(a), Some(bw)) = (&bench.accel, bench.accel_mem_bw_gbps) {
-                let mem = if a.unified { ram } else { ram_budget(r.policy.max_ram_fraction, a.mem_free_bytes, a.mem_total_bytes) };
+                let gpu = ram_budget(r.policy.max_ram_fraction, a.mem_free_bytes, a.mem_total_bytes);
+                // An integrated GPU shares the system's memory, but its driver lets it use only
+                // part of it (Linux's amdgpu: the GTT limit, about half the RAM; Apple: its
+                // working-set limit). Given the whole RAM budget, a Radeon 780M got 19.4 GB of a
+                // model while its driver allowed 15: "Not enough memory for command submission",
+                // device lost, and the node died. So the smaller of the two (RAM's when the GPU
+                // reports no size).
+                let mem = if !a.unified { gpu } else if a.mem_total_bytes == 0 { ram } else { ram.min(gpu) };
                 options.push((mem, bw, bench.accel_tflops.map(|t| t * 1000.0).unwrap_or(bench.cpu_gflops_mt), Some(a.device.clone())));
             }
             let is_coord = coordinator.map(|c| c == &r.info.id).unwrap_or(false);
@@ -566,11 +573,14 @@ mod tests {
         assert_eq!((p.stages.len(), p.stages[0].device.as_deref()), (1, None), "14B is too big for 3.5 GB: the CPU alone");
     }
 
-    /// plan_nodes offers a measured GPU as its own option, sized by the GPU's memory (dedicated)
-    /// or by RAM (integrated); a device without one is offered once.
+    /// plan_nodes offers a measured GPU as its own option, sized by the GPU's memory (dedicated),
+    /// or for an integrated one by RAM but never more than its driver allows; a device without one
+    /// is offered once.
     #[test]
     fn measured_gpus_become_planner_options() {
         let accel = |unified| AccelBench { device: "Vulkan0".into(), name: "GPU".into(), mem_total_bytes: 4 << 30, mem_free_bytes: 4 << 30, unified };
+        let big_igpu = AccelBench { device: "Vulkan0".into(), name: "iGPU".into(), mem_total_bytes: 64 << 30, mem_free_bytes: 64 << 30, unified: true };
+        let unknown_igpu = AccelBench { device: "Vulkan0".into(), name: "iGPU".into(), mem_total_bytes: 0, mem_free_bytes: 0, unified: true };
         let report = |id: &str, a: Option<AccelBench>| {
             let mut info = crate::probe::probe_node(NodeId(id.into()));
             info.ram_total_bytes = 16 << 30;
@@ -581,7 +591,7 @@ mod tests {
             policy.max_ram_fraction = 0.9;
             NodeReport { policy, info, bench: Some(bench), link: None }
         };
-        let nodes = plan_nodes(&[report("plain", None), report("dgpu", Some(accel(false))), report("igpu", Some(accel(true)))], None);
+        let nodes = plan_nodes(&[report("plain", None), report("dgpu", Some(accel(false))), report("igpu", Some(accel(true))), report("big", Some(big_igpu)), report("unknown", Some(unknown_igpu))], None);
         let of = |id: &str| nodes.iter().filter(|n| n.id.0 == id).collect::<Vec<_>>();
         assert_eq!(of("plain").len(), 1);
         let d = of("dgpu");
@@ -590,7 +600,12 @@ mod tests {
         assert_eq!(g.mem_bw_gbps, 110.0);
         assert!(g.mem_budget_bytes < c.mem_budget_bytes && g.mem_budget_bytes < (4u64 << 30) as f64, "dedicated: the GPU's 4 GB, not RAM");
         let i = of("igpu");
-        assert_eq!(i[0].mem_budget_bytes, i[1].mem_budget_bytes, "integrated: the same RAM budget");
+        let (g, c) = (i.iter().find(|n| n.accel_device.is_some()).unwrap(), i.iter().find(|n| n.accel_device.is_none()).unwrap());
+        assert!(g.mem_budget_bytes < c.mem_budget_bytes && g.mem_budget_bytes < (4u64 << 30) as f64, "integrated: no more than its driver allows (4 GB), though RAM has 12");
+        let b = of("big");
+        assert_eq!(b[0].mem_budget_bytes, b[1].mem_budget_bytes, "a driver allowing more than RAM: the RAM budget");
+        let u = of("unknown");
+        assert_eq!(u[0].mem_budget_bytes, u[1].mem_budget_bytes, "no size reported: the RAM budget");
     }
 
     #[test]

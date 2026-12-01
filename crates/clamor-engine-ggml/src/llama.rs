@@ -701,6 +701,25 @@ impl LlamaStage {
         }
     }
 
+    /// Run one batch of the largest size this stage computes in one pass (zeros) through its
+    /// layers, then forget it: a GPU that cannot hold the stage's working memory fails here,
+    /// while the model loads, rather than on the first real request. (A Radeon 780M given more
+    /// than its driver allowed loaded fine and lost the device on the first request.)
+    pub fn warm_up(&mut self) -> Result<()> {
+        if self.blocks.is_empty() {
+            return Ok(());
+        }
+        let n = self.prefill_chunk.min(self.n_ctx).max(1) as usize;
+        let id = u64::MAX;
+        let r = if self.embed {
+            self.run(id, 0, LlamaInput::Tokens(&vec![0u32; n]), Logits::Last, false, None)
+        } else {
+            self.run(id, 0, LlamaInput::Hidden(&vec![0f32; n * self.hp.n_embd as usize]), Logits::Last, false, None)
+        };
+        self.release(id);
+        r.map(|_| ())
+    }
+
     /// Whether `rewind` can go back to any position. Not with recurrent (delta net) layers: their
     /// state holds every token so far, and only a restart from 0 is possible.
     pub fn can_rewind(&self) -> bool {

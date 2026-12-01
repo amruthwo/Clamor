@@ -10,11 +10,15 @@ add_generation_prompt=True) and writes {template, bos_token, eos_token, rendered
 import json, sys
 from datetime import datetime
 from huggingface_hub import hf_hub_download
+from jinja2 import nodes
+from jinja2.ext import Extension
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 repo, convs_path, out_path = sys.argv[1:4]
 cfg = json.load(open(hf_hub_download(repo, "tokenizer_config.json"), encoding="utf-8"))
-template = cfg["chat_template"]
+# Newer repos (Qwen3.6) keep the template in its own file, which transformers reads when the
+# config has none.
+template = cfg.get("chat_template") or open(hf_hub_download(repo, "chat_template.jinja"), encoding="utf-8").read()
 if isinstance(template, list):  # some repos store named templates
     template = next(t["template"] for t in template if t["name"] == "default")
 def tok_str(t):
@@ -23,7 +27,16 @@ bos, eos = tok_str(cfg.get("bos_token")), tok_str(cfg.get("eos_token"))
 
 def raise_exception(msg):
     raise Exception(msg)
-env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
+class AssistantTracker(Extension):
+    """transformers' {% generation %} block: marks assistant text for training; renders its body."""
+    tags = {"generation"}
+    def parse(self, parser):
+        lineno = next(parser.stream).lineno
+        body = parser.parse_statements(["name:endgeneration"], drop_needle=True)
+        return nodes.CallBlock(self.call_method("_render", []), [], [], body).set_lineno(lineno)
+    def _render(self, caller):
+        return caller()
+env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=[AssistantTracker])
 env.globals["raise_exception"] = raise_exception
 env.globals["strftime_now"] = lambda f: datetime.now().strftime(f)
 # Hugging Face's own tojson (transformers.utils.chat_template_utils): json.dumps, non-ASCII kept.

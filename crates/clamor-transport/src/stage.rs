@@ -377,29 +377,50 @@ struct Pacer {
     every: u32,
     /// In a trial of the mode that lost last time.
     trying: bool,
+    /// Steps between trials of guessing while it keeps losing: doubles after each losing trial
+    /// (up to MAX_WAIT), back to `every` once it wins. A trial that loses costs real time (on
+    /// one swarm, 8 guessing steps cost 1.6 s), so retrying every 64 steps forever made a model
+    /// where guessing never pays about 20% slower.
+    wait: u32,
 }
+
+const MAX_WAIT: u32 = 4096;
 
 impl Pacer {
     fn new() -> Pacer {
         // Start the plain way (it never costs more); try guessing after 16 steps, for 8.
-        Pacer { steps: 48, guessing: false, trial: 8, every: 64, trying: false }
+        Pacer { steps: 48, guessing: false, trial: 8, every: 64, trying: false, wait: 64 }
     }
 
     /// Whether this step guesses. `stats` hold the recent time per word each way.
     fn guess_now(&mut self, stats: &StageStats) -> bool {
         self.steps += 1;
-        let limit = if self.trying { self.trial } else { self.every };
+        let limit = if self.trying {
+            self.trial
+        } else if self.guessing {
+            // Trying plain now and then is cheap: no back-off needed.
+            self.every
+        } else {
+            self.wait
+        };
         if self.steps > limit {
             self.steps = 1;
             if self.trying {
                 // A trial ended: keep whichever way is faster per word (guessing must win by 5%).
                 let (d, p) = (stats.word_ns_drafting.load(Relaxed), stats.word_ns_plain.load(Relaxed));
+                let tried_guessing = self.guessing;
                 self.guessing = match (d, p) {
                     (0, _) => true,
                     (_, 0) => false,
                     (d, p) => d * 100 < p * 95,
                 };
                 self.trying = false;
+                if self.guessing {
+                    self.wait = self.every;
+                } else if tried_guessing {
+                    // It lost again: wait twice as long before the next try.
+                    self.wait = (self.wait * 2).min(MAX_WAIT);
+                }
             } else {
                 // Time to try the other way again (things change: links, load).
                 self.guessing = !self.guessing;
@@ -822,15 +843,44 @@ mod pacer_tests {
         let mut run = |n: usize, p: &mut Pacer| (0..n).map(|_| p.guess_now(&stats)).collect::<Vec<bool>>();
         assert!(run(16, &mut p).iter().all(|g| !g), "plain at first");
         assert!(run(8, &mut p).iter().all(|g| *g), "then a trial of guessing");
-        // Guessing was slower per word: back to plain until the next trial.
+        // Guessing was slower per word: back to plain until the next trial, which now comes
+        // twice as late (128 steps).
         stats.word_ns_drafting.store(30, Relaxed);
         stats.word_ns_plain.store(20, Relaxed);
-        let next = run(64, &mut p);
+        let next = run(128, &mut p);
         assert!(next.iter().all(|g| !g), "slower: not kept");
         // The next trial (of guessing again), now faster: kept.
         let trial = run(8, &mut p);
         assert!(trial.iter().all(|g| *g), "{trial:?}");
         stats.word_ns_drafting.store(10, Relaxed);
         assert!(run(64, &mut p).iter().all(|g| *g), "faster: kept");
+    }
+
+    /// While guessing keeps losing, its trials come ever further apart (64, 128, 256 ... up to
+    /// MAX_WAIT steps), so a model where it never pays costs almost nothing; once it wins again,
+    /// trials are frequent again.
+    #[test]
+    fn losing_trials_come_ever_further_apart() {
+        let stats = StageStats::default();
+        stats.word_ns_drafting.store(30, Relaxed);
+        stats.word_ns_plain.store(20, Relaxed);
+        let mut p = Pacer::new();
+        let steps = 20_000;
+        let trace: Vec<bool> = (0..steps).map(|_| p.guess_now(&stats)).collect();
+        let guessing = trace.iter().filter(|g| **g).count();
+        // Trials of 8 steps after 16, 64, 128, 256, 512, 1024, 2048, then every 4096.
+        assert!(guessing <= 8 * 12, "{guessing} guessing steps in {steps}");
+        // The gaps between trials grow.
+        let starts: Vec<usize> = (1..steps).filter(|&i| trace[i] && !trace[i - 1]).collect();
+        let gaps: Vec<usize> = starts.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(gaps.windows(2).all(|w| w[1] >= w[0]), "{gaps:?}");
+        assert!(*gaps.last().unwrap() >= MAX_WAIT as usize, "{gaps:?}");
+        // Guessing wins again: back to frequent trials and keeping it.
+        stats.word_ns_drafting.store(10, Relaxed);
+        let more: Vec<bool> = (0..2 * MAX_WAIT as usize + 100).map(|_| p.guess_now(&stats)).collect();
+        // Mostly guessing now (plain is still tried for 8 steps in every 72).
+        let tail = more.iter().rev().take(144).filter(|g| **g).count();
+        assert!(tail >= 128, "kept once faster: {tail} of 144");
+        assert_eq!(p.wait, p.every, "back-off reset");
     }
 }

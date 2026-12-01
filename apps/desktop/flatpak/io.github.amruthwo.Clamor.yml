@@ -12,6 +12,7 @@ finish-args:
   - --socket=fallback-x11
   - --device=dri           # GPU compute (Vulkan)
   - --talk-name=org.kde.StatusNotifierWatcher   # tray icon
+  - --talk-name=org.freedesktop.Flatpak   # updating itself: `flatpak install --reinstall` of the new bundle on the host (after the person agrees)
 modules:
   # The tray icon's library (not in the GNOME runtime). From Flathub's shared-modules, which
   # build.sh fetches at a pinned commit.

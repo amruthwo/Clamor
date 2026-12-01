@@ -102,6 +102,8 @@ pub struct DraftConfig {
     pub guesses: usize,
     /// The context size: no batch may reach past it.
     pub n_ctx: u32,
+    /// Guess only while it is measured faster (`Pacer`); false guesses every step (tests).
+    pub paced: bool,
 }
 
 #[derive(Default)]
@@ -125,6 +127,11 @@ pub struct StageStats {
     /// Speculative decoding, at the head: guesses sent round the ring, and how many were kept.
     pub guessed: AtomicU64,
     pub kept: AtomicU64,
+    /// Recent time per word written (ns): with the draft's guesses, and without.
+    pub word_ns_drafting: AtomicU64,
+    pub word_ns_plain: AtomicU64,
+    /// Guessing is in use now (on, and measured faster here).
+    pub drafting_now: std::sync::atomic::AtomicBool,
 }
 
 /// A moving average: each new sample counts 1/8.
@@ -183,6 +190,8 @@ pub enum Event {
 enum HeadCmd {
     Submit { req: u64, prompt: Vec<u32>, max_new: u32, params: Option<bytes::Bytes>, out: mpsc::UnboundedSender<Event>, busy: Busy },
     Cancel(u64),
+    /// Speculative decoding on or off (the drafter stays loaded).
+    Drafting(bool),
 }
 
 #[derive(Clone)]
@@ -231,6 +240,11 @@ impl HeadHandle {
     /// Requests submitted and not yet finished.
     pub fn active(&self) -> u32 {
         self.active.load(Relaxed)
+    }
+
+    /// Turn speculative decoding on or off for the next steps (when the ring has a drafter).
+    pub fn set_drafting(&self, on: bool) {
+        let _ = self.cmd.send(HeadCmd::Drafting(on));
     }
 
     pub fn cancel(&self, req: u64) {
@@ -343,8 +357,57 @@ struct Head<E> {
     /// Solo mode (one stage): the next decode steps, taken one at a time by the head's loop, so
     /// commands are heard between tokens.
     solo_next: VecDeque<(u64, u32, Vec<u32>)>,
-    /// Speculative decoding: guesses each one-word step.
+    /// Speculative decoding: guesses each one-word step (while `drafting`, and while it is
+    /// measured faster: `Pacer`).
     draft: Option<DraftConfig>,
+    drafting: bool,
+    pacer: Pacer,
+}
+
+/// Guessing helps only when a trip round the ring costs more than the draft's guesses (slow
+/// links, a much smaller draft); on one device with a draft a quarter of the model's size it made
+/// replies slower. So the head measures time per word both ways, tries the other way briefly now
+/// and then, and guesses only while that is faster.
+struct Pacer {
+    /// Steps taken in the current mode, and the mode.
+    steps: u32,
+    guessing: bool,
+    /// Steps per trial of the other mode, and between trials.
+    trial: u32,
+    every: u32,
+    /// In a trial of the mode that lost last time.
+    trying: bool,
+}
+
+impl Pacer {
+    fn new() -> Pacer {
+        // Start the plain way (it never costs more); try guessing after 16 steps, for 8.
+        Pacer { steps: 48, guessing: false, trial: 8, every: 64, trying: false }
+    }
+
+    /// Whether this step guesses. `stats` hold the recent time per word each way.
+    fn guess_now(&mut self, stats: &StageStats) -> bool {
+        self.steps += 1;
+        let limit = if self.trying { self.trial } else { self.every };
+        if self.steps > limit {
+            self.steps = 1;
+            if self.trying {
+                // A trial ended: keep whichever way is faster per word (guessing must win by 5%).
+                let (d, p) = (stats.word_ns_drafting.load(Relaxed), stats.word_ns_plain.load(Relaxed));
+                self.guessing = match (d, p) {
+                    (0, _) => true,
+                    (_, 0) => false,
+                    (d, p) => d * 100 < p * 95,
+                };
+                self.trying = false;
+            } else {
+                // Time to try the other way again (things change: links, load).
+                self.guessing = !self.guessing;
+                self.trying = true;
+            }
+        }
+        self.guessing
+    }
 }
 
 impl<E: StageExecutor> Head<E> {
@@ -354,11 +417,13 @@ impl<E: StageExecutor> Head<E> {
     /// requests) waiting until the whole reply was written.
     async fn forward(&mut self, req: u64, pos: u32, tokens: Vec<u32>) -> Result<()> {
         let one_word = tokens.len() == 1;
+        // The step's time per word includes making the guesses.
+        let started = Instant::now();
         // Speculative decoding: the draft's guesses go round with this word.
         let guesses = if one_word { self.guesses_for(req, pos) } else { Vec::new() };
         if let Some(st) = self.reqs.get_mut(&req) {
             st.progress = Instant::now();
-            st.step_sent = one_word.then(Instant::now);
+            st.step_sent = one_word.then_some(started);
             st.guessing = guesses.len() as u32;
         }
         if !guesses.is_empty() {
@@ -389,6 +454,16 @@ impl<E: StageExecutor> Head<E> {
     /// Up to the drafter's number of guesses for `req`'s next step at `pos`: never more than
     /// the words it still may write, or than the context holds.
     fn guesses_for(&mut self, req: u64, pos: u32) -> Vec<u32> {
+        if self.draft.is_none() || !self.drafting {
+            self.stats.drafting_now.store(false, Relaxed);
+            return Vec::new();
+        }
+        let paced = self.draft.as_ref().is_some_and(|d| d.paced);
+        let use_it = !paced || self.pacer.guess_now(&self.stats);
+        self.stats.drafting_now.store(use_it, Relaxed);
+        if !use_it {
+            return Vec::new();
+        }
         let Some(d) = self.draft.as_mut() else { return Vec::new() };
         let Some(st) = self.reqs.get(&req) else { return Vec::new() };
         let left = st.max_new.saturating_sub(st.generated).saturating_sub(1) as usize;
@@ -406,6 +481,9 @@ impl<E: StageExecutor> Head<E> {
     /// Several words at once (a checked batch: the kept guesses, then the tail's own word), the
     /// first at `pos`; returns the next step, as `on_token` does.
     fn on_tokens(&mut self, req: u64, pos: u32, words: &[(u32, bool)]) -> Option<(u32, Vec<u32>)> {
+        if let Some(t) = self.reqs.get(&req).and_then(|st| st.step_sent) {
+            average_in(&self.stats.word_ns_drafting, t.elapsed().as_nanos() as u64 / words.len().max(1) as u64);
+        }
         if let Some(st) = self.reqs.get(&req) {
             let guessed = st.guessing as u64;
             self.stats.guessed.fetch_add(guessed, Relaxed);
@@ -460,6 +538,11 @@ impl<E: StageExecutor> Head<E> {
         let st = self.reqs.get_mut(&req)?; // cancelled or finished: ignore late tokens
         if let Some(t) = st.step_sent.take() {
             average_in(&self.stats.round_ns, t.elapsed().as_nanos() as u64);
+            // A one-word step without guesses: time per word the plain way (a guessed step is
+            // timed in on_tokens, per word it gave).
+            if st.guessing == 0 && self.draft.is_some() {
+                average_in(&self.stats.word_ns_plain, t.elapsed().as_nanos() as u64);
+            }
         }
         if !st.tokens.is_empty() {
             st.tokens.push(id);
@@ -541,7 +624,7 @@ async fn recv_opt(l: &mut Option<Link>) -> Option<Frame> {
 
 async fn head_loop<E: StageExecutor>(cfg: StageConfig, exec: E, mut up: Option<Link>, down: Option<Link>, mut cmd_rx: mpsc::UnboundedReceiver<HeadCmd>, stats: Arc<StageStats>, draft: Option<DraftConfig>) -> Result<()> {
     let max_active = (cfg.window as usize).max(1);
-    let mut head = Head { cfg, exec, down, reqs: HashMap::new(), pending: VecDeque::new(), max_active, stats, solo_next: VecDeque::new(), draft };
+    let mut head = Head { cfg, exec, down, reqs: HashMap::new(), pending: VecDeque::new(), max_active, stats, solo_next: VecDeque::new(), draft, drafting: true, pacer: Pacer::new() };
     let mut watchdog = tokio::time::interval(Duration::from_secs(1).min(head.cfg.stall_timeout));
     let result: Result<()> = async {
         loop {
@@ -575,6 +658,7 @@ async fn head_loop<E: StageExecutor>(cfg: StageConfig, exec: E, mut up: Option<L
                             head.drain_pending().await?;
                         }
                     }
+                    Some(HeadCmd::Drafting(on)) => head.drafting = on,
                     Some(HeadCmd::Cancel(req)) => {
                         if let Some(st) = head.reqs.get(&req) {
                             let _ = st.out.send(Event::Done(DoneReason::Cancelled));
@@ -723,4 +807,30 @@ async fn worker_loop<E: StageExecutor>(cfg: StageConfig, mut exec: E, role: Role
         }
     }
     bail!("upstream link closed")
+}
+
+#[cfg(test)]
+mod pacer_tests {
+    use super::*;
+
+    /// Plain at first; then a short trial of guessing; the faster way is kept, and the other is
+    /// tried again later (links and load change).
+    #[test]
+    fn guessing_is_kept_only_while_faster() {
+        let stats = StageStats::default();
+        let mut p = Pacer::new();
+        let mut run = |n: usize, p: &mut Pacer| (0..n).map(|_| p.guess_now(&stats)).collect::<Vec<bool>>();
+        assert!(run(16, &mut p).iter().all(|g| !g), "plain at first");
+        assert!(run(8, &mut p).iter().all(|g| *g), "then a trial of guessing");
+        // Guessing was slower per word: back to plain until the next trial.
+        stats.word_ns_drafting.store(30, Relaxed);
+        stats.word_ns_plain.store(20, Relaxed);
+        let next = run(64, &mut p);
+        assert!(next.iter().all(|g| !g), "slower: not kept");
+        // The next trial (of guessing again), now faster: kept.
+        let trial = run(8, &mut p);
+        assert!(trial.iter().all(|g| *g), "{trial:?}");
+        stats.word_ns_drafting.store(10, Relaxed);
+        assert!(run(64, &mut p).iter().all(|g| *g), "faster: kept");
+    }
 }

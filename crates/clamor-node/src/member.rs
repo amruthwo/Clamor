@@ -468,7 +468,7 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
                         if let Some(src) = &source {
                             println!("  fetching the slice from {src}");
                         }
-                        let a = Assignment { model, epoch, session, stage_index, stage_count, layer_start, layer_end, listen_port, downstream, act_dtype, n_ctx, embed, sampling, source, model_id, max_requests, need_bytes, upstream_tls, downstream_tls, device, policy };
+                        let a = Assignment { model, epoch, session, stage_index, stage_count, layer_start, layer_end, listen_port, downstream, act_dtype, n_ctx, embed, sampling, source, model_id, max_requests, need_bytes, upstream_tls, downstream_tls, device, policy, draft: None };
                         let slot = slots.entry(epoch).or_default();
                         slot.epoch = Some(epoch);
                         slot.loading = Some(spawn_stage(engine.clone(), a, stx.clone()));

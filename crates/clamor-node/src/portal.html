@@ -947,6 +947,7 @@ function renderModels() {
       ${path ? `<svg class="spark" viewBox="0 0 200 40" preserveAspectRatio="none" style="margin-top:12px"><path d="${path}" fill="none" stroke="var(--primary)" stroke-width="2" vector-effect="non-scaling-stroke"/><path d="${path} L200 40 L0 40Z" fill="var(--primary)" opacity=".12"/></svg>` : ''}
       ${m.failure ? `<p class="err" style="margin:8px 0 0">${esc(m.failure)}</p>` : ''}
       ${m.note ? `<p class="body-s muted" style="margin:8px 0 0">${ic('info', 's16')} ${esc(m.note)}</p>` : ''}
+      ${m.draft ? `<label class="row" style="margin-top:8px;gap:8px;flex-wrap:nowrap"><span class="body-s muted" style="flex:1">${ic('bolt', 's16')} Speeding up with ${esc(modelName(m.draft.model))}${m.draft.guessed ? ` · ${Math.round(100 * m.draft.kept / m.draft.guessed)}% of its guesses kept` : ''}</span>${admin ? `<span class="switch"><input type="checkbox" ${m.draft.on ? 'checked' : ''} onchange='setDrafting(this.checked)'></span>` : ''}</label>` : ''}
       <div class="row" style="margin-top:8px"><span class="body-s muted">${last ? last.toFixed(1) + ' tok/s on the last reply' : 'No replies yet'} · ${gib(m.need_bytes)} GB</span><span class="spacer"></span>${admin ? ((o.models || []).length > 1 && (o.models || []).find(x => x.name === m.name) ? `<button class="btn outlined st" onclick='stopOne(${(o.models || []).find(x => x.name === m.name).epoch}, ${js(m.name)})'>Stop</button>` : '<button class="btn outlined st" onclick="stopModel()">Stop</button>') : ''}</div>`;
   } else {
     $('running').innerHTML = `<div class="row" style="gap:16px;flex-wrap:nowrap"><div class="tile-icon big">${ic('neurology', 's32')}</div><div><div class="title-m">No model is running</div><div class="body-s muted">${admin ? 'Find one below: download it, then Start.' : 'An admin can start one.'}</div></div></div>`;
@@ -1103,6 +1104,9 @@ bindSegs($('cat-quant').parentElement);
 $('cat-quant').addEventListener('change', () => { catQuant = segValue($('cat-quant')); loadCatalog(true); });
 
 window.startModel = (name, ctx, add) => act(() => api('/api/pipeline', 'POST', Object.assign({ model: name }, ctx ? { ctx: Number(ctx) } : {}, add ? { add: true } : {})), 'Starting ' + modelName(name) + (ctx ? ` with ${Number(ctx) / 1024}k context` : '') + (add ? ' alongside' : '') + '…');
+// Speculative decoding: the small draft model guesses words ahead; the big one checks several per
+// trip (the same reply, faster when guesses are often right). On or off while it runs.
+window.setDrafting = on => act(() => api('/api/pipeline/draft', 'POST', { on }), on ? 'Draft model on' : 'Draft model off: one word per trip');
 window.stopOne = async (epoch, name) => { if (await confirmDialog(`Stop ${modelName(name)}?`, 'Chats that use it switch to the first running model.', 'Stop')) act(() => api('/api/pipeline?epoch=' + epoch, 'DELETE'), 'Stopped'); };
 window.stopModel = async () => { if (await confirmDialog('Stop the model?', 'Chats wait until a model runs again.', 'Stop')) act(() => api('/api/pipeline', 'DELETE'), 'Stopped'); };
 

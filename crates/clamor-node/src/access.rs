@@ -108,6 +108,7 @@ pub fn required(method: &Method, path: &str) -> Option<Role> {
         | ("POST", ["api", "models", "download"])
         | ("POST", ["api", "models", "cancel"])
         | ("POST", ["api", "models", "delete"])
+        | ("POST", ["api", "pipeline", "draft"])
         | ("POST", ["api", "mcp"])
         | ("DELETE", ["api", "mcp", _])
         | ("POST", ["api", "mcp", _, "refresh"])

@@ -584,7 +584,7 @@ fn checking_guesses_works_split_across_stages() {
 /// wrong), guessing `n` words per trip.
 fn drafter(model: &str, n: usize) -> clamor_transport::stage::DraftConfig {
     let ex = GgmlExecutor::load(model, 0..4, opts(DType::F16, 64)).unwrap();
-    clamor_transport::stage::DraftConfig { drafter: Box::new(ModelDrafter::new(ex)), guesses: n, n_ctx: 64 }
+    clamor_transport::stage::DraftConfig { drafter: Box::new(ModelDrafter::new(ex)), guesses: n, n_ctx: 64, paced: false }
 }
 
 /// A different tiny model (another seed): its guesses are mostly wrong.

@@ -194,3 +194,38 @@ fn chat_prompts_cannot_be_hijacked_by_message_text() {
     assert_eq!((count(&ids, start), count(&ids, end)), (3, 2), "only the template's own markers are control tokens");
     assert!(tok.decode(&ids, false).contains(evil), "the text itself is kept verbatim");
 }
+
+/// SentencePiece-style vocabularies (Gemma 3: merges by score; Gemma 4: by rank, split at
+/// newlines), built from the real GGUF header Clamor would load (tools/check_models.py
+/// --header), against Hugging Face's tokenizer for the same model, on the same corpus.
+#[test]
+fn sentencepiece_vocabularies_match_hugging_face() {
+    for (gguf_repo, hf_repo) in [("ggml-org/gemma-3-4b-it-GGUF", "unsloth/gemma-3-4b-it"), ("ggml-org/gemma-4-E4B-it-GGUF", "google/gemma-4-E4B-it")] {
+        let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+        let head = std::process::Command::new("python3").args([format!("{tools}/check_models.py"), "--header".into(), gguf_repo.into()]).output();
+        let Some(path) = head.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().lines().last().unwrap_or("").to_string()) else {
+            assert!(std::env::var("CLAMOR_REQUIRE_HF").as_deref() != Ok("1"), "could not fetch {gguf_repo}'s header");
+            eprintln!("skipping {gguf_repo}: network needed");
+            continue;
+        };
+        let tok = Tokenizer::from_gguf(&GgufFile::open(&path).unwrap()).unwrap();
+        let f = Family { repo: hf_repo, pre: "gpt2", tekken: None, strips_around_specials: false };
+        let Some(r) = reference(&f) else { continue };
+        let mut failures = Vec::new();
+        for case in r["cases"].as_array().unwrap() {
+            let text = case["text"].as_str().unwrap();
+            for (key, parse_special) in [("special", true), ("plain", false)] {
+                let want = ids(&case[key]);
+                let got = tok.encode(text, parse_special);
+                if got != want {
+                    failures.push(format!("  [{key}] {text:?}\n    got  {got:?}\n    want {want:?}"));
+                }
+            }
+            let back = tok.decode(&tok.encode(text, false), false);
+            if back != text {
+                failures.push(format!("  [roundtrip] {text:?} -> {back:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{gguf_repo}: {} mismatches\n{}", failures.len(), failures.join("\n"));
+    }
+}

@@ -20,7 +20,12 @@ fn main() {
     let t0 = std::time::Instant::now();
     let mut s = LlamaStage::load(path, 0..hp.n_layer, so).expect("load");
     let loaded = t0.elapsed();
-    let eos: Vec<u32> = [tok.eos, tok.eot].into_iter().flatten().collect();
+    // The ends of a turn, as the engine stops (GgmlExecutor: also by name, as files often leave
+    // them out, such as Gemma's <end_of_turn>).
+    let mut eos: Vec<u32> = [tok.eos, tok.eot].into_iter().flatten().collect();
+    for name in ["<|eom_id|>", "<|eot_id|>", "<|im_end|>", "<end_of_turn>", "<|endoftext|>", "<|end_of_text|>", "<|return|>"] {
+        eos.extend(tok.token_id(name));
+    }
     let mut out = Vec::new();
     let t1 = std::time::Instant::now();
     let mut input = prompt.clone();

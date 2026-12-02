@@ -8,6 +8,7 @@ loading weights: architecture and tokenizer supported, hyperparameters, every te
 tokenizing, and the chat template (plain, tools, thinking on and off).
 
 Usage: tools/check_models.py [REPO ...]      (default: the list below; needs network)
+       tools/check_models.py --header REPO   (fetch only; print the header file's path, for tests)
 Headers are kept in ~/.cache/clamor-check-models. Exit status 1 if any model fails.
 """
 import json, os, struct, subprocess, sys, urllib.request
@@ -41,6 +42,8 @@ MODELS = [
     "lmstudio-community/granite-4.2-8b-GGUF",
     "unsloth/Phi-4-mini-instruct-GGUF",
     "unsloth/gpt-oss-20b-GGUF",
+    "ggml-org/gemma-3-1b-it-GGUF",
+    "ggml-org/gemma-3-4b-it-GGUF",
 ]
 
 HELPERS = ("mmproj", "mtp-", "dflash", "dspark", "imatrix", "draft")
@@ -142,9 +145,12 @@ def header(repo, cache):
 
 def main():
     root = Path(__file__).resolve().parent.parent
-    repos = sys.argv[1:] or MODELS
     cache = Path(os.path.expanduser("~/.cache/clamor-check-models"))
     cache.mkdir(parents=True, exist_ok=True)
+    if sys.argv[1:2] == ["--header"]:
+        print(header(sys.argv[2], cache)[0])
+        return
+    repos = sys.argv[1:] or MODELS
     subprocess.run(["cargo", "build", "-q", "--release", "-p", "clamor-engine-ggml", "--example", "check_model"], cwd=root, check=True)
     exe = root / "target/release/examples/check_model"
     failed = 0

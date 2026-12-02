@@ -53,6 +53,9 @@ fn pre_rules(pre: &str) -> Option<(&'static [&'static str], bool)> {
     Some(match pre {
         // Granite 4.x: Hugging Face's ByteLevel splitting, which is GPT-2's.
         "gpt2" | "granite-docling" => (&[GPT2], false),
+        // SentencePiece-style vocabularies (Gemma 3 "default", Gemma 4 "gemma4") do not split
+        // by these rules (see `Spm`); named so their models count as supported.
+        "default" | "gemma4" => (&[GPT2], false),
         // Digits split one by one, then GPT-2's rules.
         "smollm" | "starcoder" => (&[r"\p{N}", GPT2], false),
         // Llama 3 also takes a whole word straight from the vocabulary when it is there.
@@ -111,6 +114,16 @@ pub struct Tokenizer {
     pub add_bos: bool,
     /// The model's chat template (Jinja), if the GGUF has one.
     pub chat_template: Option<String>,
+    /// SentencePiece-style vocabularies (Gemma): tokens are plain text with spaces as "▁" and
+    /// `<0xNN>` byte tokens for anything else; None for byte-level BPE.
+    spm: Option<Spm>,
+}
+
+/// How a SentencePiece-style vocabulary merges: by score (SentencePiece's own BPE: Gemma 3,
+/// Llama 2) or by merge rank on newline-separated pieces (Gemma 4).
+enum Spm {
+    Scores { scores: Vec<f32>, add_space_prefix: bool },
+    Ranks,
 }
 
 impl Tokenizer {
@@ -122,15 +135,23 @@ impl Tokenizer {
 
     pub fn from_gguf(g: &GgufFile) -> Result<Self> {
         let model = g.get_str("tokenizer.ggml.model").unwrap_or_default();
-        if model != "gpt2" {
-            return Err(Error::Gguf(format!("tokenizer model {model:?} is not supported yet (only byte-level BPE, \"gpt2\")")));
-        }
         let tokens = g.get_arr_str("tokenizer.ggml.tokens").ok_or_else(|| Error::Gguf("no tokenizer.ggml.tokens".into()))?;
         // No merges is a valid (if inefficient) vocabulary: every byte is its own token.
         let merges = g.get_arr_str("tokenizer.ggml.merges").unwrap_or_default();
         let types = g.get_arr_i32("tokenizer.ggml.token_type").unwrap_or_else(|| vec![token_type::NORMAL; tokens.len()]);
         let pre = g.get_str("tokenizer.ggml.pre").unwrap_or_else(|| "gpt2".into());
-        let mut t = Self::from_parts(tokens, &merges, types, &pre)?;
+        let mut t = match model.as_str() {
+            "gpt2" => Self::from_parts(tokens, &merges, types, &pre)?,
+            // SentencePiece (Gemma 3, Llama 2): merges by score.
+            "llama" => {
+                let scores = g.get_arr_f32("tokenizer.ggml.scores").ok_or_else(|| Error::Gguf("no tokenizer.ggml.scores".into()))?;
+                let add_space_prefix = g.get_bool("tokenizer.ggml.add_space_prefix").unwrap_or(true);
+                Self::from_spm(tokens, types, Spm::Scores { scores, add_space_prefix }, &[])?
+            }
+            // Gemma 4: SentencePiece-style text, merged by rank.
+            "gemma4" => Self::from_spm(tokens, types, Spm::Ranks, &merges)?,
+            other => return Err(Error::Gguf(format!("tokenizer model {other:?} is not supported yet"))),
+        };
         t.bos = g.get_u32("tokenizer.ggml.bos_token_id");
         t.eos = g.get_u32("tokenizer.ggml.eos_token_id");
         t.eot = g.get_u32("tokenizer.ggml.eot_token_id").or(t.eos);
@@ -162,7 +183,116 @@ impl Tokenizer {
             .collect();
         specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.1.cmp(&b.1)));
         let (enc, dec) = byte_alphabet();
-        Ok(Self { tokens, types, ids, ranks, specials, pre: pre_rx, ignore_merges, nfc: normalizes_nfc(pre), enc, dec, cache: Mutex::new(HashMap::new()), bos: None, eos: None, eot: None, add_bos: false, chat_template: None })
+        Ok(Self { tokens, types, ids, ranks, specials, pre: pre_rx, ignore_merges, nfc: normalizes_nfc(pre), enc, dec, cache: Mutex::new(HashMap::new()), bos: None, eos: None, eot: None, add_bos: false, chat_template: None, spm: None })
+    }
+
+    /// A SentencePiece-style vocabulary (see `Spm`). `merges`: Gemma 4's, in rank order.
+    fn from_spm(tokens: Vec<String>, types: Vec<i32>, spm: Spm, merges: &[String]) -> Result<Self> {
+        let mut t = Self::from_parts(tokens, merges, types, "gpt2")?;
+        if let Spm::Scores { scores, .. } = &spm {
+            if scores.len() != t.tokens.len() {
+                return Err(Error::Gguf(format!("{} scores for {} tokens", scores.len(), t.tokens.len())));
+            }
+        }
+        // Gemma 4 splits only at newlines (BPE lookups assume no newline inside a piece).
+        t.pre = if matches!(spm, Spm::Ranks) { vec![Regex::new(r"[^\n]+|[\n]+").expect("regex")] } else { Vec::new() };
+        t.spm = Some(spm);
+        Ok(t)
+    }
+
+    /// SentencePiece-style encoding of plain text (no special tokens in it).
+    fn encode_spm(&self, text: &str, first: bool, out: &mut Vec<u32>) {
+        let Some(spm) = &self.spm else { return };
+        let mut text = text.replace(' ', "\u{2581}");
+        if first && matches!(spm, Spm::Scores { add_space_prefix: true, .. }) {
+            text.insert(0, '\u{2581}');
+        }
+        let pieces: Vec<String> = match spm {
+            Spm::Scores { scores, .. } => self.spm_merge(&text, scores),
+            Spm::Ranks => {
+                let mut v = Vec::new();
+                for p in self.pre_tokenize(&text) {
+                    let syms: Vec<String> = p.chars().map(String::from).collect();
+                    v.extend(self.merge_strings(syms));
+                }
+                v
+            }
+        };
+        for p in pieces {
+            match self.ids.get(&p) {
+                Some(&id) => out.push(id),
+                // Byte fallback: each UTF-8 byte as its <0xNN> token.
+                None => out.extend(p.bytes().filter_map(|b| self.ids.get(&format!("<0x{b:02X}>")).copied())),
+            }
+        }
+    }
+
+    /// SentencePiece's BPE: start from single characters, and repeatedly merge the adjacent pair
+    /// whose joined text is a token with the highest score (the leftmost on a tie). A heap with
+    /// lazily skipped stale entries keeps long texts fast.
+    fn spm_merge(&self, text: &str, scores: &[f32]) -> Vec<String> {
+        use std::cmp::Ordering;
+        use std::collections::BinaryHeap;
+        #[derive(PartialEq)]
+        struct Cand {
+            score: f32,
+            left: usize,
+            len: usize,
+        }
+        impl Eq for Cand {}
+        impl PartialOrd for Cand {
+            fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+                Some(self.cmp(o))
+            }
+        }
+        impl Ord for Cand {
+            fn cmp(&self, o: &Self) -> Ordering {
+                self.score.total_cmp(&o.score).then(o.left.cmp(&self.left))
+            }
+        }
+        let mut syms: Vec<String> = text.chars().map(String::from).collect();
+        let n = syms.len();
+        let mut next: Vec<Option<usize>> = (0..n).map(|i| (i + 1 < n).then_some(i + 1)).collect();
+        let mut prev: Vec<Option<usize>> = (0..n).map(|i| i.checked_sub(1)).collect();
+        let mut alive = vec![true; n];
+        let mut heap = BinaryHeap::new();
+        let push = |heap: &mut BinaryHeap<Cand>, syms: &[String], l: usize, r: usize| {
+            let joined = format!("{}{}", syms[l], syms[r]);
+            if let Some(&id) = self.ids.get(&joined) {
+                heap.push(Cand { score: scores[id as usize], left: l, len: joined.len() });
+            }
+        };
+        for i in 0..n.saturating_sub(1) {
+            push(&mut heap, &syms, i, i + 1);
+        }
+        while let Some(c) = heap.pop() {
+            let l = c.left;
+            let Some(r) = next[l] else { continue };
+            // Stale: one side has changed since this pair was scored.
+            if !alive[l] || !alive[r] || syms[l].len() + syms[r].len() != c.len {
+                continue;
+            }
+            let right = std::mem::take(&mut syms[r]);
+            syms[l].push_str(&right);
+            alive[r] = false;
+            next[l] = next[r];
+            if let Some(nr) = next[r] {
+                prev[nr] = Some(l);
+            }
+            if let Some(p) = prev[l] {
+                push(&mut heap, &syms, p, l);
+            }
+            if let Some(nr) = next[l] {
+                push(&mut heap, &syms, l, nr);
+            }
+        }
+        let mut out = Vec::new();
+        let mut i = (n > 0).then_some(0);
+        while let Some(k) = i {
+            out.push(std::mem::take(&mut syms[k]));
+            i = next[k];
+        }
+        out
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -209,9 +339,14 @@ impl Tokenizer {
             frags = next;
         }
         let mut out = Vec::new();
+        // SentencePiece adds its space prefix only before the very start of the text.
+        let mut first_plain = true;
         for f in frags {
+            let at_start = std::mem::replace(&mut first_plain, false) && matches!(f, Ok(_));
+            let first_plain = at_start;
             match f {
                 Err(id) => out.push(id),
+                Ok(t) if self.spm.is_some() => self.encode_spm(t, first_plain, &mut out),
                 Ok(t) => {
                     let composed: String;
                     let t = if self.nfc && !unicode_normalization::is_nfc(t) {
@@ -274,7 +409,19 @@ impl Tokenizer {
     }
 
     fn merge(&self, word: &str) -> Vec<u32> {
-        let mut syms: Vec<String> = word.chars().map(String::from).collect();
+        self.merge_strings(word.chars().map(String::from).collect())
+            .iter()
+            .flat_map(|s| match self.ids.get(s) {
+                Some(&id) => vec![id],
+                // Every single byte character is a token in byte-level vocabularies; this only
+                // guards against a broken vocabulary.
+                None => s.chars().filter_map(|c| self.ids.get(&c.to_string()).copied()).collect(),
+            })
+            .collect()
+    }
+
+    /// BPE by merge rank over `syms`: the merged pieces (as text).
+    fn merge_strings(&self, mut syms: Vec<String>) -> Vec<String> {
         while syms.len() > 1 {
             // Lowest-ranked adjacent pair.
             let best = (0..syms.len() - 1).filter_map(|i| self.ranks.get(&(syms[i].clone(), syms[i + 1].clone())).map(|&r| (r, i))).min();
@@ -294,14 +441,7 @@ impl Tokenizer {
             }
             syms = merged;
         }
-        syms.iter()
-            .flat_map(|s| match self.ids.get(s) {
-                Some(&id) => vec![id],
-                // Every single byte character is a token in byte-level vocabularies; this only
-                // guards against a broken vocabulary.
-                None => s.chars().filter_map(|c| self.ids.get(&c.to_string()).copied()).collect(),
-            })
-            .collect()
+        syms
     }
 
     /// The raw bytes a token stands for (control tokens: their text).
@@ -309,6 +449,15 @@ impl Tokenizer {
         let Some(t) = self.tokens.get(id as usize) else { return Vec::new() };
         if self.types[id as usize] == token_type::CONTROL || self.types[id as usize] == token_type::USER_DEFINED {
             return t.as_bytes().to_vec();
+        }
+        if self.spm.is_some() {
+            // SentencePiece: "▁" is a space; <0xNN> is that byte.
+            if self.types[id as usize] == token_type::BYTE || (t.len() == 6 && t.starts_with("<0x") && t.ends_with('>')) {
+                if let Ok(b) = u8::from_str_radix(&t[3..5], 16) {
+                    return vec![b];
+                }
+            }
+            return t.replace('\u{2581}', " ").into_bytes();
         }
         let mut out = Vec::with_capacity(t.len());
         for c in t.chars() {

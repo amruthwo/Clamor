@@ -447,7 +447,7 @@ fn architecture_variants_match_reference() {
         let o = || StageOptions { device: cpu(), n_ctx: 32, ..Default::default() };
 
         let mut full = LlamaStage::load(&model, 0..N_LAYER, o()).unwrap();
-        assert_eq!(full.hparams().rope_neox, label.starts_with("qwen") || label == "phi3" || label == "gpt-oss", "{label}");
+        assert_eq!(full.hparams().rope_neox, label.starts_with("qwen") || label == "phi3" || label == "gpt-oss" || label == "gemma3", "{label}");
         if label == "smollm3" {
             assert!(full.hparams().skips_rope(3) && !full.hparams().skips_rope(2));
         }
@@ -623,4 +623,47 @@ fn stated_head_sizes_need_not_divide_the_width() {
     assert!(stage_tensors_with(|_| true, &hp, 0..4, true).is_ok());
     let uneven = LlamaHparams { n_head_kv: 5, ..hp };
     assert!(stage_tensors_with(|_| true, &uneven, 0..4, true).is_err(), "24 heads cannot share 5 KV heads");
+}
+
+/// Gemma 3: embeddings scaled by sqrt(width), norms after attention and after the feed-forward
+/// block, GELU, five of every six layers sliding (with their own RoPE base, unscaled; the others
+/// scaled linearly), soft-capped logits. 8 layers so both kinds run; every layer, a split
+/// between them, and word-by-word decoding past the window must match the reference.
+#[test]
+fn gemma3_matches_reference() {
+    if fixture().is_none() {
+        return;
+    }
+    let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+    let dir = std::env::temp_dir().join(format!("clamor-gemma3-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = dir.join("m.gguf").display().to_string();
+    let py = |args: &[String]| assert!(std::process::Command::new("python3").args(args).status().unwrap().success());
+    py(&[format!("{tools}/gen_tiny_llama.py"), model.clone(), "--layers".into(), "8".into(), "--arch".into(), "gemma3".into(), "--tied".into()]);
+    py(&[format!("{tools}/ref_forward.py"), model.clone(), dir.join("r.npz").display().to_string(), "--tokens".into(), TOKENS.map(|t| t.to_string()).join(","), "--raw".into(), dir.display().to_string()]);
+    let ref_hidden = read_f32(dir.join("hidden.f32"));
+    let want = read_f32(dir.join("logits.f32"));
+    let per = TOKENS.len() * E;
+    let o = || StageOptions { device: cpu(), n_ctx: 32, ..Default::default() };
+    let mut full = LlamaStage::load(&model, 0..8, o()).unwrap();
+    let hp = full.hparams().clone();
+    assert!(hp.sliding(0) && hp.sliding(4) && !hp.sliding(5) && hp.sliding(6));
+    let (out, traced) = full.forward_traced(1, 0, LlamaInput::Tokens(&TOKENS)).unwrap();
+    for (l, h) in traced.iter().enumerate() {
+        let w = &ref_hidden[l * per..(l + 1) * per];
+        let scale = w.iter().fold(1f32, |m, v| m.max(v.abs()));
+        let err = max_err(h, w) / scale;
+        assert!(err < 2e-5, "layer {l} relative err {err}");
+    }
+    assert!(max_err(&logits(out), &want) < 1e-4, "logits");
+    let mut a = LlamaStage::load(&model, 0..5, o()).unwrap();
+    let mut b = LlamaStage::load(&model, 5..8, o()).unwrap();
+    let h = hidden(a.forward(1, 0, LlamaInput::Tokens(&TOKENS)).unwrap());
+    assert!(max_err(&logits(b.forward(1, 0, LlamaInput::Hidden(&h)).unwrap()), &want) < 1e-4, "split 0..5 | 5..8");
+    let mut s = LlamaStage::load(&model, 0..8, o()).unwrap();
+    for p in 0..TOKENS.len() {
+        let got = logits(s.forward(9, p as u32, LlamaInput::Tokens(&TOKENS[p..p + 1])).unwrap());
+        assert!(max_err(&got, rows(&want, V, p..p + 1)) < 1e-4, "decode pos {p}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

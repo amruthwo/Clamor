@@ -55,7 +55,7 @@ def kv(k):
     f = r.fields[k]
     return f.contents()
 arch = str(kv("general.architecture"))
-assert arch in ("llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "smollm3", "granite", "phi3", "gpt-oss"), f"unsupported architecture {arch}"
+assert arch in ("llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "smollm3", "granite", "phi3", "gpt-oss", "gemma3"), f"unsupported architecture {arch}"
 P = arch + "."
 def kv_or(k, d):
     return kv(k) if k in r.fields else d
@@ -67,7 +67,7 @@ eps = float(kv(P + "attention.layer_norm_rms_epsilon")); base = float(kv(P + "ro
 HD = int(kv(P + "attention.key_length")) if (P + "attention.key_length") in r.fields else E // H
 # Qwen2/3 rotate the two halves of each head (NEOX); llama.cpp's converter permutes Llama's q/k
 # weights so Llama rotates adjacent pairs (NORM).
-NEOX = arch in ("qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "phi3", "gpt-oss")
+NEOX = arch in ("qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "phi3", "gpt-oss", "gemma3")
 Q35 = arch in ("qwen35", "qwen35moe")
 # Dimensions of each head that RoPE rotates (Qwen3.5: the first quarter; the rest pass through).
 ROT = int(kv_or(P + "rope.dimension_count", HD))
@@ -82,19 +82,29 @@ ROPE_ATTN = float(kv_or(P + "rope.scaling.attn_factor", 1.0))
 # not rounded (gpt-oss's config: "truncate": false).
 YARN = float(kv_or(P + "rope.scaling.factor", 0)) if str(kv_or(P + "rope.scaling.type", "")) == "yarn" else 0.0
 YARN_ORIG = int(kv_or(P + "rope.scaling.original_context_length", 0))
-SWA = int(kv_or(P + "attention.sliding_window", 0)) if arch == "gpt-oss" else 0
+SWA = int(kv_or(P + "attention.sliding_window", 0)) if arch in ("gpt-oss", "gemma3") else 0
+SWA_PATTERN = 6 if arch == "gemma3" else 2
+def sliding(l):
+    return SWA > 0 and l % SWA_PATTERN < SWA_PATTERN - 1
+# Gemma 3: sliding layers use RoPE base 10000 unscaled; the others the model's base, scaled
+# linearly; the logits are soft-capped.
+BASE_SWA = float(kv_or(P + "rope.freq_base_swa", base if arch == "gpt-oss" else 10000.0))
+LINEAR = 1.0 / float(kv_or(P + "rope.scaling.factor", 1.0)) if str(kv_or(P + "rope.scaling.type", "")) == "linear" else 1.0
+SOFTCAP = float(kv_or(P + "final_logit_softcapping", 0.0))
 
 # Granite's multipliers (1 when absent).
 ATT_SCALE = float(kv(P + "attention.scale")) if (P + "attention.scale") in r.fields else None
 EMB_SCALE = float(kv(P + "embedding_scale")) if (P + "embedding_scale") in r.fields else 1.0
 RES_SCALE = float(kv(P + "residual_scale")) if (P + "residual_scale") in r.fields else 1.0
 LOGIT_SCALE = float(kv(P + "logit_scale")) if (P + "logit_scale") in r.fields else 1.0
+if arch == "gemma3":
+    EMB_SCALE = np.sqrt(E)  # Gemma scales the embeddings by sqrt(width)
 
 def rms(x, g): return x / np.sqrt((x * x).mean(-1, keepdims=True) + eps) * g
-def rope(x, pos):  # x: [T, heads, HD]; rotates the first ROT dims
+def rope(x, pos, b=None, scale=1.0):  # x: [T, heads, HD]; rotates the first ROT dims
     R = ROT
     i = np.arange(R // 2)
-    ang = pos[:, None] * base ** (-2.0 * i / R) / FF
+    ang = pos[:, None] * scale * (b or base) ** (-2.0 * i / R) / FF
     mscale = ROPE_ATTN
     if YARN > 1:
         corr = lambda n_rot: R * np.log(YARN_ORIG / (n_rot * 2 * np.pi)) / (2 * np.log(base))
@@ -138,6 +148,14 @@ def ffn(l, h):
                 out[t] += wt * (g("ffn_down_exps")[e] @ act + T[f"blk.{l}.ffn_down_exps.bias"][e])
         return out
     if f"blk.{l}.ffn_gate_inp.weight" not in T:
+        if arch == "gemma3":  # GELU (tanh approximation) on the gate
+            gt = h @ g("ffn_gate").T
+            # As ggml's CPU computes it: the input rounded to half precision, the result read
+            # from a half-precision table (exact outside [-10, 10]).
+            x16 = gt.astype(np.float16).astype(np.float64)
+            gelu = (0.5 * x16 * (1 + np.tanh(np.sqrt(2 / np.pi) * (x16 + 0.044715 * x16 ** 3)))).astype(np.float16).astype(np.float64)
+            gelu = np.where(gt <= -10, 0.0, np.where(gt >= 10, gt, gelu))
+            return (gelu * (h @ g("ffn_up").T)) @ g("ffn_down").T
         if f"blk.{l}.ffn_gate.weight" not in T:  # Phi-3: gate and up in one matrix, gate first
             gu = h @ g("ffn_up").T
             half = gu.shape[1] // 2
@@ -239,7 +257,11 @@ def forward(toks):
         if f"blk.{l}.attn_q_norm.weight" in T:  # Qwen3: RMS norm over each head, before RoPE
             q, k = rms(q, g("attn_q_norm")), rms(k, g("attn_k_norm"))
         if not (arch == "smollm3" and (l + 1) % 4 == 0):  # SmolLM3: no RoPE on every 4th layer
-            q, k = rope(q, pos), rope(k, pos)
+            if arch == "gemma3":
+                b, sc_ = (BASE_SWA, 1.0) if sliding(l) else (base, LINEAR)
+                q, k = rope(q, pos, b, sc_), rope(k, pos, b, sc_)
+            else:
+                q, k = rope(q, pos), rope(k, pos)
         if f"blk.{l}.attn_qkv.weight" in T:
             v = qkv[:, H * HD + HKV * HD :].reshape(n, HKV, HD)
         else:
@@ -247,7 +269,7 @@ def forward(toks):
         rep = H // HKV
         k = np.repeat(k, rep, axis=1); v = np.repeat(v, rep, axis=1)
         m = mask
-        if SWA and l % 2 == 0:  # gpt-oss: even layers see only the last SWA positions
+        if sliding(l):  # sliding-window layers see only the last SWA positions
             m = mask + np.where(np.arange(n)[:, None] - np.arange(n)[None, :] >= SWA, -np.inf, 0).astype(np.float32)
         sc = np.einsum("qhd,khd->hqk", q, k) * (ATT_SCALE if ATT_SCALE else 1 / np.sqrt(HD)) + m
         if f"blk.{l}.attn_sinks.weight" in T:
@@ -268,12 +290,21 @@ def forward(toks):
         att = np.einsum("hqk,khd->qhd", sc, v).reshape(n, H * HD)
         if gate is not None:
             att = att * sigmoid(gate)
-        x = x + (att @ g("attn_output").T) * RES_SCALE
+        o = att @ g("attn_output").T
+        if arch == "gemma3":
+            o = rms(o, g("post_attention_norm"))
+        x = x + o * RES_SCALE
         h = rms(x, g("post_attention_norm" if Q35 else "ffn_norm"))
-        x = x + ffn(l, h) * RES_SCALE
+        f = ffn(l, h)
+        if arch == "gemma3":
+            f = rms(f, g("post_ffw_norm"))
+        x = x + f * RES_SCALE
         hidden.append(x.copy())
     lm_head = T.get("output.weight", T["token_embd.weight"])  # tied when output.weight is absent
-    return hidden, rms(x, T["output_norm.weight"]) @ lm_head.T / LOGIT_SCALE
+    logits = rms(x, T["output_norm.weight"]) @ lm_head.T / LOGIT_SCALE
+    if SOFTCAP > 0:
+        logits = SOFTCAP * np.tanh(logits / SOFTCAP)
+    return hidden, logits
 
 hidden, logits = forward(toks)
 

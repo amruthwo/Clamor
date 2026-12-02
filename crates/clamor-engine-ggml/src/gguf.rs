@@ -232,6 +232,12 @@ impl GgufFile {
         let (i, n) = self.arr(key, sys::gguf_type::GGUF_TYPE_STRING)?;
         Some((0..n).map(|k| cstr(unsafe { sys::gguf_get_arr_str(self.ctx, i, k) })).collect())
     }
+    /// A float32 array, e.g. `tokenizer.ggml.scores` (SentencePiece).
+    pub fn get_arr_f32(&self, key: &str) -> Option<Vec<f32>> {
+        let (i, n) = self.arr(key, sys::gguf_type::GGUF_TYPE_FLOAT32)?;
+        let p = unsafe { sys::gguf_get_arr_data(self.ctx, i) } as *const f32;
+        Some(unsafe { std::slice::from_raw_parts(p, n) }.to_vec())
+    }
     /// An int32 array, e.g. `tokenizer.ggml.token_type`.
     pub fn get_arr_i32(&self, key: &str) -> Option<Vec<i32>> {
         let (i, n) = self.arr(key, sys::gguf_type::GGUF_TYPE_INT32)?;

@@ -119,10 +119,11 @@ the CPU instead.
 | SmolLM3 | SmolLM3 3B |
 | Granite | IBM Granite 4.2 8B |
 | gpt-oss | OpenAI gpt-oss 20B and 120B (mixtures of experts) |
+| Gemma 3 | Google Gemma 3 1B, 4B, 12B, 27B (text) |
 
 `tools/check_models.py` checks a real file of each of these before every release (header,
 tokenizer and chat template, without downloading the weights). Models with other architectures or
-tokenizers (Gemma 3 and 4, embedding models) are listed with the reason
+tokenizers (Gemma 4, embedding models) are listed with the reason
 they do not run yet, so you can see what is coming. Pictures (vision) and embeddings need more
 engine work.
 

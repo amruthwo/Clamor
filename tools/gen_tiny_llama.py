@@ -19,7 +19,7 @@ p.add_argument("out")
 p.add_argument("--layers", type=int, default=4)
 p.add_argument("--seed", type=int, default=0)
 p.add_argument("--tied", action="store_true", help="omit output.weight (lm_head tied to token_embd)")
-p.add_argument("--arch", choices=["llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe"], default="llama",
+p.add_argument("--arch", choices=["llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "smollm3"], default="llama",
                help="qwen2: q/k/v biases and NEOX RoPE (as Qwen2/2.5); qwen3: per-head RMS norm on q and k, "
                     "NEOX RoPE, and a head size that is not embedding / heads (as Qwen3)")
 p.add_argument("--separate", action="store_true", help="qwen35: write attn_qkv + attn_gate and ssm_beta + ssm_alpha (as the 4B and larger files) instead of the fused attn_qkv_gate and ssm_beta_alpha")

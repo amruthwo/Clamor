@@ -107,10 +107,22 @@ the CPU instead.
 
 ## What Clamor runs today
 
-Clamor's engine runs the **Llama**, **Qwen2** and **Qwen3** families (Llama 3.x, Qwen2.5, Qwen3,
-SmolLM2, and the DeepSeek R1 distills of Llama and Qwen). Models with other architectures or
-tokenizers (Gemma 3, Mistral's newer models, embedding models) are listed with the reason they do not run
-yet, so you can see what is coming. Vision and embeddings need more engine work.
+| Family | Examples |
+|---|---|
+| Llama 3.x | Llama 3.1 8B, 3.2 1B/3B, 3.3 70B, SmolLM2, DeepSeek R1 distills of Llama |
+| Qwen2.5 | Qwen2.5 0.5B-72B, Qwen2.5-Coder, DeepSeek R1 distills of Qwen |
+| Qwen3 | Qwen3 0.6B-32B and its 2507 updates |
+| Qwen3.5 / 3.8 | Qwen3.5 0.8B-9B, Qwen3.8-27B |
+| Mixtures of experts | Qwen3-30B-A3B, Qwen3-Coder-30B-A3B, Qwen3.6-35B-A3B |
+| Mistral (tekken) | Mistral Small 3.2 24B, Devstral Small |
+| Phi-4 | Phi-4 14B |
+| SmolLM3 | SmolLM3 3B |
+
+`tools/check_models.py` checks a real file of each of these before every release (header,
+tokenizer and chat template, without downloading the weights). Models with other architectures or
+tokenizers (gpt-oss, Gemma 3 and 4, Phi-4-mini, Granite, embedding models) are listed with the reason
+they do not run yet, so you can see what is coming. Pictures (vision) and embeddings need more
+engine work.
 
 **Thinking models** (marked *Thinking*, such as DeepSeek R1) reason step by step before they
 answer. In the chat, the reasoning folds into a small "Thought it through" line above the

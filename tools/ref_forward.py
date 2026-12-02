@@ -55,7 +55,7 @@ def kv(k):
     f = r.fields[k]
     return f.contents()
 arch = str(kv("general.architecture"))
-assert arch in ("llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe"), f"unsupported architecture {arch}"
+assert arch in ("llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "smollm3"), f"unsupported architecture {arch}"
 P = arch + "."
 def kv_or(k, d):
     return kv(k) if k in r.fields else d
@@ -189,7 +189,8 @@ def forward(toks):
         k = (h @ g("attn_k").T + bias(l, "attn_k")).reshape(n, HKV, HD)
         if f"blk.{l}.attn_q_norm.weight" in T:  # Qwen3: RMS norm over each head, before RoPE
             q, k = rms(q, g("attn_q_norm")), rms(k, g("attn_k_norm"))
-        q, k = rope(q, pos), rope(k, pos)
+        if not (arch == "smollm3" and (l + 1) % 4 == 0):  # SmolLM3: no RoPE on every 4th layer
+            q, k = rope(q, pos), rope(k, pos)
         v = (h @ g("attn_v").T + bias(l, "attn_v")).reshape(n, HKV, HD)
         rep = H // HKV
         k = np.repeat(k, rep, axis=1); v = np.repeat(v, rep, axis=1)

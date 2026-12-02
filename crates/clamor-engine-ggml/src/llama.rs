@@ -109,7 +109,8 @@ impl LlamaHparams {
         let arch = g.get_str("general.architecture").unwrap_or_default();
         // llama.cpp converts Llama's q/k weights to rotate adjacent pairs; Qwen2 keeps halves.
         let rope_neox = match arch.as_str() {
-            "llama" => false,
+            // SmolLM3: Llama with no RoPE on every 4th layer.
+            "llama" | "smollm3" => false,
             "qwen2" | "qwen3" | "qwen35" | "qwen3moe" | "qwen35moe" => true,
             _ => return Err(Error::Gguf(format!("unsupported architecture {arch:?} (supported: {})", crate::ARCHITECTURES.join(", ")))),
         };
@@ -182,6 +183,10 @@ impl LlamaHparams {
     /// Layer `l` is a gated delta net (Qwen3.5), not attention.
     pub fn is_recurrent(&self, l: u32) -> bool {
         self.ssm.is_some_and(|s| (l + 1) % s.interval != 0)
+    }
+    /// SmolLM3 leaves out RoPE on every 4th layer (positions come from the other layers).
+    pub fn skips_rope(&self, l: u32) -> bool {
+        self.arch == "smollm3" && (l + 1) % 4 == 0
     }
     /// How many of `layers` are attention layers (with a KV cache).
     pub fn attention_layers(&self, layers: Range<u32>) -> u32 {
@@ -1022,8 +1027,10 @@ impl LlamaStage {
                 } else {
                     (sys::ggml_reshape_3d(ctx, proj(w.wq, w.bq), hd, nh, n64), None)
                 };
-                let q = rope(head_norm(q, w.q_norm));
-                let k = rope(head_norm(sys::ggml_reshape_3d(ctx, proj(w.wk, w.bk), hd, nkv, n64), w.k_norm));
+                let no_rope = hp.skips_rope(first + li as u32);
+                let rope_or_not = |t: T| if no_rope { t } else { rope(t) };
+                let q = rope_or_not(head_norm(q, w.q_norm));
+                let k = rope_or_not(head_norm(sys::ggml_reshape_3d(ctx, proj(w.wk, w.bk), hd, nkv, n64), w.k_norm));
                 let v = proj(w.wv, w.bv);
                 // Write this batch's K/V into rows [pos, pos+n) of the cache. set_rows returns a
                 // view of the whole cache that depends on the write, so reads are ordered after it.

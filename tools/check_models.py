@@ -37,6 +37,7 @@ MODELS = [
     "unsloth/Mistral-Small-3.2-24B-Instruct-2506-GGUF",
     "unsloth/Devstral-Small-2507-GGUF",
     "unsloth/phi-4-GGUF",
+    "ggml-org/SmolLM3-3B-GGUF",
 ]
 
 HELPERS = ("mmproj", "mtp-", "dflash", "dspark", "imatrix", "draft")

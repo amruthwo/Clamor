@@ -354,7 +354,8 @@ pub fn spawn_reply_online(
                 break crate::chats::ChatMsg { role: "assistant".into(), content: crate::chats::tidy_reply(&conv, &content), at, tok_s: r.decode_tok_s.map(|s| s as f32), stopped: r.done == "cancelled", sources, tools: used, ..Default::default() };
             }
             // The model asked for tools: run them, hand it the results, and go on.
-            let ids: Vec<String> = (0..calls.len()).map(|i| format!("call_{rounds}_{}", i + 1)).collect();
+            // At least 9 letters and digits: Mistral's template refuses shorter ids ("call_1_1").
+            let ids: Vec<String> = (0..calls.len()).map(|i| tool_call_id(rounds, i)).collect();
             msgs.push(ChatMessage {
                 role: "assistant".into(),
                 content: parsed.content.clone(),
@@ -435,6 +436,12 @@ pub fn spawn_reply_online(
 }
 
 /// The reply opened a thinking block and never closed it.
+/// The id of the `i`-th tool call in a reply's `round`: 9 letters and digits ("call01001"), which
+/// every chat template accepts (Mistral's needs at least 9 characters).
+pub fn tool_call_id(round: usize, i: usize) -> String {
+    format!("call{:02}{:03}", round % 100, (i + 1) % 1000)
+}
+
 /// The prompt ends by opening a thinking block (R1 distills always; Qwen3.5 with thinking on), so
 /// the reply holds only the closing "</think>".
 pub fn prompt_opens_thinking(tok: &Tokenizer, prompt: &[u32]) -> bool {
@@ -560,6 +567,12 @@ mod tool_tests {
         assert!(unfinished_thinking(&with_opening(true, "still thinking".into())));
         assert_eq!(with_opening(true, "<think>x</think>y".into()), "<think>x</think>y");
         assert_eq!(with_opening(false, "plain".into()), "plain");
+        // Tool call ids every template accepts (Mistral's: at least 9 characters).
+        for (r, i) in [(1, 0), (8, 2), (99, 999)] {
+            let id = tool_call_id(r, i);
+            assert!(id.len() >= 9 && id.chars().all(|c| c.is_ascii_alphanumeric()), "{id}");
+        }
+        assert_ne!(tool_call_id(1, 0), tool_call_id(1, 1));
         assert!(!unfinished_thinking("Plain answer."));
     }
 }

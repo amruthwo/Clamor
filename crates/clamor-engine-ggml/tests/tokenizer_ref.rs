@@ -37,16 +37,30 @@ const CORPUS: &[&str] = &[
 struct Family {
     repo: &'static str,
     pre: &'static str,
+    /// Mistral's own repository: the splitting pattern comes from its tekken.json (see
+    /// tools/tok_ref.py --tekken), not from the converted tokenizer.json.
+    tekken: Option<&'static str>,
+    /// Hugging Face strips whitespace next to this family's special tokens (lstrip/rstrip on the
+    /// added tokens, which GGUF does not record; llama.cpp applies it only to models named
+    /// Phi-3). Clamor, like llama.cpp, keeps it: texts with whitespace next to a special token
+    /// are not compared with special tokens recognised. (Phi-4's chat template never puts any
+    /// there, and typed text cannot contain special tokens.)
+    strips_around_specials: bool,
 }
 
 const FAMILIES: &[Family] = &[
-    Family { repo: "HuggingFaceTB/SmolLM2-360M-Instruct", pre: "smollm" },
-    Family { repo: "Qwen/Qwen2.5-0.5B-Instruct", pre: "qwen2" },
-    Family { repo: "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B", pre: "deepseek-r1-qwen" },
-    Family { repo: "Qwen/Qwen3-0.6B", pre: "qwen2" },
-    Family { repo: "Qwen/Qwen3.5-0.8B", pre: "qwen35" },
-    Family { repo: "unsloth/Llama-3.2-1B-Instruct", pre: "llama-bpe" },
-    Family { repo: "openai-community/gpt2", pre: "gpt2" },
+    Family { repo: "HuggingFaceTB/SmolLM2-360M-Instruct", pre: "smollm", tekken: None, strips_around_specials: false },
+    Family { repo: "Qwen/Qwen2.5-0.5B-Instruct", pre: "qwen2", tekken: None, strips_around_specials: false },
+    Family { repo: "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B", pre: "deepseek-r1-qwen", tekken: None, strips_around_specials: false },
+    Family { repo: "Qwen/Qwen3-0.6B", pre: "qwen2", tekken: None, strips_around_specials: false },
+    Family { repo: "Qwen/Qwen3.5-0.8B", pre: "qwen35", tekken: None, strips_around_specials: false },
+    Family { repo: "unsloth/Llama-3.2-1B-Instruct", pre: "llama-bpe", tekken: None, strips_around_specials: false },
+    Family { repo: "openai-community/gpt2", pre: "gpt2", tekken: None, strips_around_specials: false },
+    Family { repo: "unsloth/Mistral-Small-3.2-24B-Instruct-2506", pre: "tekken", tekken: Some("mistralai/Mistral-Small-3.2-24B-Instruct-2506"), strips_around_specials: false },
+    Family { repo: "microsoft/phi-4", pre: "dbrx", tekken: None, strips_around_specials: true },
+    Family { repo: "openai/gpt-oss-20b", pre: "gpt-4o", tekken: None, strips_around_specials: false },
+    Family { repo: "microsoft/Phi-4-mini-instruct", pre: "gpt-4o", tekken: None, strips_around_specials: false },
+    Family { repo: "HuggingFaceTB/SmolLM3-3B", pre: "smaug-bpe", tekken: None, strips_around_specials: false },
 ];
 
 /// Each family's reference, generated once per test process. Tests run in parallel: without
@@ -66,6 +80,7 @@ fn generate_reference(f: &Family) -> Option<Value> {
     let tool = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/tok_ref.py");
     let ok = std::process::Command::new("python3")
         .args([tool, f.repo, corpus.to_str().unwrap(), out.to_str().unwrap()])
+        .args(f.tekken.map(|r| ["--tekken", r]).into_iter().flatten())
         .output()
         .map(|o| {
             if !o.status.success() {
@@ -102,6 +117,10 @@ fn matches_hugging_face_on_every_supported_family() {
         for case in r["cases"].as_array().unwrap() {
             let text = case["text"].as_str().unwrap();
             for (key, parse_special) in [("special", true), ("plain", false)] {
+                let near_special = || ["<|im_end|>\n", "\n<|im_start|>", " <|", "|> "].iter().any(|p| text.contains(p));
+                if parse_special && f.strips_around_specials && near_special() {
+                    continue;
+                }
                 let want = ids(&case[key]);
                 let got = tok.encode(text, parse_special);
                 if got != want {

@@ -611,3 +611,13 @@ fn qwen35_check(arch: &str, separate: bool) {
     assert!(max_err(&logits(c.forward(1, 0, LlamaInput::Tokens(&TOKENS)).unwrap()), &want) < 1e-4, "chunked prefill");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A model may state its head size: Qwen3.8-27B has 24 heads of 256 in a 5120-wide model (5120
+/// does not divide by 24). Its tensors must still be listed; only the KV heads must divide evenly.
+#[test]
+fn stated_head_sizes_need_not_divide_the_width() {
+    let hp = LlamaHparams { n_layer: 4, n_embd: 5120, n_head: 24, n_head_kv: 4, n_ff: 17408, n_vocab: 1000, n_ctx_train: 4096, n_rot: 64, rms_eps: 1e-6, rope_freq_base: 1e7, arch: "qwen3".into(), head_dim: 256, rope_neox: true, ssm: None, moe: None };
+    assert!(stage_tensors_with(|_| true, &hp, 0..4, true).is_ok());
+    let uneven = LlamaHparams { n_head_kv: 5, ..hp };
+    assert!(stage_tensors_with(|_| true, &uneven, 0..4, true).is_err(), "24 heads cannot share 5 KV heads");
+}

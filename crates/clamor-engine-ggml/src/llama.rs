@@ -452,7 +452,9 @@ pub fn stage_tensors_with(has: impl Fn(&str) -> bool, hp: &LlamaHparams, layers:
     if embed && layers.start != 0 {
         return Err(Error::Ggml(format!("a stage starting at layer {} cannot embed tokens", layers.start)));
     }
-    if hp.n_embd % hp.n_head != 0 || hp.n_head % hp.n_head_kv != 0 {
+    // Heads share the KV heads evenly. (The width need not divide by the head count: Qwen3 and
+    // Qwen3.8 state their head size, 24 heads of 256 in a 5120-wide model.)
+    if hp.n_head == 0 || hp.n_head_kv == 0 || hp.head_dim == 0 || hp.n_head % hp.n_head_kv != 0 {
         return Err(Error::Gguf("head counts do not divide evenly".into()));
     }
     let is_tail = layers.end == hp.n_layer && !embed_only;

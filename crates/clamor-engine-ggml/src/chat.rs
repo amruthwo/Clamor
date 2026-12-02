@@ -158,6 +158,9 @@ fn environment() -> Environment<'static> {
     env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
     env.add_function("raise_exception", |msg: String| -> std::result::Result<Value, minijinja::Error> { Err(minijinja::Error::new(ErrorKind::InvalidOperation, msg)) });
     env.add_function("strftime_now", strftime_now);
+    // Python's: none (and undefined) are not iterable. minijinja's says they are, so
+    // `tools is iterable and tools|length > 0` (Qwen3-Coder) took the length of none and failed.
+    env.add_test("iterable", |v: Value| matches!(v.kind(), minijinja::value::ValueKind::String | minijinja::value::ValueKind::Bytes | minijinja::value::ValueKind::Seq | minijinja::value::ValueKind::Map | minijinja::value::ValueKind::Iterable));
     env
 }
 

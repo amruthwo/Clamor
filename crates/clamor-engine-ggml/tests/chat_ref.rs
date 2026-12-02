@@ -6,7 +6,7 @@
 use clamor_engine_ggml::*;
 use serde_json::Value;
 
-const REPOS: &[&str] = &["HuggingFaceTB/SmolLM2-360M-Instruct", "Qwen/Qwen2.5-0.5B-Instruct", "unsloth/Llama-3.2-1B-Instruct", "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B", "deepseek-ai/DeepSeek-R1-Distill-Llama-8B", "Qwen/Qwen3-0.6B", "Qwen/Qwen3.5-0.8B", "Qwen/Qwen3.6-35B-A3B", "unsloth/Mistral-Small-3.2-24B-Instruct-2506", "microsoft/phi-4", "HuggingFaceTB/SmolLM3-3B", "Qwen/Qwen3-Coder-30B-A3B-Instruct"];
+const REPOS: &[&str] = &["HuggingFaceTB/SmolLM2-360M-Instruct", "Qwen/Qwen2.5-0.5B-Instruct", "unsloth/Llama-3.2-1B-Instruct", "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B", "deepseek-ai/DeepSeek-R1-Distill-Llama-8B", "Qwen/Qwen3-0.6B", "Qwen/Qwen3.5-0.8B", "Qwen/Qwen3.6-35B-A3B", "unsloth/Mistral-Small-3.2-24B-Instruct-2506", "microsoft/phi-4", "HuggingFaceTB/SmolLM3-3B", "Qwen/Qwen3-Coder-30B-A3B-Instruct", "ibm-granite/granite-4.2-8b"];
 
 fn conversations() -> Vec<Vec<ChatMessage>> {
     let m = ChatMessage::new;
@@ -44,7 +44,7 @@ fn tool_conversations() -> Vec<(Vec<ChatMessage>, Value)> {
 }
 
 /// Repositories whose templates take tools.
-const TOOL_REPOS: &[&str] = &["Qwen/Qwen2.5-0.5B-Instruct", "unsloth/Llama-3.2-1B-Instruct", "Qwen/Qwen3-0.6B", "Qwen/Qwen3.5-0.8B", "Qwen/Qwen3.6-35B-A3B", "unsloth/Mistral-Small-3.2-24B-Instruct-2506", "microsoft/phi-4", "HuggingFaceTB/SmolLM3-3B", "Qwen/Qwen3-Coder-30B-A3B-Instruct"];
+const TOOL_REPOS: &[&str] = &["Qwen/Qwen2.5-0.5B-Instruct", "unsloth/Llama-3.2-1B-Instruct", "Qwen/Qwen3-0.6B", "Qwen/Qwen3.5-0.8B", "Qwen/Qwen3.6-35B-A3B", "unsloth/Mistral-Small-3.2-24B-Instruct-2506", "microsoft/phi-4", "HuggingFaceTB/SmolLM3-3B", "Qwen/Qwen3-Coder-30B-A3B-Instruct", "ibm-granite/granite-4.2-8b"];
 
 fn reference(repo: &str) -> Option<Value> {
     reference_for(repo, &serde_json::to_value(conversations()).unwrap(), "convs")

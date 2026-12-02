@@ -61,6 +61,7 @@ const FAMILIES: &[Family] = &[
     Family { repo: "openai/gpt-oss-20b", pre: "gpt-4o", tekken: None, strips_around_specials: false },
     Family { repo: "microsoft/Phi-4-mini-instruct", pre: "gpt-4o", tekken: None, strips_around_specials: false },
     Family { repo: "HuggingFaceTB/SmolLM3-3B", pre: "smaug-bpe", tekken: None, strips_around_specials: false },
+    Family { repo: "ibm-granite/granite-4.2-8b", pre: "granite-docling", tekken: None, strips_around_specials: false },
 ];
 
 /// Each family's reference, generated once per test process. Tests run in parallel: without

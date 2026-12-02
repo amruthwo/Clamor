@@ -51,7 +51,8 @@ fn normalizes_nfc(pre: &str) -> bool {
 /// (regexes applied in sequence, ignore_merges) for a `tokenizer.ggml.pre` value.
 fn pre_rules(pre: &str) -> Option<(&'static [&'static str], bool)> {
     Some(match pre {
-        "gpt2" => (&[GPT2], false),
+        // Granite 4.x: Hugging Face's ByteLevel splitting, which is GPT-2's.
+        "gpt2" | "granite-docling" => (&[GPT2], false),
         // Digits split one by one, then GPT-2's rules.
         "smollm" | "starcoder" => (&[r"\p{N}", GPT2], false),
         // Llama 3 also takes a whole word straight from the vocabulary when it is there.

@@ -38,6 +38,7 @@ MODELS = [
     "unsloth/Devstral-Small-2507-GGUF",
     "unsloth/phi-4-GGUF",
     "ggml-org/SmolLM3-3B-GGUF",
+    "lmstudio-community/granite-4.2-8b-GGUF",
 ]
 
 HELPERS = ("mmproj", "mtp-", "dflash", "dspark", "imatrix", "draft")

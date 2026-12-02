@@ -432,7 +432,7 @@ fn architecture_variants_match_reference() {
     let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
     let toks = TOKENS.map(|t| t.to_string()).join(",");
     // qwen3: per-head q/k norm, and a head size (24) that is not embedding / heads (64 / 4).
-    for (label, extra) in [("qwen2", vec!["--arch", "qwen2"]), ("llama3 rope_freqs", vec!["--rope-freqs"]), ("qwen2 + rope_freqs", vec!["--arch", "qwen2", "--rope-freqs"]), ("qwen3", vec!["--arch", "qwen3"]), ("qwen3moe", vec!["--arch", "qwen3moe"]), ("smollm3", vec!["--arch", "smollm3"])] {
+    for (label, extra) in [("qwen2", vec!["--arch", "qwen2"]), ("llama3 rope_freqs", vec!["--rope-freqs"]), ("qwen2 + rope_freqs", vec!["--arch", "qwen2", "--rope-freqs"]), ("qwen3", vec!["--arch", "qwen3"]), ("qwen3moe", vec!["--arch", "qwen3moe"]), ("smollm3", vec!["--arch", "smollm3"]), ("granite", vec!["--arch", "granite"])] {
         let dir = std::env::temp_dir().join(format!("clamor-arch-{}-{}", std::process::id(), label.replace([' ', '+'], "_")));
         std::fs::create_dir_all(&dir).unwrap();
         let model = dir.join("m.gguf").display().to_string();
@@ -619,7 +619,7 @@ fn qwen35_check(arch: &str, separate: bool) {
 /// does not divide by 24). Its tensors must still be listed; only the KV heads must divide evenly.
 #[test]
 fn stated_head_sizes_need_not_divide_the_width() {
-    let hp = LlamaHparams { n_layer: 4, n_embd: 5120, n_head: 24, n_head_kv: 4, n_ff: 17408, n_vocab: 1000, n_ctx_train: 4096, n_rot: 64, rms_eps: 1e-6, rope_freq_base: 1e7, arch: "qwen3".into(), head_dim: 256, rope_neox: true, ssm: None, moe: None };
+    let hp = LlamaHparams { n_layer: 4, n_embd: 5120, n_head: 24, n_head_kv: 4, n_ff: 17408, n_vocab: 1000, n_ctx_train: 4096, n_rot: 64, rms_eps: 1e-6, rope_freq_base: 1e7, arch: "qwen3".into(), head_dim: 256, rope_neox: true, ssm: None, moe: None, scales: Scales::default() };
     assert!(stage_tensors_with(|_| true, &hp, 0..4, true).is_ok());
     let uneven = LlamaHparams { n_head_kv: 5, ..hp };
     assert!(stage_tensors_with(|_| true, &uneven, 0..4, true).is_err(), "24 heads cannot share 5 KV heads");

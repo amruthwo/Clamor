@@ -55,7 +55,7 @@ def kv(k):
     f = r.fields[k]
     return f.contents()
 arch = str(kv("general.architecture"))
-assert arch in ("llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "smollm3"), f"unsupported architecture {arch}"
+assert arch in ("llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "smollm3", "granite"), f"unsupported architecture {arch}"
 P = arch + "."
 def kv_or(k, d):
     return kv(k) if k in r.fields else d
@@ -73,6 +73,12 @@ Q35 = arch in ("qwen35", "qwen35moe")
 ROT = int(kv_or(P + "rope.dimension_count", HD))
 # Llama 3 RoPE scaling: frequency i is divided by rope_freqs[i].
 FF = np.array(next(t.data for t in r.tensors if t.name == "rope_freqs.weight"), dtype=np.float64) if any(t.name == "rope_freqs.weight" for t in r.tensors) else np.ones(ROT // 2)
+
+# Granite's multipliers (1 when absent).
+ATT_SCALE = float(kv(P + "attention.scale")) if (P + "attention.scale") in r.fields else None
+EMB_SCALE = float(kv(P + "embedding_scale")) if (P + "embedding_scale") in r.fields else 1.0
+RES_SCALE = float(kv(P + "residual_scale")) if (P + "residual_scale") in r.fields else 1.0
+LOGIT_SCALE = float(kv(P + "logit_scale")) if (P + "logit_scale") in r.fields else 1.0
 
 def rms(x, g): return x / np.sqrt((x * x).mean(-1, keepdims=True) + eps) * g
 def rope(x, pos):  # x: [T, heads, HD]; rotates the first ROT dims
@@ -168,7 +174,7 @@ def delta_net(l, h):
 def forward(toks):
     """Full forward pass (no cache). Returns per-layer hidden states and logits for every token."""
     n = len(toks); pos = np.arange(n)
-    x = T["token_embd.weight"][toks]
+    x = T["token_embd.weight"][toks] * EMB_SCALE
     hidden = []
     mask = np.triu(np.full((n, n), -np.inf, dtype=np.float32), 1)
     for l in range(n_layer):
@@ -194,17 +200,17 @@ def forward(toks):
         v = (h @ g("attn_v").T + bias(l, "attn_v")).reshape(n, HKV, HD)
         rep = H // HKV
         k = np.repeat(k, rep, axis=1); v = np.repeat(v, rep, axis=1)
-        sc = np.einsum("qhd,khd->hqk", q, k) / np.sqrt(HD) + mask
+        sc = np.einsum("qhd,khd->hqk", q, k) * (ATT_SCALE if ATT_SCALE else 1 / np.sqrt(HD)) + mask
         sc = np.exp(sc - sc.max(-1, keepdims=True)); sc /= sc.sum(-1, keepdims=True)
         att = np.einsum("hqk,khd->qhd", sc, v).reshape(n, H * HD)
         if gate is not None:
             att = att * sigmoid(gate)
-        x = x + att @ g("attn_output").T
+        x = x + (att @ g("attn_output").T) * RES_SCALE
         h = rms(x, g("post_attention_norm" if Q35 else "ffn_norm"))
-        x = x + ffn(l, h)
+        x = x + ffn(l, h) * RES_SCALE
         hidden.append(x.copy())
     lm_head = T.get("output.weight", T["token_embd.weight"])  # tied when output.weight is absent
-    return hidden, rms(x, T["output_norm.weight"]) @ lm_head.T
+    return hidden, rms(x, T["output_norm.weight"]) @ lm_head.T / LOGIT_SCALE
 
 hidden, logits = forward(toks)
 

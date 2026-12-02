@@ -57,8 +57,25 @@ pub struct LlamaHparams {
     pub rope_neox: bool,
     /// Mixture of experts (None for dense feed-forward blocks).
     pub moe: Option<MoeHparams>,
+    /// Granite's multipliers: attention's score scale (instead of 1/sqrt(head size)), the
+    /// embedding's, each block's output before it is added back, and the logits' divisor.
+    pub scales: Scales,
     /// Qwen3.5: the gated delta net layers' sizes (None for attention-only models).
     pub ssm: Option<SsmHparams>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Scales {
+    pub attention: Option<f32>,
+    pub embedding: f32,
+    pub residual: f32,
+    pub logit: f32,
+}
+
+impl Default for Scales {
+    fn default() -> Self {
+        Scales { attention: None, embedding: 1.0, residual: 1.0, logit: 1.0 }
+    }
 }
 
 /// A mixture-of-experts feed-forward block's sizes.
@@ -110,7 +127,7 @@ impl LlamaHparams {
         // llama.cpp converts Llama's q/k weights to rotate adjacent pairs; Qwen2 keeps halves.
         let rope_neox = match arch.as_str() {
             // SmolLM3: Llama with no RoPE on every 4th layer.
-            "llama" | "smollm3" => false,
+            "llama" | "smollm3" | "granite" => false,
             "qwen2" | "qwen3" | "qwen35" | "qwen3moe" | "qwen35moe" => true,
             _ => return Err(Error::Gguf(format!("unsupported architecture {arch:?} (supported: {})", crate::ARCHITECTURES.join(", ")))),
         };
@@ -153,10 +170,17 @@ impl LlamaHparams {
         }
         // Qwen3.5 files count their MTP (draft) blocks in block_count; they come last.
         let n_layer = req("block_count")?.saturating_sub(g.get_u32(&key("nextn_predict_layers")).unwrap_or(0));
+        let scales = Scales {
+            attention: g.get_f32(&key("attention.scale")).filter(|s| *s > 0.0),
+            embedding: g.get_f32(&key("embedding_scale")).filter(|s| *s > 0.0).unwrap_or(1.0),
+            residual: g.get_f32(&key("residual_scale")).filter(|s| *s > 0.0).unwrap_or(1.0),
+            logit: g.get_f32(&key("logit_scale")).filter(|s| *s > 0.0).unwrap_or(1.0),
+        };
         Ok(Self {
             n_layer,
             ssm,
             moe,
+            scales,
             n_embd,
             n_head,
             n_head_kv: g.get_u32(&key("attention.head_count_kv")).unwrap_or(n_head),
@@ -929,7 +953,8 @@ impl LlamaStage {
             let (in_x, mut x) = match &input {
                 LlamaInput::Tokens(_) => {
                     let ids = input_t(sys::ggml_type::GGML_TYPE_I32, n64, 1);
-                    (ids, sys::ggml_get_rows(ctx, self.tok_embd.unwrap(), ids))
+                    let x = sys::ggml_get_rows(ctx, self.tok_embd.unwrap(), ids);
+                    (ids, if hp.scales.embedding != 1.0 { sys::ggml_scale(ctx, x, hp.scales.embedding) } else { x })
                 }
                 LlamaInput::Hidden(_) => {
                     let h = input_t(sys::ggml_type::GGML_TYPE_F32, e, n64);
@@ -939,7 +964,8 @@ impl LlamaStage {
             let in_pos = input_t(sys::ggml_type::GGML_TYPE_I32, n64, 1);
             let in_rows = input_t(sys::ggml_type::GGML_TYPE_I64, n64, 1);
             let in_mask = input_t(sys::ggml_type::GGML_TYPE_F32, n_kv, n64);
-            let kq_scale = 1.0 / (hd as f32).sqrt();
+            let kq_scale = hp.scales.attention.unwrap_or(1.0 / (hd as f32).sqrt());
+            let residual = |t: T| if hp.scales.residual != 1.0 { sys::ggml_scale(ctx, t, hp.scales.residual) } else { t };
             let rope_mode = if hp.rope_neox { sys::GGML_ROPE_TYPE_NEOX } else { sys::GGML_ROPE_TYPE_NORMAL } as i32;
             let freqs = self.rope_freqs.unwrap_or(null_mut());
             let rope = |t: T| {
@@ -1054,7 +1080,7 @@ impl LlamaStage {
                     Some(g) => sys::ggml_mul(ctx, att, sys::ggml_sigmoid(ctx, g)),
                     None => att,
                 };
-                x = sys::ggml_add(ctx, x, sys::ggml_mul_mat(ctx, w.wo, att));
+                x = sys::ggml_add(ctx, x, residual(sys::ggml_mul_mat(ctx, w.wo, att)));
                 }
 
                 // Feed-forward (SwiGLU), or a mixture of SwiGLU experts.
@@ -1084,10 +1110,10 @@ impl LlamaStage {
                         let gate = sys::ggml_sigmoid(ctx, sys::ggml_mul_mat(ctx, gi, h)); // [1, n]
                         sum = sys::ggml_add(ctx, sum, sys::ggml_mul(ctx, sys::ggml_mul_mat(ctx, d, ff), gate));
                     }
-                    x = sys::ggml_add(ctx, x, sum);
+                    x = sys::ggml_add(ctx, x, residual(sum));
                 } else {
                     let ff = sys::ggml_swiglu_split(ctx, sys::ggml_mul_mat(ctx, w.w_gate, h), sys::ggml_mul_mat(ctx, w.w_up, h));
-                    x = sys::ggml_add(ctx, x, sys::ggml_mul_mat(ctx, w.w_down, ff));
+                    x = sys::ggml_add(ctx, x, residual(sys::ggml_mul_mat(ctx, w.w_down, ff)));
                 }
                 if trace {
                     sys::ggml_set_output(x);
@@ -1101,7 +1127,12 @@ impl LlamaStage {
                     x = sys::ggml_view_2d(ctx, x, e, 1, (*x).nb[1], (n as usize - 1) * (*x).nb[1]);
                 }
                 let h = sys::ggml_mul(ctx, sys::ggml_rms_norm(ctx, x, hp.rms_eps), self.out_norm.unwrap());
-                sys::ggml_mul_mat(ctx, self.output.unwrap(), h)
+                let l = sys::ggml_mul_mat(ctx, self.output.unwrap(), h);
+                if hp.scales.logit != 1.0 {
+                    sys::ggml_scale(ctx, l, 1.0 / hp.scales.logit)
+                } else {
+                    l
+                }
             } else {
                 x
             };

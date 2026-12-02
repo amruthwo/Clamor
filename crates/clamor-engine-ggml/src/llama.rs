@@ -57,8 +57,41 @@ pub struct LlamaHparams {
     pub rope_neox: bool,
     /// Mixture of experts (None for dense feed-forward blocks).
     pub moe: Option<MoeHparams>,
+    /// Granite's multipliers: attention's score scale (instead of 1/sqrt(head size)), the
+    /// embedding's, each block's output before it is added back, and the logits' divisor.
+    pub scales: Scales,
     /// Qwen3.5: the gated delta net layers' sizes (None for attention-only models).
     pub ssm: Option<SsmHparams>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Scales {
+    pub attention: Option<f32>,
+    pub embedding: f32,
+    pub residual: f32,
+    pub logit: f32,
+    /// LongRoPE (Phi-3/4-mini): RoPE's magnitude factor (`rope.scaling.attn_factor`), and the
+    /// context the short frequency factors are for (longer contexts use the long ones).
+    pub rope_attn: f32,
+    pub rope_orig_ctx: u32,
+    /// YaRN (gpt-oss): the context scaling factor over `rope_orig_ctx`; 0 for none.
+    pub yarn_factor: f32,
+    /// Sliding-window attention: layer `l` with `l % swa_pattern < swa_pattern - 1` sees only
+    /// the last `swa_window` positions (gpt-oss: pattern 2, even layers; Gemma 3: pattern 6, five
+    /// of six); 0 for none. Those layers use RoPE base `rope_base_swa` without scaling; the
+    /// others the model's base, frequencies scaled by `rope_scale` (Gemma 3: linear 1/8).
+    pub swa_window: u32,
+    pub swa_pattern: u32,
+    pub rope_base_swa: f32,
+    pub rope_scale: f32,
+    /// Gemma: final logits soft-capped as cap * tanh(logits / cap); 0 for none.
+    pub final_softcap: f32,
+}
+
+impl Default for Scales {
+    fn default() -> Self {
+        Scales { attention: None, embedding: 1.0, residual: 1.0, logit: 1.0, rope_attn: 1.0, rope_orig_ctx: 0, yarn_factor: 0.0, swa_window: 0, swa_pattern: 2, rope_base_swa: 10000.0, rope_scale: 1.0, final_softcap: 0.0 }
+    }
 }
 
 /// A mixture-of-experts feed-forward block's sizes.
@@ -109,8 +142,9 @@ impl LlamaHparams {
         let arch = g.get_str("general.architecture").unwrap_or_default();
         // llama.cpp converts Llama's q/k weights to rotate adjacent pairs; Qwen2 keeps halves.
         let rope_neox = match arch.as_str() {
-            "llama" => false,
-            "qwen2" | "qwen3" | "qwen35" | "qwen3moe" | "qwen35moe" => true,
+            // SmolLM3: Llama with no RoPE on every 4th layer.
+            "llama" | "smollm3" | "granite" => false,
+            "qwen2" | "qwen3" | "qwen35" | "qwen3moe" | "qwen35moe" | "phi3" | "gpt-oss" | "gemma3" => true,
             _ => return Err(Error::Gguf(format!("unsupported architecture {arch:?} (supported: {})", crate::ARCHITECTURES.join(", ")))),
         };
         let key = |k: &str| format!("{arch}.{k}");
@@ -152,10 +186,36 @@ impl LlamaHparams {
         }
         // Qwen3.5 files count their MTP (draft) blocks in block_count; they come last.
         let n_layer = req("block_count")?.saturating_sub(g.get_u32(&key("nextn_predict_layers")).unwrap_or(0));
+        let scales = Scales {
+            attention: g.get_f32(&key("attention.scale")).filter(|s| *s > 0.0),
+            embedding: g.get_f32(&key("embedding_scale")).filter(|s| *s > 0.0).unwrap_or(1.0),
+            residual: g.get_f32(&key("residual_scale")).filter(|s| *s > 0.0).unwrap_or(1.0),
+            logit: g.get_f32(&key("logit_scale")).filter(|s| *s > 0.0).unwrap_or(1.0),
+            rope_attn: g.get_f32(&key("rope.scaling.attn_factor")).filter(|s| *s > 0.0).unwrap_or(1.0),
+            rope_orig_ctx: g.get_u32(&key("rope.scaling.original_context_length")).unwrap_or(0),
+            yarn_factor: if g.get_str(&key("rope.scaling.type")).as_deref() == Some("yarn") { g.get_f32(&key("rope.scaling.factor")).unwrap_or(0.0) } else { 0.0 },
+            // Phi-3 states a window it never reaches (262144); gpt-oss and Gemma 3 alternate.
+            swa_window: if arch == "gpt-oss" || arch == "gemma3" { g.get_u32(&key("attention.sliding_window")).unwrap_or(0) } else { 0 },
+            swa_pattern: if arch == "gemma3" { 6 } else { 2 },
+            // gpt-oss: one base for all; Gemma 3: 10000 for sliding layers (llama.cpp's default).
+            rope_base_swa: if arch == "gpt-oss" { g.get_f32(&key("rope.freq_base")).unwrap_or(10000.0) } else { g.get_f32(&key("rope.freq_base_swa")).unwrap_or(10000.0) },
+            rope_scale: if g.get_str(&key("rope.scaling.type")).as_deref() == Some("linear") { 1.0 / g.get_f32(&key("rope.scaling.factor")).filter(|f| *f > 0.0).unwrap_or(1.0) } else { 1.0 },
+            final_softcap: g.get_f32(&key("final_logit_softcapping")).unwrap_or(0.0),
+        };
+        let mut scales = scales;
+        if arch == "gemma3" {
+            // Gemma scales the embeddings by sqrt(width); its 27B (62 layers) scales queries by
+            // 1/sqrt(width / heads) rather than 1/sqrt(head size).
+            scales.embedding = (n_embd as f32).sqrt();
+            if req("block_count")? == 62 {
+                scales.attention = Some(1.0 / ((n_embd / n_head) as f32).sqrt());
+            }
+        }
         Ok(Self {
             n_layer,
             ssm,
             moe,
+            scales,
             n_embd,
             n_head,
             n_head_kv: g.get_u32(&key("attention.head_count_kv")).unwrap_or(n_head),
@@ -183,6 +243,15 @@ impl LlamaHparams {
     pub fn is_recurrent(&self, l: u32) -> bool {
         self.ssm.is_some_and(|s| (l + 1) % s.interval != 0)
     }
+    /// SmolLM3 leaves out RoPE on every 4th layer (positions come from the other layers).
+    pub fn skips_rope(&self, l: u32) -> bool {
+        self.arch == "smollm3" && (l + 1) % 4 == 0
+    }
+    /// Layer `l` sees only the last `swa_window` positions (see `Scales::swa_pattern`).
+    pub fn sliding(&self, l: u32) -> bool {
+        let p = self.scales.swa_pattern.max(1);
+        self.scales.swa_window > 0 && l % p < p - 1
+    }
     /// How many of `layers` are attention layers (with a KV cache).
     pub fn attention_layers(&self, layers: Range<u32>) -> u32 {
         layers.filter(|&l| !self.is_recurrent(l)).count() as u32
@@ -200,7 +269,7 @@ impl LlamaHparams {
     }
     /// The norm before the feed-forward block: Qwen3.5 calls it post_attention_norm.
     fn ffn_norm_name(&self) -> &'static str {
-        if self.arch == "qwen35" || self.arch == "qwen35moe" {
+        if self.arch == "qwen35" || self.arch == "qwen35moe" || self.arch == "gpt-oss" {
             "post_attention_norm"
         } else {
             "ffn_norm"
@@ -323,6 +392,11 @@ struct MoeW {
     /// The shared expert: its gate `[n_embd]` (one value per token, through a sigmoid) and its
     /// SwiGLU matrices.
     shared: Option<[T; 4]>,
+    /// gpt-oss: biases on the router and on each expert's matrices.
+    router_b: Option<T>,
+    gate_b: Option<T>,
+    up_b: Option<T>,
+    down_b: Option<T>,
 }
 
 struct LayerW {
@@ -330,6 +404,16 @@ struct LayerW {
     delta: Option<DeltaW>,
     /// Some: the feed-forward block is a mixture of experts (w_gate, w_up, w_down are null).
     moe: Option<MoeW>,
+    /// q, k and v in one matrix (Phi-3/4-mini); wq/wk/wv are null then.
+    wqkv: Option<T>,
+    /// gpt-oss: attention's output bias, and a learned "sink" logit per head (a share of
+    /// attention that goes nowhere).
+    bo: Option<T>,
+    sinks: Option<T>,
+    /// Gemma 3: norms on attention's output and on the feed-forward's output, before each is
+    /// added back.
+    post_attn_norm: Option<T>,
+    post_ffw_norm: Option<T>,
     attn_norm: T,
     wq: T,
     wk: T,
@@ -452,7 +536,9 @@ pub fn stage_tensors_with(has: impl Fn(&str) -> bool, hp: &LlamaHparams, layers:
     if embed && layers.start != 0 {
         return Err(Error::Ggml(format!("a stage starting at layer {} cannot embed tokens", layers.start)));
     }
-    if hp.n_embd % hp.n_head != 0 || hp.n_head % hp.n_head_kv != 0 {
+    // Heads share the KV heads evenly. (The width need not divide by the head count: Qwen3 and
+    // Qwen3.8 state their head size, 24 heads of 256 in a 5120-wide model.)
+    if hp.n_head == 0 || hp.n_head_kv == 0 || hp.head_dim == 0 || hp.n_head % hp.n_head_kv != 0 {
         return Err(Error::Gguf("head counts do not divide evenly".into()));
     }
     let is_tail = layers.end == hp.n_layer && !embed_only;
@@ -472,9 +558,23 @@ pub fn stage_tensors_with(has: impl Fn(&str) -> bool, hp: &LlamaHparams, layers:
             names.push(format!("blk.{l}.ssm_a"));
             continue;
         }
-        let ffn = ffn_names(hp);
-        for s in ["attn_norm", "attn_q", "attn_k", "attn_v", "attn_output", hp.ffn_norm_name()].iter().chain(ffn) {
+        // Phi-3/4-mini store q, k, v as one matrix, and the feed-forward's gate and up as one
+        // (ffn_up holds both, gate first).
+        let attn: &[&str] = if has(&format!("blk.{l}.attn_qkv.weight")) { &["attn_qkv"] } else { &["attn_q", "attn_k", "attn_v"] };
+        let ffn = if hp.moe.is_none() && !has(&format!("blk.{l}.ffn_gate.weight")) && has(&format!("blk.{l}.ffn_up.weight")) { &["ffn_up", "ffn_down"][..] } else { ffn_names(hp) };
+        for s in ["attn_norm"].iter().chain(attn).chain(&["attn_output", hp.ffn_norm_name()]).chain(ffn) {
             names.push(format!("blk.{l}.{s}.weight"));
+        }
+        if hp.arch == "gemma3" {
+            for s in ["post_attention_norm", "post_ffw_norm"] {
+                names.push(format!("blk.{l}.{s}.weight"));
+            }
+        }
+        for s in ["attn_sinks.weight", "attn_output.bias", "ffn_gate_inp.bias", "ffn_gate_exps.bias", "ffn_up_exps.bias", "ffn_down_exps.bias"] {
+            let n = format!("blk.{l}.{s}");
+            if has(&n) {
+                names.push(n);
+            }
         }
         for s in ["attn_q", "attn_k", "attn_v"] {
             let b = format!("blk.{l}.{s}.bias");
@@ -490,6 +590,11 @@ pub fn stage_tensors_with(has: impl Fn(&str) -> bool, hp: &LlamaHparams, layers:
         }
     }
     // Every stage with layers applies RoPE, so each needs the (global) frequency divisors.
+    for f in ["rope_factors_short.weight", "rope_factors_long.weight"] {
+        if !layers.is_empty() && has(f) {
+            names.push(f.into());
+        }
+    }
     if !layers.is_empty() && has("rope_freqs.weight") {
         names.push("rope_freqs.weight".into());
     }
@@ -602,8 +707,12 @@ impl LlamaStage {
                     up: w("ffn_up_exps"),
                     down: w("ffn_down_exps"),
                     shared: (m.shared_ff > 0).then(|| [w("ffn_gate_inp_shexp"), w("ffn_gate_shexp"), w("ffn_up_shexp"), w("ffn_down_shexp")]),
+                    router_b: b("ffn_gate_inp"),
+                    gate_b: b("ffn_gate_exps"),
+                    up_b: b("ffn_up_exps"),
+                    down_b: b("ffn_down_exps"),
                 });
-                let dense = |s: &str| if moe.is_some() { null_mut() } else { w(s) };
+                let dense = |s: &str| if moe.is_some() { null_mut() } else { by_name.get(&format!("blk.{l}.{s}.weight")).copied().unwrap_or(null_mut()) };
                 if hp.is_recurrent(l) {
                     stage.blocks.push(LayerW {
                         delta: Some(DeltaW {
@@ -622,6 +731,11 @@ impl LlamaStage {
                             out: w("ssm_out"),
                         }),
                         attn_norm: w("attn_norm"),
+                        wqkv: None,
+                        bo: None,
+                        sinks: None,
+                        post_attn_norm: None,
+                        post_ffw_norm: None,
                         wq: null_mut(),
                         wk: null_mut(),
                         wv: null_mut(),
@@ -642,9 +756,14 @@ impl LlamaStage {
                 stage.blocks.push(LayerW {
                     delta: None,
                     attn_norm: w("attn_norm"),
-                    wq: w("attn_q"),
-                    wk: w("attn_k"),
-                    wv: w("attn_v"),
+                    wqkv: by_name.get(&format!("blk.{l}.attn_qkv.weight")).copied(),
+                    bo: by_name.get(&format!("blk.{l}.attn_output.bias")).copied(),
+                    sinks: by_name.get(&format!("blk.{l}.attn_sinks.weight")).copied(),
+                    post_attn_norm: if hp.arch == "gemma3" { by_name.get(&format!("blk.{l}.post_attention_norm.weight")).copied() } else { None },
+                    post_ffw_norm: by_name.get(&format!("blk.{l}.post_ffw_norm.weight")).copied(),
+                    wq: by_name.get(&format!("blk.{l}.attn_q.weight")).copied().unwrap_or(null_mut()),
+                    wk: by_name.get(&format!("blk.{l}.attn_k.weight")).copied().unwrap_or(null_mut()),
+                    wv: by_name.get(&format!("blk.{l}.attn_v.weight")).copied().unwrap_or(null_mut()),
                     wo: w("attn_output"),
                     ffn_norm: w(hp.ffn_norm_name()),
                     w_gate: dense("ffn_gate"),
@@ -658,7 +777,12 @@ impl LlamaStage {
                     moe,
                 });
             }
-            stage.rope_freqs = by_name.get("rope_freqs.weight").copied();
+            // LongRoPE: the short factors up to the original context, the long ones beyond it.
+            let long = hp.scales.rope_orig_ctx > 0 && n_ctx > hp.scales.rope_orig_ctx;
+            stage.rope_freqs = by_name
+                .get("rope_freqs.weight")
+                .or_else(|| by_name.get(if long { "rope_factors_long.weight" } else { "rope_factors_short.weight" }))
+                .copied();
             if is_tail {
                 stage.out_norm = Some(get("output_norm.weight".into()));
                 // Lazily: a tail-only stage has output.weight and never loads token_embd.
@@ -922,7 +1046,8 @@ impl LlamaStage {
             let (in_x, mut x) = match &input {
                 LlamaInput::Tokens(_) => {
                     let ids = input_t(sys::ggml_type::GGML_TYPE_I32, n64, 1);
-                    (ids, sys::ggml_get_rows(ctx, self.tok_embd.unwrap(), ids))
+                    let x = sys::ggml_get_rows(ctx, self.tok_embd.unwrap(), ids);
+                    (ids, if hp.scales.embedding != 1.0 { sys::ggml_scale(ctx, x, hp.scales.embedding) } else { x })
                 }
                 LlamaInput::Hidden(_) => {
                     let h = input_t(sys::ggml_type::GGML_TYPE_F32, e, n64);
@@ -932,11 +1057,27 @@ impl LlamaStage {
             let in_pos = input_t(sys::ggml_type::GGML_TYPE_I32, n64, 1);
             let in_rows = input_t(sys::ggml_type::GGML_TYPE_I64, n64, 1);
             let in_mask = input_t(sys::ggml_type::GGML_TYPE_F32, n_kv, n64);
-            let kq_scale = 1.0 / (hd as f32).sqrt();
+            // gpt-oss: the sliding-window layers' mask (only made when such a layer runs).
+            let in_mask_swa = if hp.scales.swa_window > 0 { input_t(sys::ggml_type::GGML_TYPE_F32, n_kv, n64) } else { null_mut() };
+            let (mut any_sliding, mut any_full) = (false, false);
+            let kq_scale = hp.scales.attention.unwrap_or(1.0 / (hd as f32).sqrt());
+            let residual = |t: T| if hp.scales.residual != 1.0 { sys::ggml_scale(ctx, t, hp.scales.residual) } else { t };
             let rope_mode = if hp.rope_neox { sys::GGML_ROPE_TYPE_NEOX } else { sys::GGML_ROPE_TYPE_NORMAL } as i32;
             let freqs = self.rope_freqs.unwrap_or(null_mut());
-            let rope = |t: T| {
-                sys::ggml_rope_ext(ctx, t, in_pos, freqs, hp.n_rot as i32, rope_mode, hp.n_ctx_train as i32, hp.rope_freq_base, 1.0, 0.0, 1.0, 32.0, 1.0)
+            let rope = |t: T, sliding: bool| {
+                // YaRN (gpt-oss): frequencies scaled by 1/factor with extrapolation, as llama.cpp
+                // passes it (ggml applies YaRN's magnitude factor itself).
+                let (scale, ext, orig) = if hp.scales.yarn_factor > 1.0 { (1.0 / hp.scales.yarn_factor, 1.0, hp.scales.rope_orig_ctx as i32) } else { (1.0, 0.0, hp.n_ctx_train as i32) };
+                // Sliding-window layers: their own base, no linear scaling (Gemma 3).
+                let (base, scale) = if sliding && hp.scales.yarn_factor <= 1.0 { (hp.scales.rope_base_swa, scale) } else if hp.scales.yarn_factor <= 1.0 { (hp.rope_freq_base, hp.scales.rope_scale) } else { (hp.rope_freq_base, scale) };
+                let r = sys::ggml_rope_ext(ctx, t, in_pos, freqs, hp.n_rot as i32, rope_mode, orig, base, scale, ext, hp.scales.rope_attn, 32.0, 1.0);
+                // gpt-oss's own config says "truncate": false (YaRN's correction bounds are not
+                // rounded); ggml rounds them by default (and llama.cpp leaves it so).
+                if hp.scales.yarn_factor > 1.0 && hp.arch == "gpt-oss" {
+                    sys::ggml_rope_set_truncate(r, false)
+                } else {
+                    r
+                }
             };
 
             let mut traced = Vec::new();
@@ -1011,18 +1152,31 @@ impl LlamaStage {
                     Some(g) => sys::ggml_mul(ctx, sys::ggml_rms_norm(ctx, t, hp.rms_eps), g),
                     None => t,
                 };
+                let mut fused: Option<(T, T)> = None;
                 // Qwen3.5: q and an output gate interleaved per head, [q_h, gate_h] for each head h.
                 let (q, gate) = if hp.gated_attention() {
                     let qg = proj(w.wq, w.bq);
                     let q = sys::ggml_view_3d(ctx, qg, hd, nh, n64, 2 * hd as usize * 4, (*qg).nb[1], 0);
                     let g = sys::ggml_cont(ctx, sys::ggml_view_3d(ctx, qg, hd, nh, n64, 2 * hd as usize * 4, (*qg).nb[1], hd as usize * 4));
                     (q, Some(sys::ggml_reshape_2d(ctx, g, hd * nh, n64)))
+                } else if let Some(wqkv) = w.wqkv {
+                    // q, k, v in one matrix: [hd*nh + 2*hd*nkv, n].
+                    let qkv = sys::ggml_mul_mat(ctx, wqkv, h);
+                    let part = |rows: i64, off: i64| sys::ggml_cont(ctx, sys::ggml_view_2d(ctx, qkv, rows, n64, (*qkv).nb[1], off as usize * 4));
+                    fused = Some((part(hd * nkv, hd * nh), part(hd * nkv, hd * nh + hd * nkv)));
+                    (sys::ggml_reshape_3d(ctx, part(hd * nh, 0), hd, nh, n64), None)
                 } else {
                     (sys::ggml_reshape_3d(ctx, proj(w.wq, w.bq), hd, nh, n64), None)
                 };
-                let q = rope(head_norm(q, w.q_norm));
-                let k = rope(head_norm(sys::ggml_reshape_3d(ctx, proj(w.wk, w.bk), hd, nkv, n64), w.k_norm));
-                let v = proj(w.wv, w.bv);
+                let no_rope = hp.skips_rope(first + li as u32);
+                let sliding = hp.sliding(first + li as u32);
+                let rope_or_not = |t: T| if no_rope { t } else { rope(t, sliding) };
+                let q = rope_or_not(head_norm(q, w.q_norm));
+                let (k_flat, v) = match fused {
+                    Some(kv) => kv,
+                    None => (proj(w.wk, w.bk), proj(w.wv, w.bv)),
+                };
+                let k = rope_or_not(head_norm(sys::ggml_reshape_3d(ctx, k_flat, hd, nkv, n64), w.k_norm));
                 // Write this batch's K/V into rows [pos, pos+n) of the cache. set_rows returns a
                 // view of the whole cache that depends on the write, so reads are ordered after it.
                 let k_all = sys::ggml_set_rows(ctx, kc[li], sys::ggml_reshape_2d(ctx, k, hd * nkv, n64), in_rows);
@@ -1034,7 +1188,12 @@ impl LlamaStage {
                 // Q: [hd, nh, n] -> [hd, n, nh]
                 let qq = sys::ggml_permute(ctx, q, 0, 2, 1, 3);
                 // scores [n_kv, n, nh]; mul_mat broadcasts kv heads over query heads (GQA).
-                let kq = sys::ggml_soft_max_ext(ctx, sys::ggml_mul_mat(ctx, kk, qq), in_mask, kq_scale, 0.0);
+                any_sliding |= sliding;
+                any_full |= !sliding;
+                let kq = sys::ggml_soft_max_ext(ctx, sys::ggml_mul_mat(ctx, kk, qq), if sliding { in_mask_swa } else { in_mask }, kq_scale, 0.0);
+                if let Some(s) = w.sinks {
+                    sys::ggml_soft_max_add_sinks(kq, s);
+                }
                 // V: [hd, nkv, n_kv] -> [n_kv, hd, nkv]
                 let vv = sys::ggml_cont(ctx, sys::ggml_permute(ctx, sys::ggml_view_3d(ctx, v_all, hd, nkv, n_kv, hd as usize * es, row, 0), 1, 2, 0, 3));
                 // [hd, n, nh] -> [hd, nh, n] -> [e, n]
@@ -1045,7 +1204,16 @@ impl LlamaStage {
                     Some(g) => sys::ggml_mul(ctx, att, sys::ggml_sigmoid(ctx, g)),
                     None => att,
                 };
-                x = sys::ggml_add(ctx, x, sys::ggml_mul_mat(ctx, w.wo, att));
+                let o = sys::ggml_mul_mat(ctx, w.wo, att);
+                let o = match w.bo {
+                    Some(b) => sys::ggml_add(ctx, o, b),
+                    None => o,
+                };
+                let o = match w.post_attn_norm {
+                    Some(g) => sys::ggml_mul(ctx, sys::ggml_rms_norm(ctx, o, hp.rms_eps), g),
+                    None => o,
+                };
+                x = sys::ggml_add(ctx, x, residual(o));
                 }
 
                 // Feed-forward (SwiGLU), or a mixture of SwiGLU experts.
@@ -1054,16 +1222,37 @@ impl LlamaStage {
                     let (ne, used) = (mh.experts as i64, mh.used as i64);
                     // The router's probabilities [experts, n], the top `used` per token, and their
                     // weights renormalized to sum to one.
-                    let probs = sys::ggml_soft_max(ctx, sys::ggml_mul_mat(ctx, m.router, h));
-                    let chosen = sys::ggml_argsort_top_k(ctx, probs, used as i32); // [used, n] i32
-                    let wts = sys::ggml_get_rows(ctx, sys::ggml_reshape_3d(ctx, probs, 1, ne, n64), chosen); // [1, used, n]
-                    let wts2 = sys::ggml_reshape_2d(ctx, wts, used, n64);
-                    let wts = sys::ggml_reshape_3d(ctx, sys::ggml_div(ctx, wts2, sys::ggml_sum_rows(ctx, wts2)), 1, used, n64);
+                    let oai = hp.arch == "gpt-oss";
+                    let logits = sys::ggml_mul_mat(ctx, m.router, h);
+                    let logits = match m.router_b {
+                        Some(b) => sys::ggml_add(ctx, logits, b),
+                        None => logits,
+                    };
+                    let wts = if oai {
+                        // gpt-oss: the top `used` by logit, weighted by a softmax over just those.
+                        let chosen = sys::ggml_argsort_top_k(ctx, logits, used as i32);
+                        let w = sys::ggml_get_rows(ctx, sys::ggml_reshape_3d(ctx, logits, 1, ne, n64), chosen);
+                        (chosen, sys::ggml_reshape_3d(ctx, sys::ggml_soft_max(ctx, sys::ggml_reshape_2d(ctx, w, used, n64)), 1, used, n64))
+                    } else {
+                        // The router's probabilities, the top `used`, renormalized to sum to one.
+                        let probs = sys::ggml_soft_max(ctx, logits);
+                        let chosen = sys::ggml_argsort_top_k(ctx, probs, used as i32); // [used, n] i32
+                        let w = sys::ggml_get_rows(ctx, sys::ggml_reshape_3d(ctx, probs, 1, ne, n64), chosen); // [1, used, n]
+                        let w2 = sys::ggml_reshape_2d(ctx, w, used, n64);
+                        (chosen, sys::ggml_reshape_3d(ctx, sys::ggml_div(ctx, w2, sys::ggml_sum_rows(ctx, w2)), 1, used, n64))
+                    };
+                    let (chosen, wts) = wts;
                     // Each token through its own experts: [ff, used, n], then down to [e, used, n].
                     let h3 = sys::ggml_reshape_3d(ctx, h, e, 1, n64);
-                    let gate = sys::ggml_mul_mat_id(ctx, m.gate, h3, chosen);
-                    let up = sys::ggml_mul_mat_id(ctx, m.up, h3, chosen);
-                    let down = sys::ggml_mul(ctx, sys::ggml_mul_mat_id(ctx, m.down, sys::ggml_swiglu_split(ctx, gate, up), chosen), wts);
+                    let biased = |t: T, b: Option<T>| match b {
+                        Some(b) => sys::ggml_add_id(ctx, t, b, chosen),
+                        None => t,
+                    };
+                    let gate = biased(sys::ggml_mul_mat_id(ctx, m.gate, h3, chosen), m.gate_b);
+                    let up = biased(sys::ggml_mul_mat_id(ctx, m.up, h3, chosen), m.up_b);
+                    // gpt-oss's clamped SwiGLU (alpha 1.702, limit 7).
+                    let act = if oai { sys::ggml_swiglu_oai(ctx, gate, up, 1.702, 7.0) } else { sys::ggml_swiglu_split(ctx, gate, up) };
+                    let down = sys::ggml_mul(ctx, biased(sys::ggml_mul_mat_id(ctx, m.down, act, chosen), m.down_b), wts);
                     // Add up the experts' outputs.
                     let mut sum = sys::ggml_view_2d(ctx, down, e, n64, (*down).nb[2], 0);
                     for i in 1..used {
@@ -1075,10 +1264,23 @@ impl LlamaStage {
                         let gate = sys::ggml_sigmoid(ctx, sys::ggml_mul_mat(ctx, gi, h)); // [1, n]
                         sum = sys::ggml_add(ctx, sum, sys::ggml_mul(ctx, sys::ggml_mul_mat(ctx, d, ff), gate));
                     }
-                    x = sys::ggml_add(ctx, x, sum);
+                    x = sys::ggml_add(ctx, x, residual(sum));
                 } else {
-                    let ff = sys::ggml_swiglu_split(ctx, sys::ggml_mul_mat(ctx, w.w_gate, h), sys::ggml_mul_mat(ctx, w.w_up, h));
-                    x = sys::ggml_add(ctx, x, sys::ggml_mul_mat(ctx, w.w_down, ff));
+                    // Gate and up in one matrix (Phi-3/4-mini): SwiGLU over its two halves.
+                    let ff = if w.w_gate.is_null() {
+                        sys::ggml_swiglu(ctx, sys::ggml_mul_mat(ctx, w.w_up, h))
+                    } else if hp.arch == "gemma3" {
+                        // Gemma: GELU (tanh approximation) on the gate.
+                        sys::ggml_geglu_split(ctx, sys::ggml_mul_mat(ctx, w.w_gate, h), sys::ggml_mul_mat(ctx, w.w_up, h))
+                    } else {
+                        sys::ggml_swiglu_split(ctx, sys::ggml_mul_mat(ctx, w.w_gate, h), sys::ggml_mul_mat(ctx, w.w_up, h))
+                    };
+                    let f = sys::ggml_mul_mat(ctx, w.w_down, ff);
+                    let f = match w.post_ffw_norm {
+                        Some(g) => sys::ggml_mul(ctx, sys::ggml_rms_norm(ctx, f, hp.rms_eps), g),
+                        None => f,
+                    };
+                    x = sys::ggml_add(ctx, x, residual(f));
                 }
                 if trace {
                     sys::ggml_set_output(x);
@@ -1092,7 +1294,15 @@ impl LlamaStage {
                     x = sys::ggml_view_2d(ctx, x, e, 1, (*x).nb[1], (n as usize - 1) * (*x).nb[1]);
                 }
                 let h = sys::ggml_mul(ctx, sys::ggml_rms_norm(ctx, x, hp.rms_eps), self.out_norm.unwrap());
-                sys::ggml_mul_mat(ctx, self.output.unwrap(), h)
+                let l = sys::ggml_mul_mat(ctx, self.output.unwrap(), h);
+                let l = if hp.scales.logit != 1.0 { sys::ggml_scale(ctx, l, 1.0 / hp.scales.logit) } else { l };
+                // Gemma: cap * tanh(logits / cap).
+                let cap = hp.scales.final_softcap;
+                if cap > 0.0 {
+                    sys::ggml_scale(ctx, sys::ggml_tanh(ctx, sys::ggml_scale(ctx, l, 1.0 / cap)), cap)
+                } else {
+                    l
+                }
             } else {
                 x
             };
@@ -1131,7 +1341,21 @@ impl LlamaStage {
                         mask[i * n_kv as usize + j] = f32::NEG_INFINITY;
                     }
                 }
-                sys::ggml_backend_tensor_set(in_mask, mask.as_ptr().cast(), 0, mask.len() * 4);
+                // Each mask is a graph input only when a layer that uses it runs (a stage of only
+                // sliding-window layers has no full mask).
+                if any_full {
+                    sys::ggml_backend_tensor_set(in_mask, mask.as_ptr().cast(), 0, mask.len() * 4);
+                }
+                if any_sliding {
+                    // Also hidden: positions `swa_window` or more behind.
+                    let wnd = hp.scales.swa_window as usize;
+                    for i in 0..n as usize {
+                        for j in 0..(pos as usize + i + 1).saturating_sub(wnd) {
+                            mask[i * n_kv as usize + j] = f32::NEG_INFINITY;
+                        }
+                    }
+                    sys::ggml_backend_tensor_set(in_mask_swa, mask.as_ptr().cast(), 0, mask.len() * 4);
+                }
             }
 
             let st = sys::ggml_backend_graph_compute(self.backend, gf);

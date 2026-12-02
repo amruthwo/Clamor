@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """Reference tokenization with Hugging Face `tokenizers`, for the Rust tokenizer tests.
 
-Usage: tok_ref.py HF_REPO_OR_TOKENIZER_JSON CORPUS.json OUT.json
+Usage: tok_ref.py HF_REPO_OR_TOKENIZER_JSON CORPUS.json OUT.json [--tekken MISTRAL_REPO]
+
+--tekken: Mistral's tokenizers are authored as tekken.json (tiktoken style, read by mistral_common);
+converted tokenizer.json files (unsloth's, for example) carry the vocabulary but swap in Llama 3's
+splitting pattern. With --tekken the splitting pattern is the one MISTRAL_REPO's tekken.json declares
+(and whole words are looked up before merging, as tiktoken does), the BPE is still Hugging Face's.
 
 Writes the vocabulary (by id), merges ("left right", in rank order), token types (llama.cpp's
 GGUF convention: special added tokens are CONTROL=3, other added tokens USER_DEFINED=4,
@@ -13,6 +18,14 @@ from tokenizers import Tokenizer
 
 src, corpus_path, out_path = sys.argv[1:4]
 tk = Tokenizer.from_file(src) if os.path.exists(src) else Tokenizer.from_pretrained(src)
+if "--tekken" in sys.argv:
+    from huggingface_hub import hf_hub_download
+    from tokenizers import Regex, pre_tokenizers
+    cfg = json.load(open(hf_hub_download(sys.argv[sys.argv.index("--tekken") + 1], "tekken.json"), encoding="utf-8"))["config"]
+    tk.pre_tokenizer = pre_tokenizers.Sequence([
+        pre_tokenizers.Split(Regex(cfg["pattern"]), behavior="isolated"),
+        pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+    ])
 spec = json.loads(tk.to_str())
 vocab = spec["model"]["vocab"]
 added = {a["id"]: a for a in spec["added_tokens"]}

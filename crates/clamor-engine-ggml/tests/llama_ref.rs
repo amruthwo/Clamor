@@ -432,7 +432,7 @@ fn architecture_variants_match_reference() {
     let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
     let toks = TOKENS.map(|t| t.to_string()).join(",");
     // qwen3: per-head q/k norm, and a head size (24) that is not embedding / heads (64 / 4).
-    for (label, extra) in [("qwen2", vec!["--arch", "qwen2"]), ("llama3 rope_freqs", vec!["--rope-freqs"]), ("qwen2 + rope_freqs", vec!["--arch", "qwen2", "--rope-freqs"]), ("qwen3", vec!["--arch", "qwen3"]), ("qwen3moe", vec!["--arch", "qwen3moe"])] {
+    for (label, extra) in [("qwen2", vec!["--arch", "qwen2"]), ("llama3 rope_freqs", vec!["--rope-freqs"]), ("qwen2 + rope_freqs", vec!["--arch", "qwen2", "--rope-freqs"]), ("qwen3", vec!["--arch", "qwen3"]), ("qwen3moe", vec!["--arch", "qwen3moe"]), ("smollm3", vec!["--arch", "smollm3"]), ("granite", vec!["--arch", "granite"]), ("phi3", vec!["--arch", "phi3", "--tied"]), ("gpt-oss", vec!["--arch", "gpt-oss"])] {
         let dir = std::env::temp_dir().join(format!("clamor-arch-{}-{}", std::process::id(), label.replace([' ', '+'], "_")));
         std::fs::create_dir_all(&dir).unwrap();
         let model = dir.join("m.gguf").display().to_string();
@@ -447,7 +447,10 @@ fn architecture_variants_match_reference() {
         let o = || StageOptions { device: cpu(), n_ctx: 32, ..Default::default() };
 
         let mut full = LlamaStage::load(&model, 0..N_LAYER, o()).unwrap();
-        assert_eq!(full.hparams().rope_neox, label.starts_with("qwen"), "{label}");
+        assert_eq!(full.hparams().rope_neox, label.starts_with("qwen") || label == "phi3" || label == "gpt-oss" || label == "gemma3", "{label}");
+        if label == "smollm3" {
+            assert!(full.hparams().skips_rope(3) && !full.hparams().skips_rope(2));
+        }
         if label.starts_with("qwen3") {
             assert_eq!(full.hparams().head_dim(), 24, "the stated head size");
         }
@@ -609,5 +612,62 @@ fn qwen35_check(arch: &str, separate: bool) {
     // A prompt fed two words at a time.
     let mut c = LlamaStage::load(&model, 0..layers, StageOptions { prefill_chunk: 2, ..o() }).unwrap();
     assert!(max_err(&logits(c.forward(1, 0, LlamaInput::Tokens(&TOKENS)).unwrap()), &want) < 1e-4, "chunked prefill");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A model may state its head size: Qwen3.8-27B has 24 heads of 256 in a 5120-wide model (5120
+/// does not divide by 24). Its tensors must still be listed; only the KV heads must divide evenly.
+#[test]
+fn stated_head_sizes_need_not_divide_the_width() {
+    let hp = LlamaHparams { n_layer: 4, n_embd: 5120, n_head: 24, n_head_kv: 4, n_ff: 17408, n_vocab: 1000, n_ctx_train: 4096, n_rot: 64, rms_eps: 1e-6, rope_freq_base: 1e7, arch: "qwen3".into(), head_dim: 256, rope_neox: true, ssm: None, moe: None, scales: Scales::default() };
+    assert!(stage_tensors_with(|_| true, &hp, 0..4, true).is_ok());
+    let uneven = LlamaHparams { n_head_kv: 5, ..hp };
+    assert!(stage_tensors_with(|_| true, &uneven, 0..4, true).is_err(), "24 heads cannot share 5 KV heads");
+}
+
+/// Gemma 3: embeddings scaled by sqrt(width), norms after attention and after the feed-forward
+/// block, GELU, five of every six layers sliding (with their own RoPE base, unscaled; the others
+/// scaled linearly), soft-capped logits. 8 layers so both kinds run; every layer, a split
+/// between them, and word-by-word decoding past the window must match the reference.
+#[test]
+fn gemma3_matches_reference() {
+    if fixture().is_none() {
+        return;
+    }
+    let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+    let dir = std::env::temp_dir().join(format!("clamor-gemma3-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = dir.join("m.gguf").display().to_string();
+    let py = |args: &[String]| assert!(std::process::Command::new("python3").args(args).status().unwrap().success());
+    py(&[format!("{tools}/gen_tiny_llama.py"), model.clone(), "--layers".into(), "8".into(), "--arch".into(), "gemma3".into(), "--tied".into()]);
+    py(&[format!("{tools}/ref_forward.py"), model.clone(), dir.join("r.npz").display().to_string(), "--tokens".into(), TOKENS.map(|t| t.to_string()).join(","), "--raw".into(), dir.display().to_string()]);
+    let ref_hidden = read_f32(dir.join("hidden.f32"));
+    let want = read_f32(dir.join("logits.f32"));
+    let per = TOKENS.len() * E;
+    let o = || StageOptions { device: cpu(), n_ctx: 32, ..Default::default() };
+    let mut full = LlamaStage::load(&model, 0..8, o()).unwrap();
+    let hp = full.hparams().clone();
+    assert!(hp.sliding(0) && hp.sliding(4) && !hp.sliding(5) && hp.sliding(6));
+    let (out, traced) = full.forward_traced(1, 0, LlamaInput::Tokens(&TOKENS)).unwrap();
+    for (l, h) in traced.iter().enumerate() {
+        let w = &ref_hidden[l * per..(l + 1) * per];
+        let scale = w.iter().fold(1f32, |m, v| m.max(v.abs()));
+        let err = max_err(h, w) / scale;
+        // ggml's CPU GELU reads a half-precision table: a value a hair from a rounding boundary
+        // can land on the other side when the matrix sums are added in another order (x86 vs
+        // ARM), one table step off. 1e-4 relative still catches any real mistake (those are ~1e-1).
+        assert!(err < 1e-4, "layer {l} relative err {err}");
+    }
+    let rel = |got: &[f32], want: &[f32]| max_err(got, want) / want.iter().fold(1f32, |m, v| m.max(v.abs()));
+    assert!(rel(&logits(out), &want) < 1e-4, "logits (soft-capped, up to 30)");
+    let mut a = LlamaStage::load(&model, 0..5, o()).unwrap();
+    let mut b = LlamaStage::load(&model, 5..8, o()).unwrap();
+    let h = hidden(a.forward(1, 0, LlamaInput::Tokens(&TOKENS)).unwrap());
+    assert!(rel(&logits(b.forward(1, 0, LlamaInput::Hidden(&h)).unwrap()), &want) < 1e-4, "split 0..5 | 5..8");
+    let mut s = LlamaStage::load(&model, 0..8, o()).unwrap();
+    for p in 0..TOKENS.len() {
+        let got = logits(s.forward(9, p as u32, LlamaInput::Tokens(&TOKENS[p..p + 1])).unwrap());
+        assert!(rel(&got, rows(&want, V, p..p + 1)) < 1e-4, "decode pos {p}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

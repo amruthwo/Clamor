@@ -6,7 +6,7 @@
 use clamor_engine_ggml::*;
 use serde_json::Value;
 
-const REPOS: &[&str] = &["HuggingFaceTB/SmolLM2-360M-Instruct", "Qwen/Qwen2.5-0.5B-Instruct", "unsloth/Llama-3.2-1B-Instruct", "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B", "deepseek-ai/DeepSeek-R1-Distill-Llama-8B", "Qwen/Qwen3-0.6B", "Qwen/Qwen3.5-0.8B", "Qwen/Qwen3.6-35B-A3B"];
+const REPOS: &[&str] = &["HuggingFaceTB/SmolLM2-360M-Instruct", "Qwen/Qwen2.5-0.5B-Instruct", "unsloth/Llama-3.2-1B-Instruct", "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B", "deepseek-ai/DeepSeek-R1-Distill-Llama-8B", "Qwen/Qwen3-0.6B", "Qwen/Qwen3.5-0.8B", "Qwen/Qwen3.6-35B-A3B", "unsloth/Mistral-Small-3.2-24B-Instruct-2506", "microsoft/phi-4", "HuggingFaceTB/SmolLM3-3B", "Qwen/Qwen3-Coder-30B-A3B-Instruct", "ibm-granite/granite-4.2-8b", "microsoft/Phi-4-mini-instruct", "openai/gpt-oss-20b", "unsloth/gemma-3-4b-it"];
 
 fn conversations() -> Vec<Vec<ChatMessage>> {
     let m = ChatMessage::new;
@@ -33,10 +33,10 @@ fn tool_conversations() -> Vec<(Vec<ChatMessage>, Value)> {
     let call = ChatMessage {
         role: "assistant".into(),
         content: String::new(),
-        tool_calls: Some(vec![serde_json::json!({ "type": "function", "id": "call_1", "function": { "name": "get_weather", "arguments": { "city": "Paris", "unit": "c" } } })]),
+        tool_calls: Some(vec![serde_json::json!({ "type": "function", "id": "call01001", "function": { "name": "get_weather", "arguments": { "city": "Paris", "unit": "c" } } })]),
         ..Default::default()
     };
-    let result = ChatMessage { role: "tool".into(), content: "{\"temp\": 21}".into(), tool_call_id: Some("call_1".into()), name: Some("get_weather".into()), ..Default::default() };
+    let result = ChatMessage { role: "tool".into(), content: "{\"temp\": 21}".into(), tool_call_id: Some("call01001".into()), name: Some("get_weather".into()), ..Default::default() };
     vec![
         (vec![m("user", "What's the weather in Paris?")], tools.clone()),
         (vec![m("system", "Be brief."), m("user", "Weather in Paris?"), call, result, m("user", "And tomorrow?")], tools),
@@ -44,7 +44,7 @@ fn tool_conversations() -> Vec<(Vec<ChatMessage>, Value)> {
 }
 
 /// Repositories whose templates take tools.
-const TOOL_REPOS: &[&str] = &["Qwen/Qwen2.5-0.5B-Instruct", "unsloth/Llama-3.2-1B-Instruct", "Qwen/Qwen3-0.6B", "Qwen/Qwen3.5-0.8B", "Qwen/Qwen3.6-35B-A3B"];
+const TOOL_REPOS: &[&str] = &["Qwen/Qwen2.5-0.5B-Instruct", "unsloth/Llama-3.2-1B-Instruct", "Qwen/Qwen3-0.6B", "Qwen/Qwen3.5-0.8B", "Qwen/Qwen3.6-35B-A3B", "unsloth/Mistral-Small-3.2-24B-Instruct-2506", "microsoft/phi-4", "HuggingFaceTB/SmolLM3-3B", "Qwen/Qwen3-Coder-30B-A3B-Instruct", "ibm-granite/granite-4.2-8b", "microsoft/Phi-4-mini-instruct", "openai/gpt-oss-20b"];
 
 fn reference(repo: &str) -> Option<Value> {
     reference_for(repo, &serde_json::to_value(conversations()).unwrap(), "convs")

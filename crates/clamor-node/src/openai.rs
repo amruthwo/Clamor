@@ -297,7 +297,7 @@ pub async fn chat_completions(State(shared): State<Shared>, body: axum::body::By
     if !req.stream {
         let (tok2, stops2, stop2) = (tok.clone(), stops.clone(), stop.clone());
         let r = crate::generate::run_with(head, prompt, max_new, Some(stop.clone()), sampling, move |t| {
-            if !stops2.is_empty() && cut(&tok2.decode(t, true), &stops2).is_some() {
+            if !stops2.is_empty() && cut(&tok2.decode_reply(t), &stops2).is_some() {
                 stop2.notify_one();
             }
         })
@@ -305,7 +305,7 @@ pub async fn chat_completions(State(shared): State<Shared>, body: axum::body::By
         if let Some(e) = r.error {
             return error(StatusCode::INTERNAL_SERVER_ERROR, &e, "generation_failed");
         }
-        let mut text = tok.decode(&r.tokens, true);
+        let mut text = tok.decode_reply(&r.tokens);
         let hit = cut(&text, &stops);
         if let Some(at) = hit {
             text.truncate(at);
@@ -341,7 +341,7 @@ pub async fn chat_completions(State(shared): State<Shared>, body: axum::body::By
         let (tok2, stops2, stop2, tx2, sent2, chunk2) = (tok.clone(), stops.clone(), stop.clone(), tx.clone(), sent.clone(), chunk.clone());
         let with_tools = tools.is_some();
         let r = crate::generate::run_with(head, prompt, max_new, Some(stop.clone()), sampling, move |t| {
-            let text = tok2.decode(t, true);
+            let text = tok2.decode_reply(t);
             let mut end = match cut(&text, &stops2) {
                 Some(at) => {
                     stop2.notify_one();
@@ -364,7 +364,7 @@ pub async fn chat_completions(State(shared): State<Shared>, body: axum::body::By
             let _ = tx.send(Ok(format!("data: {}\n\n", json!({ "error": { "message": e, "type": "server_error", "code": "generation_failed" } }))));
         } else {
             // What was held back (it did not become a stop string, or was a tool call).
-            let mut text = tok.decode(&r.tokens, true);
+            let mut text = tok.decode_reply(&r.tokens);
             let hit = cut(&text, &stops);
             if let Some(at) = hit {
                 text.truncate(at);

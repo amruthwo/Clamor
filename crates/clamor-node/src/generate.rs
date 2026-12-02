@@ -205,11 +205,11 @@ pub fn spawn_reply(
         // All the room the context has left: a fixed cap (it was 1024) stopped thinking models
         // before they had finished thinking, so they never answered.
         let r = run_with(head, prompt, room, Some(stop), sampling, move |tokens| {
-            let text = crate::chats::tidy_reply(&conv2, &with_opening(opened, tok2.decode(tokens, true)));
+            let text = crate::chats::tidy_reply(&conv2, &with_opening(opened, tok2.decode_reply(tokens)));
             tx2.send_replace(Progress { text, tokens: tokens.len() as u32, ..Default::default() });
         })
         .await;
-        let text = crate::chats::tidy_reply(&conv, &with_opening(opened, tok.decode(&r.tokens, true)));
+        let text = crate::chats::tidy_reply(&conv, &with_opening(opened, tok.decode_reply(&r.tokens)));
         let at = clamor_proto::unix_now();
         let mut msg = match &r.error {
             Some(e) => crate::chats::ChatMsg { role: "assistant".into(), content: text, by: None, at, tok_s: None, error: Some(e.clone()), stopped: false, ..Default::default() },
@@ -310,14 +310,14 @@ pub fn spawn_reply_online(
             let prompt_again = prompt.clone();
             let (tx3, tok3, conv3, srcs3) = (tx.clone(), tok.clone(), conv.clone(), sources.clone());
             let mut r = run_with(head.clone(), prompt, room, Some(stop.clone()), sampling, move |tokens| {
-                let text = with_opening(opened, tok2.decode(tokens, true));
+                let text = with_opening(opened, tok2.decode_reply(tokens));
                 // A tool call is never shown as text.
                 let visible = &text[..tool_parse::text_len_before_calls(&text)];
                 tx2.send_replace(Progress { text: crate::chats::tidy_reply(&conv2, visible), tokens: tokens.len() as u32, sources: srcs.clone(), ..Default::default() });
             })
             .await;
             total_tokens += r.tokens.len() as u32;
-            let mut text = with_opening(opened, tok.decode(&r.tokens, true));
+            let mut text = with_opening(opened, tok.decode_reply(&r.tokens));
             // Small thinking models sometimes end their turn halfway through thinking (seen after a
             // tool result): close the thinking for them and let them write the answer.
             if r.done == "eos" && r.error.is_none() && unfinished_thinking(&text) {
@@ -330,7 +330,7 @@ pub fn spawn_reply_online(
                     let before = format!("{text}{close}");
                     let b2 = before.clone();
                     let more = run_with(head.clone(), again, room, Some(stop.clone()), sampling, move |tokens| {
-                        let t = format!("{b2}{}", tok3.decode(tokens, true));
+                        let t = format!("{b2}{}", tok3.decode_reply(tokens));
                         let visible = &t[..tool_parse::text_len_before_calls(&t)];
                         tx3.send_replace(Progress { text: crate::chats::tidy_reply(&conv3, visible), tokens: tokens.len() as u32, sources: srcs3.clone(), ..Default::default() });
                     })
@@ -354,7 +354,8 @@ pub fn spawn_reply_online(
                 break crate::chats::ChatMsg { role: "assistant".into(), content: crate::chats::tidy_reply(&conv, &content), at, tok_s: r.decode_tok_s.map(|s| s as f32), stopped: r.done == "cancelled", sources, tools: used, ..Default::default() };
             }
             // The model asked for tools: run them, hand it the results, and go on.
-            let ids: Vec<String> = (0..calls.len()).map(|i| format!("call_{rounds}_{}", i + 1)).collect();
+            // At least 9 letters and digits: Mistral's template refuses shorter ids ("call_1_1").
+            let ids: Vec<String> = (0..calls.len()).map(|i| tool_call_id(rounds, i)).collect();
             msgs.push(ChatMessage {
                 role: "assistant".into(),
                 content: parsed.content.clone(),
@@ -435,6 +436,12 @@ pub fn spawn_reply_online(
 }
 
 /// The reply opened a thinking block and never closed it.
+/// The id of the `i`-th tool call in a reply's `round`: 9 letters and digits ("call01001"), which
+/// every chat template accepts (Mistral's needs at least 9 characters).
+pub fn tool_call_id(round: usize, i: usize) -> String {
+    format!("call{:02}{:03}", round % 100, (i + 1) % 1000)
+}
+
 /// The prompt ends by opening a thinking block (R1 distills always; Qwen3.5 with thinking on), so
 /// the reply holds only the closing "</think>".
 pub fn prompt_opens_thinking(tok: &Tokenizer, prompt: &[u32]) -> bool {
@@ -560,6 +567,12 @@ mod tool_tests {
         assert!(unfinished_thinking(&with_opening(true, "still thinking".into())));
         assert_eq!(with_opening(true, "<think>x</think>y".into()), "<think>x</think>y");
         assert_eq!(with_opening(false, "plain".into()), "plain");
+        // Tool call ids every template accepts (Mistral's: at least 9 characters).
+        for (r, i) in [(1, 0), (8, 2), (99, 999)] {
+            let id = tool_call_id(r, i);
+            assert!(id.len() >= 9 && id.chars().all(|c| c.is_ascii_alphanumeric()), "{id}");
+        }
+        assert_ne!(tool_call_id(1, 0), tool_call_id(1, 1));
         assert!(!unfinished_thinking("Plain answer."));
     }
 }

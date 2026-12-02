@@ -103,8 +103,17 @@ impl GgmlExecutor {
                 // call again and again until the reply ran out. Recognised by their text, as
                 // llama.cpp does.
                 if let Some(tokens) = g.get_arr_str("tokenizer.ggml.tokens") {
+                    // gpt-oss (harmony): <|end|> closes one channel's message (the thinking), not
+                    // the reply; <|call|> ends a tool call.
+                    let harmony = tokens.iter().any(|t| t == "<|channel|>");
                     for (i, t) in tokens.iter().enumerate() {
-                        if matches!(t.as_str(), "<|eom_id|>" | "<|eot_id|>" | "<|im_end|>" | "<|end|>" | "<end_of_turn>" | "<|endoftext|>" | "<|end_of_text|>") && !ids.contains(&(i as u32)) {
+                        let ends = match t.as_str() {
+                            "<|end|>" => !harmony,
+                            "<|call|>" => harmony,
+                            "<|eom_id|>" | "<|eot_id|>" | "<|im_end|>" | "<end_of_turn>" | "<|endoftext|>" | "<|end_of_text|>" => true,
+                            _ => false,
+                        };
+                        if ends && !ids.contains(&(i as u32)) {
                             ids.push(i as u32);
                         }
                     }

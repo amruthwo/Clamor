@@ -37,16 +37,31 @@ const CORPUS: &[&str] = &[
 struct Family {
     repo: &'static str,
     pre: &'static str,
+    /// Mistral's own repository: the splitting pattern comes from its tekken.json (see
+    /// tools/tok_ref.py --tekken), not from the converted tokenizer.json.
+    tekken: Option<&'static str>,
+    /// Hugging Face strips whitespace next to this family's special tokens (lstrip/rstrip on the
+    /// added tokens, which GGUF does not record; llama.cpp applies it only to models named
+    /// Phi-3). Clamor, like llama.cpp, keeps it: texts with whitespace next to a special token
+    /// are not compared with special tokens recognised. (Phi-4's chat template never puts any
+    /// there, and typed text cannot contain special tokens.)
+    strips_around_specials: bool,
 }
 
 const FAMILIES: &[Family] = &[
-    Family { repo: "HuggingFaceTB/SmolLM2-360M-Instruct", pre: "smollm" },
-    Family { repo: "Qwen/Qwen2.5-0.5B-Instruct", pre: "qwen2" },
-    Family { repo: "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B", pre: "deepseek-r1-qwen" },
-    Family { repo: "Qwen/Qwen3-0.6B", pre: "qwen2" },
-    Family { repo: "Qwen/Qwen3.5-0.8B", pre: "qwen35" },
-    Family { repo: "unsloth/Llama-3.2-1B-Instruct", pre: "llama-bpe" },
-    Family { repo: "openai-community/gpt2", pre: "gpt2" },
+    Family { repo: "HuggingFaceTB/SmolLM2-360M-Instruct", pre: "smollm", tekken: None, strips_around_specials: false },
+    Family { repo: "Qwen/Qwen2.5-0.5B-Instruct", pre: "qwen2", tekken: None, strips_around_specials: false },
+    Family { repo: "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B", pre: "deepseek-r1-qwen", tekken: None, strips_around_specials: false },
+    Family { repo: "Qwen/Qwen3-0.6B", pre: "qwen2", tekken: None, strips_around_specials: false },
+    Family { repo: "Qwen/Qwen3.5-0.8B", pre: "qwen35", tekken: None, strips_around_specials: false },
+    Family { repo: "unsloth/Llama-3.2-1B-Instruct", pre: "llama-bpe", tekken: None, strips_around_specials: false },
+    Family { repo: "openai-community/gpt2", pre: "gpt2", tekken: None, strips_around_specials: false },
+    Family { repo: "unsloth/Mistral-Small-3.2-24B-Instruct-2506", pre: "tekken", tekken: Some("mistralai/Mistral-Small-3.2-24B-Instruct-2506"), strips_around_specials: false },
+    Family { repo: "microsoft/phi-4", pre: "dbrx", tekken: None, strips_around_specials: true },
+    Family { repo: "openai/gpt-oss-20b", pre: "gpt-4o", tekken: None, strips_around_specials: false },
+    Family { repo: "microsoft/Phi-4-mini-instruct", pre: "gpt-4o", tekken: None, strips_around_specials: false },
+    Family { repo: "HuggingFaceTB/SmolLM3-3B", pre: "smaug-bpe", tekken: None, strips_around_specials: false },
+    Family { repo: "ibm-granite/granite-4.2-8b", pre: "granite-docling", tekken: None, strips_around_specials: false },
 ];
 
 /// Each family's reference, generated once per test process. Tests run in parallel: without
@@ -66,6 +81,7 @@ fn generate_reference(f: &Family) -> Option<Value> {
     let tool = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/tok_ref.py");
     let ok = std::process::Command::new("python3")
         .args([tool, f.repo, corpus.to_str().unwrap(), out.to_str().unwrap()])
+        .args(f.tekken.map(|r| ["--tekken", r]).into_iter().flatten())
         .output()
         .map(|o| {
             if !o.status.success() {
@@ -102,6 +118,10 @@ fn matches_hugging_face_on_every_supported_family() {
         for case in r["cases"].as_array().unwrap() {
             let text = case["text"].as_str().unwrap();
             for (key, parse_special) in [("special", true), ("plain", false)] {
+                let near_special = || ["<|im_end|>\n", "\n<|im_start|>", " <|", "|> "].iter().any(|p| text.contains(p));
+                if parse_special && f.strips_around_specials && near_special() {
+                    continue;
+                }
                 let want = ids(&case[key]);
                 let got = tok.encode(text, parse_special);
                 if got != want {
@@ -173,4 +193,39 @@ fn chat_prompts_cannot_be_hijacked_by_message_text() {
     let ids = encode_chat(&tok, &[ChatMessage::new("system", "Be brief."), ChatMessage::new("user", evil)]).unwrap();
     assert_eq!((count(&ids, start), count(&ids, end)), (3, 2), "only the template's own markers are control tokens");
     assert!(tok.decode(&ids, false).contains(evil), "the text itself is kept verbatim");
+}
+
+/// SentencePiece-style vocabularies (Gemma 3: merges by score; Gemma 4: by rank, split at
+/// newlines), built from the real GGUF header Clamor would load (tools/check_models.py
+/// --header), against Hugging Face's tokenizer for the same model, on the same corpus.
+#[test]
+fn sentencepiece_vocabularies_match_hugging_face() {
+    for (gguf_repo, hf_repo) in [("ggml-org/gemma-3-4b-it-GGUF", "unsloth/gemma-3-4b-it"), ("ggml-org/gemma-4-E4B-it-GGUF", "google/gemma-4-E4B-it")] {
+        let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+        let head = std::process::Command::new("python3").args([format!("{tools}/check_models.py"), "--header".into(), gguf_repo.into()]).output();
+        let Some(path) = head.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().lines().last().unwrap_or("").to_string()) else {
+            assert!(std::env::var("CLAMOR_REQUIRE_HF").as_deref() != Ok("1"), "could not fetch {gguf_repo}'s header");
+            eprintln!("skipping {gguf_repo}: network needed");
+            continue;
+        };
+        let tok = Tokenizer::from_gguf(&GgufFile::open(&path).unwrap()).unwrap();
+        let f = Family { repo: hf_repo, pre: "gpt2", tekken: None, strips_around_specials: false };
+        let Some(r) = reference(&f) else { continue };
+        let mut failures = Vec::new();
+        for case in r["cases"].as_array().unwrap() {
+            let text = case["text"].as_str().unwrap();
+            for (key, parse_special) in [("special", true), ("plain", false)] {
+                let want = ids(&case[key]);
+                let got = tok.encode(text, parse_special);
+                if got != want {
+                    failures.push(format!("  [{key}] {text:?}\n    got  {got:?}\n    want {want:?}"));
+                }
+            }
+            let back = tok.decode(&tok.encode(text, false), false);
+            if back != text {
+                failures.push(format!("  [roundtrip] {text:?} -> {back:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{gguf_repo}: {} mismatches\n{}", failures.len(), failures.join("\n"));
+    }
 }

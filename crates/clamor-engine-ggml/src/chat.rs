@@ -158,6 +158,9 @@ fn environment() -> Environment<'static> {
     env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
     env.add_function("raise_exception", |msg: String| -> std::result::Result<Value, minijinja::Error> { Err(minijinja::Error::new(ErrorKind::InvalidOperation, msg)) });
     env.add_function("strftime_now", strftime_now);
+    // Python's: none (and undefined) are not iterable. minijinja's says they are, so
+    // `tools is iterable and tools|length > 0` (Qwen3-Coder) took the length of none and failed.
+    env.add_test("iterable", |v: Value| matches!(v.kind(), minijinja::value::ValueKind::String | minijinja::value::ValueKind::Bytes | minijinja::value::ValueKind::Seq | minijinja::value::ValueKind::Map | minijinja::value::ValueKind::Iterable));
     env
 }
 
@@ -313,5 +316,53 @@ mod tests {
         assert_eq!(parts.len(), 3, "{s}");
         assert!(parts[2].parse::<i32>().unwrap() >= 2024, "{s}");
         assert_eq!(strftime_now("100%%".into()), "100%");
+    }
+}
+
+/// gpt-oss writes its reply in "harmony" channels: `<|channel|>analysis<|message|>` (its
+/// thinking), then `<|end|><|start|>assistant<|channel|>final<|message|>` (the answer). As the
+/// rest of Clamor expects: the thinking between `<think>` and `</think>`, then the answer.
+/// Unfinished thinking stays open (`<think>` without `</think>`), as while it is written. Text
+/// without channels is returned as it is.
+pub fn harmony_to_think(raw: &str) -> String {
+    if !raw.contains("<|channel|>") {
+        return raw.to_string();
+    }
+    let (mut think, mut answer, mut thinking_open) = (String::new(), String::new(), false);
+    for part in raw.split("<|channel|>").skip(1) {
+        let (channel, rest) = part.split_once("<|message|>").unwrap_or((part, ""));
+        let channel = channel.split_whitespace().next().unwrap_or("");
+        let (content, closed) = match rest.find("<|end|>").or_else(|| rest.find("<|return|>")).or_else(|| rest.find("<|call|>")) {
+            Some(i) => (&rest[..i], true),
+            None => (rest.split("<|start|>").next().unwrap_or(rest), false),
+        };
+        if channel == "analysis" {
+            think.push_str(content);
+            thinking_open = !closed;
+        } else {
+            answer.push_str(content);
+            thinking_open = false;
+        }
+    }
+    match (think.is_empty(), thinking_open) {
+        (true, _) => answer,
+        (false, true) => format!("<think>\n{}", think.trim()),
+        (false, false) => format!("<think>\n{}\n</think>\n\n{}", think.trim(), answer.trim_start()),
+    }
+}
+
+#[cfg(test)]
+mod harmony_tests {
+    use super::harmony_to_think;
+
+    #[test]
+    fn channels_become_thinking_and_an_answer() {
+        let done = "<|channel|>analysis<|message|>User asks 2+2. Easy.<|end|><|start|>assistant<|channel|>final<|message|>4";
+        assert_eq!(harmony_to_think(done), "<think>\nUser asks 2+2. Easy.\n</think>\n\n4");
+        assert_eq!(harmony_to_think("<|channel|>analysis<|message|>Still thinking"), "<think>\nStill thinking", "unfinished: open");
+        assert_eq!(harmony_to_think("<|channel|>final<|message|>Just the answer"), "Just the answer");
+        assert_eq!(harmony_to_think("plain text"), "plain text");
+        // Between the two messages: thinking closed, answer not started yet.
+        assert_eq!(harmony_to_think("<|channel|>analysis<|message|>Done.<|end|><|start|>assistant"), "<think>\nDone.\n</think>\n\n");
     }
 }

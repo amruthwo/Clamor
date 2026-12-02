@@ -19,7 +19,7 @@ p.add_argument("out")
 p.add_argument("--layers", type=int, default=4)
 p.add_argument("--seed", type=int, default=0)
 p.add_argument("--tied", action="store_true", help="omit output.weight (lm_head tied to token_embd)")
-p.add_argument("--arch", choices=["llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "smollm3", "granite"], default="llama",
+p.add_argument("--arch", choices=["llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "smollm3", "granite", "phi3"], default="llama",
                help="qwen2: q/k/v biases and NEOX RoPE (as Qwen2/2.5); qwen3: per-head RMS norm on q and k, "
                     "NEOX RoPE, and a head size that is not embedding / heads (as Qwen3)")
 p.add_argument("--separate", action="store_true", help="qwen35: write attn_qkv + attn_gate and ssm_beta + ssm_alpha (as the 4B and larger files) instead of the fused attn_qkv_gate and ssm_beta_alpha")
@@ -46,6 +46,8 @@ if Q35:
     SS, NG, NV, KCONV = 16, 2, 4, 4
     KD, VD = SS * NG, SS * NV
 INTERVAL = 4
+if a.arch == "phi3":
+    ROT = 12  # Phi-4-mini rotates 3/4 of each head
 # qwen3moe (Qwen3-30B-A3B, Qwen3-Coder-30B-A3B): Qwen3's attention; the feed-forward block is 8
 # experts of width 32, of which a router picks 2 per token.
 NEXP, NUSED, FFE = 8, 2, 32
@@ -87,6 +89,10 @@ if Q35:
     wr.add_uint32(f"{a.arch}.ssm.inner_size", VD)
     wr.add_uint32(f"{a.arch}.full_attention_interval", INTERVAL)
     wr.add_uint32(f"{a.arch}.nextn_predict_layers", 1)
+if a.arch == "phi3":
+    # LongRoPE: short factors up to 4096 tokens (the tests stay below), long ones beyond.
+    wr.add_float32("phi3.rope.scaling.attn_factor", 1.19)
+    wr.add_uint32("phi3.rope.scaling.original_context_length", 4096)
 if a.arch == "granite":
     # Granite's multipliers, at values that change the result (the real 4.2-8B: attention 1/128, others 1).
     wr.add_float32("granite.attention.scale", 0.05)
@@ -179,7 +185,18 @@ if Q35:
     wr.add_tensor(f"blk.{a.layers}.nextn.eh_proj.weight", w(E, 2 * E))
     wr.add_tensor(f"blk.{a.layers}.nextn.enorm.weight", np.ones(E, dtype=np.float32))
     wr.add_tensor(f"blk.{a.layers}.nextn.hnorm.weight", np.ones(E, dtype=np.float32))
-for i in range(0 if Q35 else a.layers):
+for i in range(a.layers if a.arch == "phi3" else 0):
+    # Phi-3/4-mini: q, k, v in one matrix; the feed-forward's gate and up in one (gate first).
+    wr.add_tensor(f"blk.{i}.attn_norm.weight", (1 + 0.1 * rng.standard_normal(E)).astype(np.float32))
+    wr.add_tensor(f"blk.{i}.attn_qkv.weight", w(H * HD + 2 * HKV * HD, E))
+    wr.add_tensor(f"blk.{i}.attn_output.weight", w(E, H * HD))
+    wr.add_tensor(f"blk.{i}.ffn_norm.weight", (1 + 0.1 * rng.standard_normal(E)).astype(np.float32))
+    wr.add_tensor(f"blk.{i}.ffn_up.weight", w(2 * FF, E))
+    wr.add_tensor(f"blk.{i}.ffn_down.weight", w(E, FF))
+if a.arch == "phi3":
+    wr.add_tensor("rope_factors_short.weight", np.linspace(1.0, 1.5, ROT // 2).astype(np.float32))
+    wr.add_tensor("rope_factors_long.weight", np.linspace(1.0, 20.0, ROT // 2).astype(np.float32))
+for i in range(0 if Q35 or a.arch == "phi3" else a.layers):
     wr.add_tensor(f"blk.{i}.attn_norm.weight", (1 + 0.1 * rng.standard_normal(E)).astype(np.float32))
     wr.add_tensor(f"blk.{i}.attn_q.weight", w(H * HD, E))
     wr.add_tensor(f"blk.{i}.attn_k.weight", w(HKV * HD, E))

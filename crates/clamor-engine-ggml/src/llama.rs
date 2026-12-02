@@ -70,11 +70,15 @@ pub struct Scales {
     pub embedding: f32,
     pub residual: f32,
     pub logit: f32,
+    /// LongRoPE (Phi-3/4-mini): RoPE's magnitude factor (`rope.scaling.attn_factor`), and the
+    /// context the short frequency factors are for (longer contexts use the long ones).
+    pub rope_attn: f32,
+    pub rope_orig_ctx: u32,
 }
 
 impl Default for Scales {
     fn default() -> Self {
-        Scales { attention: None, embedding: 1.0, residual: 1.0, logit: 1.0 }
+        Scales { attention: None, embedding: 1.0, residual: 1.0, logit: 1.0, rope_attn: 1.0, rope_orig_ctx: 0 }
     }
 }
 
@@ -128,7 +132,7 @@ impl LlamaHparams {
         let rope_neox = match arch.as_str() {
             // SmolLM3: Llama with no RoPE on every 4th layer.
             "llama" | "smollm3" | "granite" => false,
-            "qwen2" | "qwen3" | "qwen35" | "qwen3moe" | "qwen35moe" => true,
+            "qwen2" | "qwen3" | "qwen35" | "qwen3moe" | "qwen35moe" | "phi3" => true,
             _ => return Err(Error::Gguf(format!("unsupported architecture {arch:?} (supported: {})", crate::ARCHITECTURES.join(", ")))),
         };
         let key = |k: &str| format!("{arch}.{k}");
@@ -175,6 +179,8 @@ impl LlamaHparams {
             embedding: g.get_f32(&key("embedding_scale")).filter(|s| *s > 0.0).unwrap_or(1.0),
             residual: g.get_f32(&key("residual_scale")).filter(|s| *s > 0.0).unwrap_or(1.0),
             logit: g.get_f32(&key("logit_scale")).filter(|s| *s > 0.0).unwrap_or(1.0),
+            rope_attn: g.get_f32(&key("rope.scaling.attn_factor")).filter(|s| *s > 0.0).unwrap_or(1.0),
+            rope_orig_ctx: g.get_u32(&key("rope.scaling.original_context_length")).unwrap_or(0),
         };
         Ok(Self {
             n_layer,
@@ -359,6 +365,8 @@ struct LayerW {
     delta: Option<DeltaW>,
     /// Some: the feed-forward block is a mixture of experts (w_gate, w_up, w_down are null).
     moe: Option<MoeW>,
+    /// q, k and v in one matrix (Phi-3/4-mini); wq/wk/wv are null then.
+    wqkv: Option<T>,
     attn_norm: T,
     wq: T,
     wk: T,
@@ -503,8 +511,11 @@ pub fn stage_tensors_with(has: impl Fn(&str) -> bool, hp: &LlamaHparams, layers:
             names.push(format!("blk.{l}.ssm_a"));
             continue;
         }
-        let ffn = ffn_names(hp);
-        for s in ["attn_norm", "attn_q", "attn_k", "attn_v", "attn_output", hp.ffn_norm_name()].iter().chain(ffn) {
+        // Phi-3/4-mini store q, k, v as one matrix, and the feed-forward's gate and up as one
+        // (ffn_up holds both, gate first).
+        let attn: &[&str] = if has(&format!("blk.{l}.attn_qkv.weight")) { &["attn_qkv"] } else { &["attn_q", "attn_k", "attn_v"] };
+        let ffn = if hp.moe.is_none() && !has(&format!("blk.{l}.ffn_gate.weight")) && has(&format!("blk.{l}.ffn_up.weight")) { &["ffn_up", "ffn_down"][..] } else { ffn_names(hp) };
+        for s in ["attn_norm"].iter().chain(attn).chain(&["attn_output", hp.ffn_norm_name()]).chain(ffn) {
             names.push(format!("blk.{l}.{s}.weight"));
         }
         for s in ["attn_q", "attn_k", "attn_v"] {
@@ -521,6 +532,11 @@ pub fn stage_tensors_with(has: impl Fn(&str) -> bool, hp: &LlamaHparams, layers:
         }
     }
     // Every stage with layers applies RoPE, so each needs the (global) frequency divisors.
+    for f in ["rope_factors_short.weight", "rope_factors_long.weight"] {
+        if !layers.is_empty() && has(f) {
+            names.push(f.into());
+        }
+    }
     if !layers.is_empty() && has("rope_freqs.weight") {
         names.push("rope_freqs.weight".into());
     }
@@ -634,7 +650,7 @@ impl LlamaStage {
                     down: w("ffn_down_exps"),
                     shared: (m.shared_ff > 0).then(|| [w("ffn_gate_inp_shexp"), w("ffn_gate_shexp"), w("ffn_up_shexp"), w("ffn_down_shexp")]),
                 });
-                let dense = |s: &str| if moe.is_some() { null_mut() } else { w(s) };
+                let dense = |s: &str| if moe.is_some() { null_mut() } else { by_name.get(&format!("blk.{l}.{s}.weight")).copied().unwrap_or(null_mut()) };
                 if hp.is_recurrent(l) {
                     stage.blocks.push(LayerW {
                         delta: Some(DeltaW {
@@ -653,6 +669,7 @@ impl LlamaStage {
                             out: w("ssm_out"),
                         }),
                         attn_norm: w("attn_norm"),
+                        wqkv: None,
                         wq: null_mut(),
                         wk: null_mut(),
                         wv: null_mut(),
@@ -673,9 +690,10 @@ impl LlamaStage {
                 stage.blocks.push(LayerW {
                     delta: None,
                     attn_norm: w("attn_norm"),
-                    wq: w("attn_q"),
-                    wk: w("attn_k"),
-                    wv: w("attn_v"),
+                    wqkv: by_name.get(&format!("blk.{l}.attn_qkv.weight")).copied(),
+                    wq: by_name.get(&format!("blk.{l}.attn_q.weight")).copied().unwrap_or(null_mut()),
+                    wk: by_name.get(&format!("blk.{l}.attn_k.weight")).copied().unwrap_or(null_mut()),
+                    wv: by_name.get(&format!("blk.{l}.attn_v.weight")).copied().unwrap_or(null_mut()),
                     wo: w("attn_output"),
                     ffn_norm: w(hp.ffn_norm_name()),
                     w_gate: dense("ffn_gate"),
@@ -689,7 +707,12 @@ impl LlamaStage {
                     moe,
                 });
             }
-            stage.rope_freqs = by_name.get("rope_freqs.weight").copied();
+            // LongRoPE: the short factors up to the original context, the long ones beyond it.
+            let long = hp.scales.rope_orig_ctx > 0 && n_ctx > hp.scales.rope_orig_ctx;
+            stage.rope_freqs = by_name
+                .get("rope_freqs.weight")
+                .or_else(|| by_name.get(if long { "rope_factors_long.weight" } else { "rope_factors_short.weight" }))
+                .copied();
             if is_tail {
                 stage.out_norm = Some(get("output_norm.weight".into()));
                 // Lazily: a tail-only stage has output.weight and never loads token_embd.
@@ -969,7 +992,7 @@ impl LlamaStage {
             let rope_mode = if hp.rope_neox { sys::GGML_ROPE_TYPE_NEOX } else { sys::GGML_ROPE_TYPE_NORMAL } as i32;
             let freqs = self.rope_freqs.unwrap_or(null_mut());
             let rope = |t: T| {
-                sys::ggml_rope_ext(ctx, t, in_pos, freqs, hp.n_rot as i32, rope_mode, hp.n_ctx_train as i32, hp.rope_freq_base, 1.0, 0.0, 1.0, 32.0, 1.0)
+                sys::ggml_rope_ext(ctx, t, in_pos, freqs, hp.n_rot as i32, rope_mode, hp.n_ctx_train as i32, hp.rope_freq_base, 1.0, 0.0, hp.scales.rope_attn, 32.0, 1.0)
             };
 
             let mut traced = Vec::new();
@@ -1044,20 +1067,30 @@ impl LlamaStage {
                     Some(g) => sys::ggml_mul(ctx, sys::ggml_rms_norm(ctx, t, hp.rms_eps), g),
                     None => t,
                 };
+                let mut fused: Option<(T, T)> = None;
                 // Qwen3.5: q and an output gate interleaved per head, [q_h, gate_h] for each head h.
                 let (q, gate) = if hp.gated_attention() {
                     let qg = proj(w.wq, w.bq);
                     let q = sys::ggml_view_3d(ctx, qg, hd, nh, n64, 2 * hd as usize * 4, (*qg).nb[1], 0);
                     let g = sys::ggml_cont(ctx, sys::ggml_view_3d(ctx, qg, hd, nh, n64, 2 * hd as usize * 4, (*qg).nb[1], hd as usize * 4));
                     (q, Some(sys::ggml_reshape_2d(ctx, g, hd * nh, n64)))
+                } else if let Some(wqkv) = w.wqkv {
+                    // q, k, v in one matrix: [hd*nh + 2*hd*nkv, n].
+                    let qkv = sys::ggml_mul_mat(ctx, wqkv, h);
+                    let part = |rows: i64, off: i64| sys::ggml_cont(ctx, sys::ggml_view_2d(ctx, qkv, rows, n64, (*qkv).nb[1], off as usize * 4));
+                    fused = Some((part(hd * nkv, hd * nh), part(hd * nkv, hd * nh + hd * nkv)));
+                    (sys::ggml_reshape_3d(ctx, part(hd * nh, 0), hd, nh, n64), None)
                 } else {
                     (sys::ggml_reshape_3d(ctx, proj(w.wq, w.bq), hd, nh, n64), None)
                 };
                 let no_rope = hp.skips_rope(first + li as u32);
                 let rope_or_not = |t: T| if no_rope { t } else { rope(t) };
                 let q = rope_or_not(head_norm(q, w.q_norm));
-                let k = rope_or_not(head_norm(sys::ggml_reshape_3d(ctx, proj(w.wk, w.bk), hd, nkv, n64), w.k_norm));
-                let v = proj(w.wv, w.bv);
+                let (k_flat, v) = match fused {
+                    Some(kv) => kv,
+                    None => (proj(w.wk, w.bk), proj(w.wv, w.bv)),
+                };
+                let k = rope_or_not(head_norm(sys::ggml_reshape_3d(ctx, k_flat, hd, nkv, n64), w.k_norm));
                 // Write this batch's K/V into rows [pos, pos+n) of the cache. set_rows returns a
                 // view of the whole cache that depends on the write, so reads are ordered after it.
                 let k_all = sys::ggml_set_rows(ctx, kc[li], sys::ggml_reshape_2d(ctx, k, hd * nkv, n64), in_rows);
@@ -1112,7 +1145,12 @@ impl LlamaStage {
                     }
                     x = sys::ggml_add(ctx, x, residual(sum));
                 } else {
-                    let ff = sys::ggml_swiglu_split(ctx, sys::ggml_mul_mat(ctx, w.w_gate, h), sys::ggml_mul_mat(ctx, w.w_up, h));
+                    // Gate and up in one matrix (Phi-3/4-mini): SwiGLU over its two halves.
+                    let ff = if w.w_gate.is_null() {
+                        sys::ggml_swiglu(ctx, sys::ggml_mul_mat(ctx, w.w_up, h))
+                    } else {
+                        sys::ggml_swiglu_split(ctx, sys::ggml_mul_mat(ctx, w.w_gate, h), sys::ggml_mul_mat(ctx, w.w_up, h))
+                    };
                     x = sys::ggml_add(ctx, x, residual(sys::ggml_mul_mat(ctx, w.w_down, ff)));
                 }
                 if trace {

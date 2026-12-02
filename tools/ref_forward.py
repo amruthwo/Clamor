@@ -55,7 +55,7 @@ def kv(k):
     f = r.fields[k]
     return f.contents()
 arch = str(kv("general.architecture"))
-assert arch in ("llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "smollm3", "granite"), f"unsupported architecture {arch}"
+assert arch in ("llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "smollm3", "granite", "phi3"), f"unsupported architecture {arch}"
 P = arch + "."
 def kv_or(k, d):
     return kv(k) if k in r.fields else d
@@ -67,12 +67,17 @@ eps = float(kv(P + "attention.layer_norm_rms_epsilon")); base = float(kv(P + "ro
 HD = int(kv(P + "attention.key_length")) if (P + "attention.key_length") in r.fields else E // H
 # Qwen2/3 rotate the two halves of each head (NEOX); llama.cpp's converter permutes Llama's q/k
 # weights so Llama rotates adjacent pairs (NORM).
-NEOX = arch in ("qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe")
+NEOX = arch in ("qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "phi3")
 Q35 = arch in ("qwen35", "qwen35moe")
 # Dimensions of each head that RoPE rotates (Qwen3.5: the first quarter; the rest pass through).
 ROT = int(kv_or(P + "rope.dimension_count", HD))
 # Llama 3 RoPE scaling: frequency i is divided by rope_freqs[i].
-FF = np.array(next(t.data for t in r.tensors if t.name == "rope_freqs.weight"), dtype=np.float64) if any(t.name == "rope_freqs.weight" for t in r.tensors) else np.ones(ROT // 2)
+def tensor_named(n):
+    return next((np.array(t.data, dtype=np.float64) for t in r.tensors if t.name == n), None)
+# LongRoPE (Phi-3/4-mini): the short factors (the tests stay within the original context), and the
+# magnitude factor on cos/sin.
+FF = next((f for f in (tensor_named("rope_freqs.weight"), tensor_named("rope_factors_short.weight")) if f is not None), np.ones(ROT // 2))
+ROPE_ATTN = float(kv_or(P + "rope.scaling.attn_factor", 1.0))
 
 # Granite's multipliers (1 when absent).
 ATT_SCALE = float(kv(P + "attention.scale")) if (P + "attention.scale") in r.fields else None
@@ -85,7 +90,7 @@ def rope(x, pos):  # x: [T, heads, HD]; rotates the first ROT dims
     R = ROT
     i = np.arange(R // 2)
     ang = pos[:, None] * base ** (-2.0 * i / R) / FF
-    c, s = np.cos(ang)[:, None, :], np.sin(ang)[:, None, :]
+    c, s = np.cos(ang)[:, None, :] * ROPE_ATTN, np.sin(ang)[:, None, :] * ROPE_ATTN
     out = x.copy()
     if NEOX:  # pairs (i, i + R/2)
         x0, x1 = x[..., : R // 2], x[..., R // 2 : R]
@@ -105,6 +110,10 @@ def ffn(l, h):
     """The feed-forward block: SwiGLU, or (MoE) the router's top experts, weighted."""
     g = lambda s: T[f"blk.{l}.{s}.weight"]
     if f"blk.{l}.ffn_gate_inp.weight" not in T:
+        if f"blk.{l}.ffn_gate.weight" not in T:  # Phi-3: gate and up in one matrix, gate first
+            gu = h @ g("ffn_up").T
+            half = gu.shape[1] // 2
+            return (silu(gu[:, :half]) * gu[:, half:]) @ g("ffn_down").T
         return (silu(h @ g("ffn_gate").T) * (h @ g("ffn_up").T)) @ g("ffn_down").T
     used = int(kv(P + "expert_used_count"))
     logits = h @ g("ffn_gate_inp").T  # [n, experts]
@@ -190,14 +199,23 @@ def forward(toks):
         if Q35:  # q and an output gate, interleaved per head
             qg = (h @ g("attn_q").T).reshape(n, H, 2 * HD)
             q, gate = qg[..., :HD], qg[..., HD:].reshape(n, H * HD)
+        elif f"blk.{l}.attn_qkv.weight" in T:  # Phi-3: q, k, v in one matrix
+            qkv = h @ g("attn_qkv").T
+            q = qkv[:, : H * HD].reshape(n, H, HD)
         else:
             q = (h @ g("attn_q").T + bias(l, "attn_q")).reshape(n, H, HD)
-        k = (h @ g("attn_k").T + bias(l, "attn_k")).reshape(n, HKV, HD)
+        if f"blk.{l}.attn_qkv.weight" in T:
+            k = qkv[:, H * HD : H * HD + HKV * HD].reshape(n, HKV, HD)
+        else:
+            k = (h @ g("attn_k").T + bias(l, "attn_k")).reshape(n, HKV, HD)
         if f"blk.{l}.attn_q_norm.weight" in T:  # Qwen3: RMS norm over each head, before RoPE
             q, k = rms(q, g("attn_q_norm")), rms(k, g("attn_k_norm"))
         if not (arch == "smollm3" and (l + 1) % 4 == 0):  # SmolLM3: no RoPE on every 4th layer
             q, k = rope(q, pos), rope(k, pos)
-        v = (h @ g("attn_v").T + bias(l, "attn_v")).reshape(n, HKV, HD)
+        if f"blk.{l}.attn_qkv.weight" in T:
+            v = qkv[:, H * HD + HKV * HD :].reshape(n, HKV, HD)
+        else:
+            v = (h @ g("attn_v").T + bias(l, "attn_v")).reshape(n, HKV, HD)
         rep = H // HKV
         k = np.repeat(k, rep, axis=1); v = np.repeat(v, rep, axis=1)
         sc = np.einsum("qhd,khd->hqk", q, k) * (ATT_SCALE if ATT_SCALE else 1 / np.sqrt(HD)) + mask

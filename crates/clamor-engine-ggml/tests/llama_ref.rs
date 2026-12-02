@@ -432,7 +432,7 @@ fn architecture_variants_match_reference() {
     let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
     let toks = TOKENS.map(|t| t.to_string()).join(",");
     // qwen3: per-head q/k norm, and a head size (24) that is not embedding / heads (64 / 4).
-    for (label, extra) in [("qwen2", vec!["--arch", "qwen2"]), ("llama3 rope_freqs", vec!["--rope-freqs"]), ("qwen2 + rope_freqs", vec!["--arch", "qwen2", "--rope-freqs"]), ("qwen3", vec!["--arch", "qwen3"]), ("qwen3moe", vec!["--arch", "qwen3moe"]), ("smollm3", vec!["--arch", "smollm3"]), ("granite", vec!["--arch", "granite"]), ("phi3", vec!["--arch", "phi3", "--tied"])] {
+    for (label, extra) in [("qwen2", vec!["--arch", "qwen2"]), ("llama3 rope_freqs", vec!["--rope-freqs"]), ("qwen2 + rope_freqs", vec!["--arch", "qwen2", "--rope-freqs"]), ("qwen3", vec!["--arch", "qwen3"]), ("qwen3moe", vec!["--arch", "qwen3moe"]), ("smollm3", vec!["--arch", "smollm3"]), ("granite", vec!["--arch", "granite"]), ("phi3", vec!["--arch", "phi3", "--tied"]), ("gpt-oss", vec!["--arch", "gpt-oss"])] {
         let dir = std::env::temp_dir().join(format!("clamor-arch-{}-{}", std::process::id(), label.replace([' ', '+'], "_")));
         std::fs::create_dir_all(&dir).unwrap();
         let model = dir.join("m.gguf").display().to_string();
@@ -447,7 +447,7 @@ fn architecture_variants_match_reference() {
         let o = || StageOptions { device: cpu(), n_ctx: 32, ..Default::default() };
 
         let mut full = LlamaStage::load(&model, 0..N_LAYER, o()).unwrap();
-        assert_eq!(full.hparams().rope_neox, label.starts_with("qwen") || label == "phi3", "{label}");
+        assert_eq!(full.hparams().rope_neox, label.starts_with("qwen") || label == "phi3" || label == "gpt-oss", "{label}");
         if label == "smollm3" {
             assert!(full.hparams().skips_rope(3) && !full.hparams().skips_rope(2));
         }

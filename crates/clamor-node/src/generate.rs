@@ -205,11 +205,11 @@ pub fn spawn_reply(
         // All the room the context has left: a fixed cap (it was 1024) stopped thinking models
         // before they had finished thinking, so they never answered.
         let r = run_with(head, prompt, room, Some(stop), sampling, move |tokens| {
-            let text = crate::chats::tidy_reply(&conv2, &with_opening(opened, tok2.decode(tokens, true)));
+            let text = crate::chats::tidy_reply(&conv2, &with_opening(opened, tok2.decode_reply(tokens)));
             tx2.send_replace(Progress { text, tokens: tokens.len() as u32, ..Default::default() });
         })
         .await;
-        let text = crate::chats::tidy_reply(&conv, &with_opening(opened, tok.decode(&r.tokens, true)));
+        let text = crate::chats::tidy_reply(&conv, &with_opening(opened, tok.decode_reply(&r.tokens)));
         let at = clamor_proto::unix_now();
         let mut msg = match &r.error {
             Some(e) => crate::chats::ChatMsg { role: "assistant".into(), content: text, by: None, at, tok_s: None, error: Some(e.clone()), stopped: false, ..Default::default() },
@@ -310,14 +310,14 @@ pub fn spawn_reply_online(
             let prompt_again = prompt.clone();
             let (tx3, tok3, conv3, srcs3) = (tx.clone(), tok.clone(), conv.clone(), sources.clone());
             let mut r = run_with(head.clone(), prompt, room, Some(stop.clone()), sampling, move |tokens| {
-                let text = with_opening(opened, tok2.decode(tokens, true));
+                let text = with_opening(opened, tok2.decode_reply(tokens));
                 // A tool call is never shown as text.
                 let visible = &text[..tool_parse::text_len_before_calls(&text)];
                 tx2.send_replace(Progress { text: crate::chats::tidy_reply(&conv2, visible), tokens: tokens.len() as u32, sources: srcs.clone(), ..Default::default() });
             })
             .await;
             total_tokens += r.tokens.len() as u32;
-            let mut text = with_opening(opened, tok.decode(&r.tokens, true));
+            let mut text = with_opening(opened, tok.decode_reply(&r.tokens));
             // Small thinking models sometimes end their turn halfway through thinking (seen after a
             // tool result): close the thinking for them and let them write the answer.
             if r.done == "eos" && r.error.is_none() && unfinished_thinking(&text) {
@@ -330,7 +330,7 @@ pub fn spawn_reply_online(
                     let before = format!("{text}{close}");
                     let b2 = before.clone();
                     let more = run_with(head.clone(), again, room, Some(stop.clone()), sampling, move |tokens| {
-                        let t = format!("{b2}{}", tok3.decode(tokens, true));
+                        let t = format!("{b2}{}", tok3.decode_reply(tokens));
                         let visible = &t[..tool_parse::text_len_before_calls(&t)];
                         tx3.send_replace(Progress { text: crate::chats::tidy_reply(&conv3, visible), tokens: tokens.len() as u32, sources: srcs3.clone(), ..Default::default() });
                     })

@@ -74,11 +74,16 @@ pub struct Scales {
     /// context the short frequency factors are for (longer contexts use the long ones).
     pub rope_attn: f32,
     pub rope_orig_ctx: u32,
+    /// YaRN (gpt-oss): the context scaling factor over `rope_orig_ctx`; 0 for none.
+    pub yarn_factor: f32,
+    /// Sliding-window attention (gpt-oss): even layers see only the last `swa_window` positions;
+    /// 0 for none.
+    pub swa_window: u32,
 }
 
 impl Default for Scales {
     fn default() -> Self {
-        Scales { attention: None, embedding: 1.0, residual: 1.0, logit: 1.0, rope_attn: 1.0, rope_orig_ctx: 0 }
+        Scales { attention: None, embedding: 1.0, residual: 1.0, logit: 1.0, rope_attn: 1.0, rope_orig_ctx: 0, yarn_factor: 0.0, swa_window: 0 }
     }
 }
 
@@ -132,7 +137,7 @@ impl LlamaHparams {
         let rope_neox = match arch.as_str() {
             // SmolLM3: Llama with no RoPE on every 4th layer.
             "llama" | "smollm3" | "granite" => false,
-            "qwen2" | "qwen3" | "qwen35" | "qwen3moe" | "qwen35moe" | "phi3" => true,
+            "qwen2" | "qwen3" | "qwen35" | "qwen3moe" | "qwen35moe" | "phi3" | "gpt-oss" => true,
             _ => return Err(Error::Gguf(format!("unsupported architecture {arch:?} (supported: {})", crate::ARCHITECTURES.join(", ")))),
         };
         let key = |k: &str| format!("{arch}.{k}");
@@ -181,6 +186,9 @@ impl LlamaHparams {
             logit: g.get_f32(&key("logit_scale")).filter(|s| *s > 0.0).unwrap_or(1.0),
             rope_attn: g.get_f32(&key("rope.scaling.attn_factor")).filter(|s| *s > 0.0).unwrap_or(1.0),
             rope_orig_ctx: g.get_u32(&key("rope.scaling.original_context_length")).unwrap_or(0),
+            yarn_factor: if g.get_str(&key("rope.scaling.type")).as_deref() == Some("yarn") { g.get_f32(&key("rope.scaling.factor")).unwrap_or(0.0) } else { 0.0 },
+            // Phi-3 states a window it never reaches (262144); only gpt-oss alternates them.
+            swa_window: if arch == "gpt-oss" { g.get_u32(&key("attention.sliding_window")).unwrap_or(0) } else { 0 },
         };
         Ok(Self {
             n_layer,
@@ -218,6 +226,10 @@ impl LlamaHparams {
     pub fn skips_rope(&self, l: u32) -> bool {
         self.arch == "smollm3" && (l + 1) % 4 == 0
     }
+    /// gpt-oss: layer `l` sees only the last `swa_window` positions (even layers).
+    pub fn sliding(&self, l: u32) -> bool {
+        self.scales.swa_window > 0 && l % 2 == 0
+    }
     /// How many of `layers` are attention layers (with a KV cache).
     pub fn attention_layers(&self, layers: Range<u32>) -> u32 {
         layers.filter(|&l| !self.is_recurrent(l)).count() as u32
@@ -235,7 +247,7 @@ impl LlamaHparams {
     }
     /// The norm before the feed-forward block: Qwen3.5 calls it post_attention_norm.
     fn ffn_norm_name(&self) -> &'static str {
-        if self.arch == "qwen35" || self.arch == "qwen35moe" {
+        if self.arch == "qwen35" || self.arch == "qwen35moe" || self.arch == "gpt-oss" {
             "post_attention_norm"
         } else {
             "ffn_norm"
@@ -358,6 +370,11 @@ struct MoeW {
     /// The shared expert: its gate `[n_embd]` (one value per token, through a sigmoid) and its
     /// SwiGLU matrices.
     shared: Option<[T; 4]>,
+    /// gpt-oss: biases on the router and on each expert's matrices.
+    router_b: Option<T>,
+    gate_b: Option<T>,
+    up_b: Option<T>,
+    down_b: Option<T>,
 }
 
 struct LayerW {
@@ -367,6 +384,10 @@ struct LayerW {
     moe: Option<MoeW>,
     /// q, k and v in one matrix (Phi-3/4-mini); wq/wk/wv are null then.
     wqkv: Option<T>,
+    /// gpt-oss: attention's output bias, and a learned "sink" logit per head (a share of
+    /// attention that goes nowhere).
+    bo: Option<T>,
+    sinks: Option<T>,
     attn_norm: T,
     wq: T,
     wk: T,
@@ -518,6 +539,12 @@ pub fn stage_tensors_with(has: impl Fn(&str) -> bool, hp: &LlamaHparams, layers:
         for s in ["attn_norm"].iter().chain(attn).chain(&["attn_output", hp.ffn_norm_name()]).chain(ffn) {
             names.push(format!("blk.{l}.{s}.weight"));
         }
+        for s in ["attn_sinks.weight", "attn_output.bias", "ffn_gate_inp.bias", "ffn_gate_exps.bias", "ffn_up_exps.bias", "ffn_down_exps.bias"] {
+            let n = format!("blk.{l}.{s}");
+            if has(&n) {
+                names.push(n);
+            }
+        }
         for s in ["attn_q", "attn_k", "attn_v"] {
             let b = format!("blk.{l}.{s}.bias");
             if has(&b) {
@@ -649,6 +676,10 @@ impl LlamaStage {
                     up: w("ffn_up_exps"),
                     down: w("ffn_down_exps"),
                     shared: (m.shared_ff > 0).then(|| [w("ffn_gate_inp_shexp"), w("ffn_gate_shexp"), w("ffn_up_shexp"), w("ffn_down_shexp")]),
+                    router_b: b("ffn_gate_inp"),
+                    gate_b: b("ffn_gate_exps"),
+                    up_b: b("ffn_up_exps"),
+                    down_b: b("ffn_down_exps"),
                 });
                 let dense = |s: &str| if moe.is_some() { null_mut() } else { by_name.get(&format!("blk.{l}.{s}.weight")).copied().unwrap_or(null_mut()) };
                 if hp.is_recurrent(l) {
@@ -670,6 +701,8 @@ impl LlamaStage {
                         }),
                         attn_norm: w("attn_norm"),
                         wqkv: None,
+                        bo: None,
+                        sinks: None,
                         wq: null_mut(),
                         wk: null_mut(),
                         wv: null_mut(),
@@ -691,6 +724,8 @@ impl LlamaStage {
                     delta: None,
                     attn_norm: w("attn_norm"),
                     wqkv: by_name.get(&format!("blk.{l}.attn_qkv.weight")).copied(),
+                    bo: by_name.get(&format!("blk.{l}.attn_output.bias")).copied(),
+                    sinks: by_name.get(&format!("blk.{l}.attn_sinks.weight")).copied(),
                     wq: by_name.get(&format!("blk.{l}.attn_q.weight")).copied().unwrap_or(null_mut()),
                     wk: by_name.get(&format!("blk.{l}.attn_k.weight")).copied().unwrap_or(null_mut()),
                     wv: by_name.get(&format!("blk.{l}.attn_v.weight")).copied().unwrap_or(null_mut()),
@@ -987,12 +1022,25 @@ impl LlamaStage {
             let in_pos = input_t(sys::ggml_type::GGML_TYPE_I32, n64, 1);
             let in_rows = input_t(sys::ggml_type::GGML_TYPE_I64, n64, 1);
             let in_mask = input_t(sys::ggml_type::GGML_TYPE_F32, n_kv, n64);
+            // gpt-oss: the sliding-window layers' mask (only made when such a layer runs).
+            let in_mask_swa = if hp.scales.swa_window > 0 { input_t(sys::ggml_type::GGML_TYPE_F32, n_kv, n64) } else { null_mut() };
+            let mut any_sliding = false;
             let kq_scale = hp.scales.attention.unwrap_or(1.0 / (hd as f32).sqrt());
             let residual = |t: T| if hp.scales.residual != 1.0 { sys::ggml_scale(ctx, t, hp.scales.residual) } else { t };
             let rope_mode = if hp.rope_neox { sys::GGML_ROPE_TYPE_NEOX } else { sys::GGML_ROPE_TYPE_NORMAL } as i32;
             let freqs = self.rope_freqs.unwrap_or(null_mut());
             let rope = |t: T| {
-                sys::ggml_rope_ext(ctx, t, in_pos, freqs, hp.n_rot as i32, rope_mode, hp.n_ctx_train as i32, hp.rope_freq_base, 1.0, 0.0, hp.scales.rope_attn, 32.0, 1.0)
+                // YaRN (gpt-oss): frequencies scaled by 1/factor with extrapolation, as llama.cpp
+                // passes it (ggml applies YaRN's magnitude factor itself).
+                let (scale, ext, orig) = if hp.scales.yarn_factor > 1.0 { (1.0 / hp.scales.yarn_factor, 1.0, hp.scales.rope_orig_ctx as i32) } else { (1.0, 0.0, hp.n_ctx_train as i32) };
+                let r = sys::ggml_rope_ext(ctx, t, in_pos, freqs, hp.n_rot as i32, rope_mode, orig, hp.rope_freq_base, scale, ext, hp.scales.rope_attn, 32.0, 1.0);
+                // gpt-oss's own config says "truncate": false (YaRN's correction bounds are not
+                // rounded); ggml rounds them by default (and llama.cpp leaves it so).
+                if hp.scales.yarn_factor > 1.0 && hp.arch == "gpt-oss" {
+                    sys::ggml_rope_set_truncate(r, false)
+                } else {
+                    r
+                }
             };
 
             let mut traced = Vec::new();
@@ -1102,7 +1150,12 @@ impl LlamaStage {
                 // Q: [hd, nh, n] -> [hd, n, nh]
                 let qq = sys::ggml_permute(ctx, q, 0, 2, 1, 3);
                 // scores [n_kv, n, nh]; mul_mat broadcasts kv heads over query heads (GQA).
-                let kq = sys::ggml_soft_max_ext(ctx, sys::ggml_mul_mat(ctx, kk, qq), in_mask, kq_scale, 0.0);
+                let sliding = hp.sliding(first + li as u32);
+                any_sliding |= sliding;
+                let kq = sys::ggml_soft_max_ext(ctx, sys::ggml_mul_mat(ctx, kk, qq), if sliding { in_mask_swa } else { in_mask }, kq_scale, 0.0);
+                if let Some(s) = w.sinks {
+                    sys::ggml_soft_max_add_sinks(kq, s);
+                }
                 // V: [hd, nkv, n_kv] -> [n_kv, hd, nkv]
                 let vv = sys::ggml_cont(ctx, sys::ggml_permute(ctx, sys::ggml_view_3d(ctx, v_all, hd, nkv, n_kv, hd as usize * es, row, 0), 1, 2, 0, 3));
                 // [hd, n, nh] -> [hd, nh, n] -> [e, n]
@@ -1113,7 +1166,12 @@ impl LlamaStage {
                     Some(g) => sys::ggml_mul(ctx, att, sys::ggml_sigmoid(ctx, g)),
                     None => att,
                 };
-                x = sys::ggml_add(ctx, x, residual(sys::ggml_mul_mat(ctx, w.wo, att)));
+                let o = sys::ggml_mul_mat(ctx, w.wo, att);
+                let o = match w.bo {
+                    Some(b) => sys::ggml_add(ctx, o, b),
+                    None => o,
+                };
+                x = sys::ggml_add(ctx, x, residual(o));
                 }
 
                 // Feed-forward (SwiGLU), or a mixture of SwiGLU experts.
@@ -1122,16 +1180,37 @@ impl LlamaStage {
                     let (ne, used) = (mh.experts as i64, mh.used as i64);
                     // The router's probabilities [experts, n], the top `used` per token, and their
                     // weights renormalized to sum to one.
-                    let probs = sys::ggml_soft_max(ctx, sys::ggml_mul_mat(ctx, m.router, h));
-                    let chosen = sys::ggml_argsort_top_k(ctx, probs, used as i32); // [used, n] i32
-                    let wts = sys::ggml_get_rows(ctx, sys::ggml_reshape_3d(ctx, probs, 1, ne, n64), chosen); // [1, used, n]
-                    let wts2 = sys::ggml_reshape_2d(ctx, wts, used, n64);
-                    let wts = sys::ggml_reshape_3d(ctx, sys::ggml_div(ctx, wts2, sys::ggml_sum_rows(ctx, wts2)), 1, used, n64);
+                    let oai = hp.arch == "gpt-oss";
+                    let logits = sys::ggml_mul_mat(ctx, m.router, h);
+                    let logits = match m.router_b {
+                        Some(b) => sys::ggml_add(ctx, logits, b),
+                        None => logits,
+                    };
+                    let wts = if oai {
+                        // gpt-oss: the top `used` by logit, weighted by a softmax over just those.
+                        let chosen = sys::ggml_argsort_top_k(ctx, logits, used as i32);
+                        let w = sys::ggml_get_rows(ctx, sys::ggml_reshape_3d(ctx, logits, 1, ne, n64), chosen);
+                        (chosen, sys::ggml_reshape_3d(ctx, sys::ggml_soft_max(ctx, sys::ggml_reshape_2d(ctx, w, used, n64)), 1, used, n64))
+                    } else {
+                        // The router's probabilities, the top `used`, renormalized to sum to one.
+                        let probs = sys::ggml_soft_max(ctx, logits);
+                        let chosen = sys::ggml_argsort_top_k(ctx, probs, used as i32); // [used, n] i32
+                        let w = sys::ggml_get_rows(ctx, sys::ggml_reshape_3d(ctx, probs, 1, ne, n64), chosen); // [1, used, n]
+                        let w2 = sys::ggml_reshape_2d(ctx, w, used, n64);
+                        (chosen, sys::ggml_reshape_3d(ctx, sys::ggml_div(ctx, w2, sys::ggml_sum_rows(ctx, w2)), 1, used, n64))
+                    };
+                    let (chosen, wts) = wts;
                     // Each token through its own experts: [ff, used, n], then down to [e, used, n].
                     let h3 = sys::ggml_reshape_3d(ctx, h, e, 1, n64);
-                    let gate = sys::ggml_mul_mat_id(ctx, m.gate, h3, chosen);
-                    let up = sys::ggml_mul_mat_id(ctx, m.up, h3, chosen);
-                    let down = sys::ggml_mul(ctx, sys::ggml_mul_mat_id(ctx, m.down, sys::ggml_swiglu_split(ctx, gate, up), chosen), wts);
+                    let biased = |t: T, b: Option<T>| match b {
+                        Some(b) => sys::ggml_add_id(ctx, t, b, chosen),
+                        None => t,
+                    };
+                    let gate = biased(sys::ggml_mul_mat_id(ctx, m.gate, h3, chosen), m.gate_b);
+                    let up = biased(sys::ggml_mul_mat_id(ctx, m.up, h3, chosen), m.up_b);
+                    // gpt-oss's clamped SwiGLU (alpha 1.702, limit 7).
+                    let act = if oai { sys::ggml_swiglu_oai(ctx, gate, up, 1.702, 7.0) } else { sys::ggml_swiglu_split(ctx, gate, up) };
+                    let down = sys::ggml_mul(ctx, biased(sys::ggml_mul_mat_id(ctx, m.down, act, chosen), m.down_b), wts);
                     // Add up the experts' outputs.
                     let mut sum = sys::ggml_view_2d(ctx, down, e, n64, (*down).nb[2], 0);
                     for i in 1..used {
@@ -1210,6 +1289,16 @@ impl LlamaStage {
                     }
                 }
                 sys::ggml_backend_tensor_set(in_mask, mask.as_ptr().cast(), 0, mask.len() * 4);
+                if any_sliding {
+                    // Also hidden: positions `swa_window` or more behind.
+                    let wnd = hp.scales.swa_window as usize;
+                    for i in 0..n as usize {
+                        for j in 0..(pos as usize + i + 1).saturating_sub(wnd) {
+                            mask[i * n_kv as usize + j] = f32::NEG_INFINITY;
+                        }
+                    }
+                    sys::ggml_backend_tensor_set(in_mask_swa, mask.as_ptr().cast(), 0, mask.len() * 4);
+                }
             }
 
             let st = sys::ggml_backend_graph_compute(self.backend, gf);

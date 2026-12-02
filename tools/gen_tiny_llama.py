@@ -19,7 +19,7 @@ p.add_argument("out")
 p.add_argument("--layers", type=int, default=4)
 p.add_argument("--seed", type=int, default=0)
 p.add_argument("--tied", action="store_true", help="omit output.weight (lm_head tied to token_embd)")
-p.add_argument("--arch", choices=["llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "smollm3", "granite", "phi3"], default="llama",
+p.add_argument("--arch", choices=["llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "smollm3", "granite", "phi3", "gpt-oss"], default="llama",
                help="qwen2: q/k/v biases and NEOX RoPE (as Qwen2/2.5); qwen3: per-head RMS norm on q and k, "
                     "NEOX RoPE, and a head size that is not embedding / heads (as Qwen3)")
 p.add_argument("--separate", action="store_true", help="qwen35: write attn_qkv + attn_gate and ssm_beta + ssm_alpha (as the 4B and larger files) instead of the fused attn_qkv_gate and ssm_beta_alpha")
@@ -89,6 +89,15 @@ if Q35:
     wr.add_uint32(f"{a.arch}.ssm.inner_size", VD)
     wr.add_uint32(f"{a.arch}.full_attention_interval", INTERVAL)
     wr.add_uint32(f"{a.arch}.nextn_predict_layers", 1)
+if a.arch == "gpt-oss":
+    # YaRN over 4096 tokens (factor 32), and a sliding window of 3 on even layers (the real one
+    # is 128: 3 lets a 6-word prompt reach past it).
+    wr.add_string("gpt-oss.rope.scaling.type", "yarn")
+    wr.add_float32("gpt-oss.rope.scaling.factor", 32.0)
+    wr.add_uint32("gpt-oss.rope.scaling.original_context_length", 4096)
+    wr.add_uint32("gpt-oss.attention.sliding_window", 3)
+    wr.add_key_length(HD)
+    wr.add_value_length(HD)
 if a.arch == "phi3":
     # LongRoPE: short factors up to 4096 tokens (the tests stay below), long ones beyond.
     wr.add_float32("phi3.rope.scaling.attn_factor", 1.19)
@@ -99,7 +108,7 @@ if a.arch == "granite":
     wr.add_float32("granite.embedding_scale", 1.7)
     wr.add_float32("granite.residual_scale", 0.6)
     wr.add_float32("granite.logit_scale", 2.5)
-if a.arch in ("qwen3moe", "qwen35moe"):
+if a.arch in ("qwen3moe", "qwen35moe", "gpt-oss"):
     wr.add_uint32(f"{a.arch}.expert_count", NEXP)
     wr.add_uint32(f"{a.arch}.expert_used_count", NUSED)
     wr.add_uint32(f"{a.arch}.expert_feed_forward_length", FFE)
@@ -201,13 +210,24 @@ for i in range(0 if Q35 or a.arch == "phi3" else a.layers):
     wr.add_tensor(f"blk.{i}.attn_q.weight", w(H * HD, E))
     wr.add_tensor(f"blk.{i}.attn_k.weight", w(HKV * HD, E))
     wr.add_tensor(f"blk.{i}.attn_v.weight", w(HKV * HD, E))
-    if a.arch == "qwen2":
+    if a.arch in ("qwen2", "gpt-oss"):
         for nm, rows in (("attn_q", H * HD), ("attn_k", HKV * HD), ("attn_v", HKV * HD)):
             wr.add_tensor(f"blk.{i}.{nm}.bias", (0.5 * rng.standard_normal(rows)).astype(np.float32))
     if a.arch in ("qwen3", "qwen3moe"):
         wr.add_tensor(f"blk.{i}.attn_q_norm.weight", (1 + 0.2 * rng.standard_normal(HD)).astype(np.float32))
         wr.add_tensor(f"blk.{i}.attn_k_norm.weight", (1 + 0.2 * rng.standard_normal(HD)).astype(np.float32))
     wr.add_tensor(f"blk.{i}.attn_output.weight", w(E, H * HD))
+    if a.arch == "gpt-oss":
+        # An output bias, a "sink" logit per head, and a mixture of experts with biases everywhere.
+        wr.add_tensor(f"blk.{i}.attn_output.bias", (0.3 * rng.standard_normal(E)).astype(np.float32))
+        wr.add_tensor(f"blk.{i}.attn_sinks.weight", rng.standard_normal(H).astype(np.float32))
+        wr.add_tensor(f"blk.{i}.post_attention_norm.weight", (1 + 0.1 * rng.standard_normal(E)).astype(np.float32))
+        wr.add_tensor(f"blk.{i}.ffn_gate_inp.weight", w(NEXP, E, scale=1.0))
+        wr.add_tensor(f"blk.{i}.ffn_gate_inp.bias", (0.5 * rng.standard_normal(NEXP)).astype(np.float32))
+        for nm, out, inn in (("ffn_gate_exps", FFE, E), ("ffn_up_exps", FFE, E), ("ffn_down_exps", E, FFE)):
+            wr.add_tensor(f"blk.{i}.{nm}.weight", w(NEXP, out, inn, scale=3.0 / np.sqrt(inn)))
+            wr.add_tensor(f"blk.{i}.{nm}.bias", (0.5 * rng.standard_normal((NEXP, out))).astype(np.float32))
+        continue
     wr.add_tensor(f"blk.{i}.ffn_norm.weight", (1 + 0.1 * rng.standard_normal(E)).astype(np.float32))
     if a.arch == "qwen3moe":
         # The router [experts, E], and every expert's matrices stacked: [experts, out, in].

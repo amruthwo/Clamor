@@ -321,6 +321,16 @@ impl Tokenizer {
     }
 
     /// Token ids to text. `skip_control`: leave out control tokens such as `<|im_end|>`.
+    /// A model's reply as text for people: control tokens left out, except gpt-oss's channel
+    /// markers, which become thinking and answer (`chat::harmony_to_think`).
+    pub fn decode_reply(&self, ids: &[u32]) -> String {
+        if self.ids.contains_key("<|channel|>") {
+            crate::chat::harmony_to_think(&self.decode(ids, false))
+        } else {
+            self.decode(ids, true)
+        }
+    }
+
     pub fn decode(&self, ids: &[u32], skip_control: bool) -> String {
         let bytes: Vec<u8> = ids.iter().filter(|&&id| !(skip_control && self.is_control(id))).flat_map(|&id| self.token_bytes(id)).collect();
         String::from_utf8_lossy(&bytes).into_owned()

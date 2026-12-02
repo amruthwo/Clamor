@@ -115,12 +115,13 @@ the CPU instead.
 | Qwen3.5 / 3.8 | Qwen3.5 0.8B-9B, Qwen3.8-27B |
 | Mixtures of experts | Qwen3-30B-A3B, Qwen3-Coder-30B-A3B, Qwen3.6-35B-A3B |
 | Mistral (tekken) | Mistral Small 3.2 24B, Devstral Small |
-| Phi-4 | Phi-4 14B |
+| Phi-4 | Phi-4 14B, Phi-4-mini 3.8B |
 | SmolLM3 | SmolLM3 3B |
+| Granite | IBM Granite 4.2 8B |
 
 `tools/check_models.py` checks a real file of each of these before every release (header,
 tokenizer and chat template, without downloading the weights). Models with other architectures or
-tokenizers (gpt-oss, Gemma 3 and 4, Phi-4-mini, Granite, embedding models) are listed with the reason
+tokenizers (gpt-oss, Gemma 3 and 4, embedding models) are listed with the reason
 they do not run yet, so you can see what is coming. Pictures (vision) and embeddings need more
 engine work.
 

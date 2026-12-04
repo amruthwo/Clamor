@@ -17,7 +17,14 @@ import json, os, sys
 from tokenizers import Tokenizer
 
 src, corpus_path, out_path = sys.argv[1:4]
-tk = Tokenizer.from_file(src) if os.path.exists(src) else Tokenizer.from_pretrained(src)
+if os.path.exists(src):
+    tk = Tokenizer.from_file(src)
+elif src.count("/") > 1:  # "owner/name/folder": tokenizer.json in a folder (Qwen4's tokenizer-compat/)
+    from huggingface_hub import hf_hub_download
+    owner, name, sub = src.split("/", 2)
+    tk = Tokenizer.from_file(hf_hub_download(f"{owner}/{name}", "tokenizer.json", subfolder=sub))
+else:
+    tk = Tokenizer.from_pretrained(src)
 if "--tekken" in sys.argv:
     from huggingface_hub import hf_hub_download
     from tokenizers import Regex, pre_tokenizers

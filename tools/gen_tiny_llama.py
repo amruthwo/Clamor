@@ -19,7 +19,7 @@ p.add_argument("out")
 p.add_argument("--layers", type=int, default=4)
 p.add_argument("--seed", type=int, default=0)
 p.add_argument("--tied", action="store_true", help="omit output.weight (lm_head tied to token_embd)")
-p.add_argument("--arch", choices=["llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "smollm3", "granite", "phi3", "gpt-oss", "gemma3", "gemma4", "hunyuan-dense", "lfm2", "lfm2moe"], default="llama",
+p.add_argument("--arch", choices=["llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "smollm3", "granite", "phi3", "gpt-oss", "gemma3", "gemma4", "hunyuan-dense", "lfm2", "lfm2moe", "qwen4exp"], default="llama",
                help="qwen2: q/k/v biases and NEOX RoPE (as Qwen2/2.5); qwen3: per-head RMS norm on q and k, "
                     "NEOX RoPE, and a head size that is not embedding / heads (as Qwen3)")
 p.add_argument("--moe", action="store_true", help="gemma4: the 26B-A4B's shape (experts beside the dense block, fused gate/up, head counts per layer, full layers without v) instead of E2B's (per-layer embeddings, shared KV caches)")
@@ -228,6 +228,103 @@ def lfm2(a):
     wr.close()
     print(f"wrote {a.out}")
 
+def qwen4(a):
+    """Qwen4 (qwen4exp), small: 4 parallel residual streams mixed by rank-8 gates (no layer
+    norms), Qwen3.5's delta nets (sigmoid output gate) and gated attention (every 4th layer),
+    experts + a shared expert, and an n-gram hash embedding at layer 1 (2- and 3-grams, 2 table rows
+    each, of 32 values; a dilated convolution). --q8 stores the n-gram table as Q8_0."""
+    wr = gguf.GGUFWriter(a.out, "qwen4exp")
+    HC, RANK, HD4, ROT4 = 4, 8, 32, 8
+    SW = HC * E
+    SS4, NG4, NV4, KC4 = 16, 2, 4, 4
+    KD4, VD4 = SS4 * NG4, SS4 * NV4
+    NGRAM, PER, PDIM, PKERN, EOS = 3, 2, 32, 4, 2
+    vocabs = [97, 89, 83, 79]
+    offsets = [0, 97, 186, 269]
+    mults = [23703573157769, 20109073645365, 8052911324071]
+    ones = lambda n: (1 + 0.1 * rng.standard_normal(n)).astype(np.float32)
+    U64 = gguf.GGUFValueType.UINT64
+    wr.add_name("clamor-tiny-qwen4")
+    wr.add_context_length(CTX)
+    wr.add_embedding_length(E)
+    wr.add_block_count(a.layers)
+    wr.add_head_count(H)
+    wr.add_head_count_kv(HKV)
+    wr.add_key_length(HD4)
+    wr.add_value_length(HD4)
+    wr.add_layer_norm_rms_eps(1e-6)
+    wr.add_rope_dimension_count(ROT4)
+    wr.add_rope_freq_base(10000.0)
+    wr.add_uint32("qwen4exp.expert_count", NEXP)
+    wr.add_uint32("qwen4exp.expert_used_count", NUSED)
+    wr.add_uint32("qwen4exp.expert_feed_forward_length", FFE)
+    wr.add_uint32("qwen4exp.expert_shared_feed_forward_length", FFE)
+    for k, v in (("ssm.conv_kernel", KC4), ("ssm.state_size", SS4), ("ssm.group_count", NG4), ("ssm.time_step_rank", NV4), ("ssm.inner_size", VD4), ("full_attention_interval", 4),
+                 ("hyper_connection.count", HC), ("hyper_connection.low_rank", RANK), ("ple.ngram_size", NGRAM), ("ple.heads_per_ngram", PER), ("ple.conv_kernel", PKERN), ("ple.eos_token_id", EOS), ("embedding_length_per_layer_input", PDIM)):
+        wr.add_uint32(f"qwen4exp.{k}", v)
+    wr.add_array("qwen4exp.ple.layers", [1])
+    wr.add_key_value("qwen4exp.ple.layer_multipliers", mults, gguf.GGUFValueType.ARRAY, sub_type=U64)
+    wr.add_key_value("qwen4exp.ple.head_offsets", offsets, gguf.GGUFValueType.ARRAY, sub_type=U64)
+    wr.add_key_value("qwen4exp.ple.head_vocab_sizes", vocabs, gguf.GGUFValueType.ARRAY, sub_type=U64)
+    wr.add_vocab_size(V)
+    if a.bytes_vocab:
+        add_bytes_vocab(wr)
+    def put(name, x):
+        if a.q8 and name == "per_layer_token_embd.weight":
+            wr.add_tensor(name, gguf.quants.quantize(x, gguf.GGMLQuantizationType.Q8_0), raw_dtype=gguf.GGMLQuantizationType.Q8_0)
+        else:
+            wr.add_tensor(name, x)
+    put("token_embd.weight", w(V, E, scale=0.5))
+    put("per_layer_token_embd.weight", w(sum(vocabs) + 3, PDIM, scale=1.0))
+    for i in range(a.layers):
+        for m in ("attn", "ffn"):
+            put(f"blk.{i}.hc_{m}_norm.weight", ones(SW))
+            put(f"blk.{i}.hc_{m}_down_inject.weight", w(RANK + HC, SW, scale=2.0 / np.sqrt(SW)))
+            put(f"blk.{i}.hc_{m}_up.weight", w(SW, RANK, scale=1.0))
+        if (i + 1) % 4 != 0:
+            put(f"blk.{i}.attn_qkv_gate.weight", w(2 * KD4 + 2 * VD4, E))
+            put(f"blk.{i}.ssm_beta_alpha.weight", w(2 * NV4, E))
+            put(f"blk.{i}.ssm_conv1d.weight", w(2 * KD4 + VD4, KC4, scale=0.5))
+            put(f"blk.{i}.ssm_dt.bias", (0.5 * rng.standard_normal(NV4)).astype(np.float32))
+            put(f"blk.{i}.ssm_a", (-np.exp(0.3 * rng.standard_normal(NV4))).astype(np.float32))
+            put(f"blk.{i}.ssm_norm.weight", ones(SS4))
+            put(f"blk.{i}.ssm_out.weight", w(E, VD4))
+        else:
+            put(f"blk.{i}.attn_q.weight", w(2 * H * HD4, E))
+            put(f"blk.{i}.attn_k.weight", w(HKV * HD4, E))
+            put(f"blk.{i}.attn_v.weight", w(HKV * HD4, E))
+            put(f"blk.{i}.attn_output.weight", w(E, H * HD4))
+            put(f"blk.{i}.attn_q_norm.weight", (1 + 0.2 * rng.standard_normal(HD4)).astype(np.float32))
+            put(f"blk.{i}.attn_k_norm.weight", (1 + 0.2 * rng.standard_normal(HD4)).astype(np.float32))
+        if i == 1:
+            put(f"blk.{i}.ple_key.weight", w(SW, PER * (NGRAM - 1) * PDIM))
+            put(f"blk.{i}.ple_value.weight", w(E, PER * (NGRAM - 1) * PDIM))
+            for nm in ("key", "query", "conv"):
+                put(f"blk.{i}.ple_norm_{nm}.weight", ones(SW))
+            put(f"blk.{i}.ple_conv1d.weight", w(SW, PKERN, scale=0.6).astype(np.float16))
+        put(f"blk.{i}.ffn_gate_inp.weight", w(NEXP, E, scale=1.0))
+        put(f"blk.{i}.ffn_gate_exps.weight", w(NEXP, FFE, E))
+        put(f"blk.{i}.ffn_up_exps.weight", w(NEXP, FFE, E))
+        put(f"blk.{i}.ffn_down_exps.weight", w(NEXP, E, FFE))
+        put(f"blk.{i}.ffn_gate_inp_shexp.weight", w(E))
+        put(f"blk.{i}.ffn_gate_shexp.weight", w(FFE, E))
+        put(f"blk.{i}.ffn_up_shexp.weight", w(FFE, E))
+        put(f"blk.{i}.ffn_down_shexp.weight", w(E, FFE))
+    put("output_hc_norm.weight", ones(SW))
+    put("output_hc_down.weight", w(RANK, SW, scale=2.0 / np.sqrt(SW)))
+    put("output_hc_up.weight", w(SW, RANK, scale=1.0))
+    # Large logits: the streams' mean is small, and near-ties would make greedy text depend on
+    # the 16-bit rounding of activations on the network (the e2e test compares greedy text).
+    put("output.weight", w(V, E, scale=3.0))
+    wr.write_header_to_file()
+    wr.write_kv_data_to_file()
+    wr.write_tensors_to_file()
+    wr.close()
+    print(f"wrote {a.out}")
+
+if a.arch == "qwen4exp":
+    qwen4(a)
+    raise SystemExit
 if a.arch in ("lfm2", "lfm2moe"):
     lfm2(a)
     raise SystemExit

@@ -768,3 +768,84 @@ fn gemma4_check(moe: bool) {
     assert!(rel(&logits(c.forward(1, 0, LlamaInput::Tokens(&TOKENS)).unwrap()), &want) < 1e-4, "chunked prefill");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Qwen4 (qwen4exp): four parallel residual streams mixed before every block (no layer norms),
+/// Qwen3.5's delta nets (with a sigmoid output gate) and gated attention, experts + a shared
+/// expert, and an n-gram hash embedding at layer 1 whose table rows the head reads from the file
+/// and passes on with the hidden state. The prompt has an end-of-text word (2), which cuts the
+/// n-grams. Checked: every layer, splits (one right before the n-gram layer), an embedding-only
+/// head, word by word, chunks, and the table stored as Q8_0.
+#[test]
+fn qwen4_matches_reference() {
+    for q8 in [false, true] {
+        qwen4_check(q8);
+    }
+}
+
+fn qwen4_check(q8: bool) {
+    if fixture().is_none() {
+        return;
+    }
+    const TOKS: [u32; 11] = [1, 5, 9, 23, 2, 42, 7, 9, 23, 11, 3];
+    let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+    let dir = std::env::temp_dir().join(format!("clamor-qwen4-{}-{q8}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = dir.join("m.gguf").display().to_string();
+    let py = |args: &[String]| assert!(std::process::Command::new("python3").args(args).status().unwrap().success());
+    let mut gen = vec![format!("{tools}/gen_tiny_llama.py"), model.clone(), "--layers".into(), "4".into(), "--arch".into(), "qwen4exp".into()];
+    if q8 {
+        gen.push("--q8".into());
+    }
+    py(&gen);
+    py(&[format!("{tools}/ref_forward.py"), model.clone(), dir.join("r.npz").display().to_string(), "--tokens".into(), TOKS.map(|t| t.to_string()).join(","), "--raw".into(), dir.display().to_string()]);
+    let ref_hidden = read_f32(dir.join("hidden.f32"));
+    let want = read_f32(dir.join("logits.f32"));
+    let o = || StageOptions { device: cpu(), n_ctx: 32, ..Default::default() };
+    let rel = |got: &[f32], want: &[f32]| max_err(got, want) / want.iter().fold(1f32, |m, v| m.max(v.abs()));
+
+    let mut full = LlamaStage::load(&model, 0..4, o()).unwrap();
+    let hp = full.hparams().clone();
+    assert_eq!((hp.stream_width(), hp.hidden_width()), (256, 256 + 4 * 32), "4 streams of 64, then the n-gram rows");
+    assert!(hp.is_recurrent(0) && !hp.is_recurrent(3) && !full.can_rewind());
+    let per = TOKS.len() * hp.stream_width() as usize;
+    let (out, traced) = full.forward_traced(1, 0, LlamaInput::Tokens(&TOKS)).unwrap();
+    for (l, h) in traced.iter().enumerate() {
+        let err = rel(h, &ref_hidden[l * per..(l + 1) * per]);
+        assert!(err < 1e-4, "q8 {q8}: layer {l} relative err {err}");
+    }
+    let v = hp.n_vocab as usize;
+    assert!(rel(&logits(out), &want) < 1e-4, "q8 {q8}: logits");
+
+    for c in [vec![0u32, 1, 4], vec![0, 2, 4], vec![0, 1, 3, 4]] {
+        let mut x: Option<Vec<f32>> = None;
+        let mut out = None;
+        for w in c.windows(2) {
+            let mut s = LlamaStage::load(&model, w[0]..w[1], o()).unwrap();
+            match match &x {
+                None => s.forward(1, 0, LlamaInput::Tokens(&TOKS)).unwrap(),
+                Some(h) => s.forward(1, 0, LlamaInput::Hidden(h)).unwrap(),
+            } {
+                LlamaOutput::Hidden(h) => x = Some(h),
+                LlamaOutput::Logits(l) => out = Some(l),
+            }
+        }
+        assert!(rel(&out.unwrap(), &want) < 1e-4, "q8 {q8}: split {c:?}");
+    }
+    let mut head = LlamaStage::load(&model, 0..0, StageOptions { embed: Some(true), ..o() }).unwrap();
+    let h = hidden(head.forward(1, 0, LlamaInput::Tokens(&TOKS)).unwrap());
+    assert_eq!(h.len(), TOKS.len() * hp.hidden_width() as usize);
+    let mut rest = LlamaStage::load(&model, 0..4, StageOptions { embed: Some(false), ..o() }).unwrap();
+    assert!(rel(&logits(rest.forward(1, 0, LlamaInput::Hidden(&h)).unwrap()), &want) < 1e-4, "q8 {q8}: embedding-only head");
+
+    // Word by word (the n-grams and the convolution carry over), and in chunks of 2 and 3.
+    let mut s = LlamaStage::load(&model, 0..4, o()).unwrap();
+    for p in 0..TOKS.len() {
+        let got = logits(s.forward(9, p as u32, LlamaInput::Tokens(&TOKS[p..p + 1])).unwrap());
+        assert!(rel(&got, rows(&want, v, p..p + 1)) < 1e-4, "q8 {q8}: decode pos {p}");
+    }
+    for chunk in [2, 3] {
+        let mut c = LlamaStage::load(&model, 0..4, StageOptions { prefill_chunk: chunk, ..o() }).unwrap();
+        assert!(rel(&logits(c.forward(1, 0, LlamaInput::Tokens(&TOKS)).unwrap()), &want) < 1e-4, "q8 {q8}: chunks of {chunk}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

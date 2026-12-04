@@ -89,6 +89,70 @@ pub struct PerLayer {
     pub short_conv: u32,
     /// LFM2 MoE: the first layers have a dense feed-forward block, the rest experts.
     pub dense_lead: u32,
+    /// Qwen4: parallel residual streams ("hyper-connections"; 0: one ordinary stream), mixed
+    /// before every block by learned gates of this rank, and the block's output added back to
+    /// each with its own weight. They replace the layer norms.
+    pub hc: u32,
+    pub hc_rank: u32,
+    /// Qwen4: an n-gram hash embedding added at one layer (None: none).
+    pub ngram: Option<Ngram>,
+}
+
+/// Qwen4's n-gram embedding: for each word, the last `size` words (cut at end-of-text) are hashed
+/// into rows of one huge table (`per_layer_token_embd`, 11-41 GB). Only `heads()` rows per word are
+/// read, so the table stays on disk: the head reads them and they travel with the hidden state
+/// to the stage of layer `layer`, which mixes them in with a dilated convolution.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Ngram {
+    pub layer: u32,
+    /// Words in the longest n-gram (2-grams up to this), and table rows per n-gram.
+    pub size: u32,
+    pub per_gram: u32,
+    pub conv_kernel: u32,
+    pub eos: u32,
+    /// Values per table row.
+    pub dim: u32,
+    pub mults: Vec<u64>,
+    pub offsets: Vec<u64>,
+    pub vocabs: Vec<u64>,
+}
+
+impl Ngram {
+    pub fn heads(&self) -> u32 {
+        (self.size - 1) * self.per_gram
+    }
+    /// Values per word that travel to the n-gram layer.
+    pub fn width(&self) -> u32 {
+        self.heads() * self.dim
+    }
+    /// The convolution looks this many words back.
+    pub fn history(&self) -> u32 {
+        (self.conv_kernel - 1) * self.size
+    }
+    /// The table rows of word `tok`, whose earlier words are `prev` (newest first). An
+    /// end-of-text word, or the start, cuts the context (as llama.cpp and the reference do).
+    pub fn rows(&self, tok: u32, prev: &[u32]) -> Vec<u64> {
+        let n = self.size as usize;
+        let mut ctx = vec![tok as u64; n];
+        let mut cut = false;
+        for s in 1..n {
+            let t = if cut { None } else { prev.get(s - 1).copied() };
+            cut = cut || t.is_none() || t == Some(self.eos);
+            ctx[s] = if cut { self.eos as u64 } else { t.unwrap() as u64 };
+        }
+        let mut rows = Vec::with_capacity(self.heads() as usize);
+        for g in 2..=n {
+            let mut mixed = ctx[0].wrapping_mul(self.mults[0]);
+            for j in 1..g {
+                mixed ^= ctx[j].wrapping_mul(self.mults[j]);
+            }
+            for k in 0..self.per_gram as usize {
+                let h = (g - 2) * self.per_gram as usize + k;
+                rows.push(mixed % self.vocabs[h] + self.offsets[h]);
+            }
+        }
+        rows
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -173,7 +237,7 @@ impl LlamaHparams {
             "llama" | "smollm3" | "granite" => false,
             // Qwen3-VL (text): Qwen3 (and Qwen3 MoE) layers; its multi-axis RoPE equals plain RoPE
             // when every axis carries the same text position.
-            "qwen2" | "qwen3" | "qwen35" | "qwen3moe" | "qwen35moe" | "phi3" | "gpt-oss" | "gemma3" | "gemma4" | "qwen3vl" | "qwen3vlmoe" | "hunyuan-dense" | "lfm2" | "lfm2moe" => true,
+            "qwen2" | "qwen3" | "qwen35" | "qwen3moe" | "qwen35moe" | "phi3" | "gpt-oss" | "gemma3" | "gemma4" | "qwen3vl" | "qwen3vlmoe" | "hunyuan-dense" | "lfm2" | "lfm2moe" | "qwen4exp" => true,
             _ => return Err(Error::Gguf(format!("unsupported architecture {arch:?} (supported: {})", crate::ARCHITECTURES.join(", ")))),
         };
         let key = |k: &str| format!("{arch}.{k}");
@@ -197,7 +261,7 @@ impl LlamaHparams {
             }
             _ => None,
         };
-        let ssm = if arch == "qwen35" || arch == "qwen35moe" {
+        let ssm = if arch == "qwen35" || arch == "qwen35moe" || arch == "qwen4exp" {
             Some(SsmHparams {
                 conv_kernel: req("ssm.conv_kernel")?,
                 state: req("ssm.state_size")?,
@@ -250,10 +314,39 @@ impl LlamaHparams {
                 0 => 0,
                 k => req("block_count")?.checked_sub(k).filter(|&f| f >= 2).ok_or_else(|| Error::Gguf(format!("{k} shared KV layers?")))?,
             },
-            ple_dim: g.get_u32(&key("embedding_length_per_layer_input")).unwrap_or(0),
+            ple_dim: if arch == "gemma4" { g.get_u32(&key("embedding_length_per_layer_input")).unwrap_or(0) } else { 0 },
             short_conv: g.get_u32(&key("shortconv.l_cache")).unwrap_or(0),
             dense_lead: g.get_u32(&key("leading_dense_block_count")).unwrap_or(0),
+            hc: g.get_u32(&key("hyper_connection.count")).unwrap_or(0),
+            hc_rank: g.get_u32(&key("hyper_connection.low_rank")).unwrap_or(0),
+            ngram: match g.get_arr_u32(&key("ple.layers")) {
+                Some(ls) if !ls.is_empty() => {
+                    if ls.len() != 1 {
+                        return Err(Error::Gguf(format!("n-gram embeddings at {} layers (one is supported)", ls.len())));
+                    }
+                    let arr = |k: &str| g.get_arr_u64(&key(k)).ok_or_else(|| Error::Gguf(format!("missing {k}")));
+                    let ng = Ngram {
+                        layer: ls[0],
+                        size: req("ple.ngram_size")?,
+                        per_gram: req("ple.heads_per_ngram")?,
+                        conv_kernel: req("ple.conv_kernel")?,
+                        eos: req("ple.eos_token_id")?,
+                        dim: req("embedding_length_per_layer_input")?,
+                        mults: arr("ple.layer_multipliers")?,
+                        offsets: arr("ple.head_offsets")?,
+                        vocabs: arr("ple.head_vocab_sizes")?,
+                    };
+                    if ng.size < 2 || ng.per_gram == 0 || ng.conv_kernel == 0 || ng.dim == 0 || ng.mults.len() < ng.size as usize || ng.offsets.len() < ng.heads() as usize || ng.vocabs.len() < ng.heads() as usize || ng.vocabs.iter().take(ng.heads() as usize).any(|&v| v == 0) {
+                        return Err(Error::Gguf("unusual n-gram embedding settings".into()));
+                    }
+                    Some(ng)
+                }
+                _ => None,
+            },
         };
+        if per_layer.hc == 1 || (per_layer.hc > 1 && per_layer.hc_rank == 0) {
+            return Err(Error::Gguf(format!("{} parallel streams of rank {}?", per_layer.hc, per_layer.hc_rank)));
+        }
         if per_layer.short_conv == 1 {
             return Err(Error::Gguf("a short convolution of length 1?".into()));
         }
@@ -339,7 +432,11 @@ impl LlamaHparams {
     /// Values per token passed between stages: the hidden state, then (Gemma 4 E2B/E4B) every
     /// layer's per-layer embedding.
     pub fn hidden_width(&self) -> u32 {
-        self.n_embd + self.per_layer.ple_dim * self.n_layer
+        self.stream_width() + self.per_layer.ple_dim * self.n_layer + self.per_layer.ngram.as_ref().map_or(0, |n| n.width())
+    }
+    /// The hidden state proper: `hc` streams of `n_embd` (Qwen4), or one.
+    pub fn stream_width(&self) -> u32 {
+        self.n_embd * self.per_layer.hc.max(1)
     }
     pub fn head_dim(&self) -> u32 {
         self.head_dim
@@ -358,7 +455,14 @@ impl LlamaHparams {
     }
     /// The final norm's tensor (LFM2 calls it token_embd_norm).
     pub fn output_norm_name(&self) -> &'static str {
-        if self.per_layer.short_conv > 0 { "token_embd_norm.weight" } else { "output_norm.weight" }
+        if self.per_layer.short_conv > 0 {
+            "token_embd_norm.weight"
+        } else if self.per_layer.hc > 0 {
+            // Qwen4: the last stream mixer's norm (there is no separate output norm).
+            "output_hc_norm.weight"
+        } else {
+            "output_norm.weight"
+        }
     }
     /// SmolLM3 leaves out RoPE on every 4th layer (positions come from the other layers).
     pub fn skips_rope(&self, l: u32) -> bool {
@@ -378,8 +482,13 @@ impl LlamaHparams {
     }
     /// Bytes of one request's recurrent state in `layers` (their delta net layers).
     pub fn recurrent_bytes(&self, layers: Range<u32>) -> u64 {
-        let recurrent = layers.len() as u64 - self.attention_layers(layers) as u64;
-        match self.ssm {
+        let recurrent = layers.len() as u64 - self.attention_layers(layers.clone()) as u64;
+        // Qwen4's n-gram convolution keeps its last inputs (every stream).
+        let ngram = match &self.per_layer.ngram {
+            Some(ng) if layers.contains(&ng.layer) => ng.history() as u64 * self.stream_width() as u64 * 4,
+            _ => 0,
+        };
+        ngram + match self.ssm {
             Some(s) => recurrent * s.state_bytes(),
             // LFM2: the short convolution's last inputs, f32.
             None => recurrent * self.per_layer.short_conv.saturating_sub(1) as u64 * self.n_embd as u64 * 4,
@@ -391,7 +500,7 @@ impl LlamaHparams {
     }
     /// Attention's q projection also gives a sigmoid gate for its output (Qwen3.5).
     pub fn gated_attention(&self) -> bool {
-        self.arch == "qwen35" || self.arch == "qwen35moe"
+        self.arch == "qwen35" || self.arch == "qwen35moe" || self.arch == "qwen4exp"
     }
     /// The norm before the feed-forward block: Qwen3.5 calls it post_attention_norm.
     fn ffn_norm_name(&self) -> &'static str {
@@ -573,6 +682,40 @@ struct LayerW {
     /// LFM2's short convolution: input projection (to b, c, x), kernel `[length, n_embd]`,
     /// output projection. The attention weights are null then.
     short: Option<[T; 3]>,
+    /// Qwen4: the stream mixers before the token mixer and before the feed-forward block (each:
+    /// norm `[n_embd * hc]`, down + inject `[hc_dim, rank + hc]`, up `[rank, hc_dim]`); attn_norm and
+    /// ffn_norm are null then.
+    hc: Option<[[T; 3]; 2]>,
+    /// Qwen4's n-gram block: key, value, key norm, query norm, conv norm, conv kernel.
+    ngram: Option<[T; 6]>,
+}
+
+/// Where Qwen4's n-gram table is in the model file: the head reads only the rows it needs.
+struct NgramTable {
+    file: std::fs::File,
+    offset: u64,
+    row_bytes: u64,
+    rows: u64,
+    ty: sys::ggml_type,
+}
+
+fn read_at(f: &std::fs::File, buf: &mut [u8], off: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_exact_at(f, buf, off)
+    }
+    #[cfg(windows)]
+    {
+        let mut done = 0;
+        while done < buf.len() {
+            let k = std::os::windows::fs::FileExt::seek_read(f, &mut buf[done..], off + done as u64)?;
+            if k == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            done += k;
+        }
+        Ok(())
+    }
 }
 
 struct KvCache {
@@ -585,6 +728,10 @@ struct KvCache {
     /// `[conv_kernel - 1, conv_dim]`, and the recurrent state `[state, state, value_heads]`.
     conv: Vec<T>,
     ssm: Vec<T>,
+    /// Qwen4: the n-gram convolution's last inputs `[history, hc_dim]` (null without that layer),
+    /// and (head) the last words, for the next words' n-grams.
+    ple_conv: T,
+    recent: Vec<u32>,
     n_past: u32,
 }
 impl Drop for KvCache {
@@ -615,6 +762,10 @@ pub struct LlamaStage {
     output: Option<T>,
     /// Llama 3 RoPE frequency divisors, if the model has them.
     rope_freqs: Option<T>,
+    /// Qwen4 tail: the last stream mixer's down and up matrices (its norm is `out_norm`).
+    out_hc: Option<[T; 2]>,
+    /// Qwen4 head: the n-gram table on disk.
+    ngram: Option<NgramTable>,
     /// Gemma 4 E2B/E4B head: the per-layer embedding table `[ple * n_layer, n_vocab]`, the
     /// projection from the embedding `[ple * n_layer, n_embd]`, and its norm `[ple]`.
     ple: Option<[T; 3]>,
@@ -729,6 +880,28 @@ pub fn stage_tensors_with(has: impl Fn(&str) -> bool, hp: &LlamaHparams, layers:
             }
             continue;
         }
+        if hp.per_layer.hc > 0 {
+            // Qwen4: stream mixers before the token mixer and the experts (no norms), a gated
+            // delta net or gated attention, the n-gram block at its layer, experts + shared expert.
+            let mut s: Vec<&str> = vec!["hc_attn_norm.weight", "hc_attn_down_inject.weight", "hc_attn_up.weight", "hc_ffn_norm.weight", "hc_ffn_down_inject.weight", "hc_ffn_up.weight"];
+            if hp.is_recurrent(l) {
+                s.extend(["attn_qkv_gate.weight", "ssm_beta_alpha.weight", "ssm_conv1d.weight", "ssm_dt.bias", "ssm_a", "ssm_norm.weight", "ssm_out.weight"]);
+            } else {
+                s.extend(["attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight", "attn_q_norm.weight", "attn_k_norm.weight"]);
+            }
+            if hp.per_layer.ngram.as_ref().is_some_and(|n| n.layer == l) {
+                s.extend(["ple_key.weight", "ple_value.weight", "ple_norm_key.weight", "ple_norm_query.weight", "ple_norm_conv.weight", "ple_conv1d.weight"]);
+            }
+            if hp.layer_moe(l).is_some_and(|m| m.shared_ff > 0) {
+                s.extend(["ffn_gate_inp.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight", "ffn_gate_inp_shexp.weight", "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"]);
+            } else if hp.layer_moe(l).is_some() {
+                s.extend(["ffn_gate_inp.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"]);
+            } else {
+                s.extend(["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"]);
+            }
+            names.extend(s.iter().map(|s| format!("blk.{l}.{s}")));
+            continue;
+        }
         if hp.per_layer.short_conv > 0 {
             // LFM2: a short convolution or attention, then a dense block or experts.
             let mix: &[&str] = if hp.is_recurrent(l) { &["shortconv.conv", "shortconv.in_proj", "shortconv.out_proj"] } else { &["attn_q", "attn_k", "attn_v", "attn_output", "attn_q_norm", "attn_k_norm"] };
@@ -794,6 +967,10 @@ pub fn stage_tensors_with(has: impl Fn(&str) -> bool, hp: &LlamaHparams, layers:
     }
     if is_tail {
         names.push(hp.output_norm_name().into());
+        if hp.per_layer.hc > 0 {
+            names.push("output_hc_down.weight".into());
+            names.push("output_hc_up.weight".into());
+        }
         // Some models tie lm_head to the embedding and omit output.weight.
         let lm_head = if has("output.weight") { "output.weight" } else { "token_embd.weight" };
         if !names.iter().any(|n| n == lm_head) {
@@ -861,6 +1038,8 @@ impl LlamaStage {
                 out_norm: None,
                 output: None,
                 rope_freqs: None,
+                out_hc: None,
+                ngram: None,
                 ple: None,
                 caches: HashMap::new(),
             };
@@ -895,6 +1074,17 @@ impl LlamaStage {
                 if hp.per_layer.ple_dim > 0 {
                     stage.ple = Some([get("per_layer_token_embd.weight".into()), get("per_layer_model_proj.weight".into()), get("per_layer_proj_norm.weight".into())]);
                 }
+                if let Some(ng) = &hp.per_layer.ngram {
+                    // Not loaded: read row by row from the file as words arrive.
+                    let name = "per_layer_token_embd.weight";
+                    let missing = || Error::Gguf("this file has no n-gram table (per_layer_token_embd): the first device needs the whole model file".into());
+                    let (offset, ty, ne) = (g.tensor_file_offset(name).ok_or_else(missing)?, g.tensor_type(name).ok_or_else(missing)?, g.tensor_ne(name).ok_or_else(missing)?);
+                    if ne[0] != ng.dim as i64 {
+                        return Err(Error::Gguf(format!("n-gram table rows of {} values, expected {}", ne[0], ng.dim)));
+                    }
+                    let file = std::fs::File::open(path).map_err(|e| Error::Gguf(format!("{path}: {e}")))?;
+                    stage.ngram = Some(NgramTable { file, offset, row_bytes: sys::ggml_row_size(ty.clone(), ng.dim as i64) as u64, rows: ne[1] as u64, ty });
+                }
             }
             for l in layers.clone() {
                 let w = |s: &str| get(format!("blk.{l}.{s}.weight"));
@@ -920,6 +1110,46 @@ impl LlamaStage {
                 });
                 // Gemma 4's expert layers also run a dense block.
                 let dense = |s: &str| if moe.is_some() && !gemma4 { null_mut() } else { by_name.get(&format!("blk.{l}.{s}.weight")).copied().unwrap_or(null_mut()) };
+                if hp.per_layer.hc > 0 {
+                    let opt_w = |s: &str| opt(format!("blk.{l}.{s}.weight")).unwrap_or(null_mut());
+                    stage.blocks.push(LayerW {
+                        delta: hp.is_recurrent(l).then(|| DeltaW {
+                            qkvz: Proj::Fused(w("attn_qkv_gate")),
+                            beta_alpha: Proj::Fused(w("ssm_beta_alpha")),
+                            conv: w("ssm_conv1d"),
+                            dt_bias: get(format!("blk.{l}.ssm_dt.bias")),
+                            a: get(format!("blk.{l}.ssm_a")),
+                            norm: w("ssm_norm"),
+                            out: w("ssm_out"),
+                        }),
+                        attn_norm: null_mut(),
+                        wqkv: None,
+                        bo: None,
+                        sinks: None,
+                        post_attn_norm: None,
+                        post_ffw_norm: None,
+                        wq: opt_w("attn_q"),
+                        wk: opt_w("attn_k"),
+                        wv: opt_w("attn_v"),
+                        wo: opt_w("attn_output"),
+                        ffn_norm: null_mut(),
+                        w_gate: dense("ffn_gate"),
+                        w_up: dense("ffn_up"),
+                        w_down: dense("ffn_down"),
+                        bq: None,
+                        bk: None,
+                        bv: None,
+                        q_norm: opt(format!("blk.{l}.attn_q_norm.weight")),
+                        k_norm: opt(format!("blk.{l}.attn_k_norm.weight")),
+                        ple: None,
+                        out_scale: None,
+                        short: None,
+                        hc: Some([[w("hc_attn_norm"), w("hc_attn_down_inject"), w("hc_attn_up")], [w("hc_ffn_norm"), w("hc_ffn_down_inject"), w("hc_ffn_up")]]),
+                        ngram: hp.per_layer.ngram.as_ref().filter(|n| n.layer == l).map(|_| [w("ple_key"), w("ple_value"), w("ple_norm_key"), w("ple_norm_query"), w("ple_norm_conv"), w("ple_conv1d")]),
+                        moe,
+                    });
+                    continue;
+                }
                 if hp.is_recurrent(l) && hp.ssm.is_some() {
                     stage.blocks.push(LayerW {
                         delta: Some(DeltaW {
@@ -959,6 +1189,8 @@ impl LlamaStage {
                         ple: None,
                         out_scale: None,
                         short: None,
+                        hc: None,
+                        ngram: None,
                         moe,
                     });
                     continue;
@@ -990,6 +1222,8 @@ impl LlamaStage {
                     },
                     out_scale: opt(format!("blk.{l}.layer_output_scale.weight")),
                     short: (hp.per_layer.short_conv > 0 && hp.is_recurrent(l)).then(|| [w("shortconv.in_proj"), w("shortconv.conv"), w("shortconv.out_proj")]),
+                    hc: None,
+                    ngram: None,
                     moe,
                 });
             }
@@ -1001,6 +1235,9 @@ impl LlamaStage {
                 .copied();
             if is_tail {
                 stage.out_norm = Some(get(hp.output_norm_name().into()));
+                if hp.per_layer.hc > 0 {
+                    stage.out_hc = Some([get("output_hc_down.weight".into()), get("output_hc_up.weight".into())]);
+                }
                 // Lazily: a tail-only stage has output.weight and never loads token_embd.
                 stage.output = Some(by_name.get("output.weight").copied().unwrap_or_else(|| get("token_embd.weight".into())));
             }
@@ -1109,11 +1346,15 @@ impl LlamaStage {
             let n = self.blocks.len();
             if n == 0 {
                 // Embedding-only head: nothing to cache, but track the position.
-                self.caches.insert(request, KvCache { ctx: null_mut(), buf: null_mut(), k: Vec::new(), v: Vec::new(), conv: Vec::new(), ssm: Vec::new(), n_past: 0 });
+                self.caches.insert(request, KvCache { ctx: null_mut(), buf: null_mut(), k: Vec::new(), v: Vec::new(), conv: Vec::new(), ssm: Vec::new(), ple_conv: null_mut(), recent: Vec::new(), n_past: 0 });
                 return Ok(self.caches.get_mut(&request).unwrap());
             }
             unsafe {
-                let ctx = sys::ggml_init(sys::ggml_init_params { mem_size: sys::ggml_tensor_overhead() * 2 * n, mem_buffer: null_mut(), no_alloc: true });
+                let ctx = sys::ggml_init(sys::ggml_init_params { mem_size: sys::ggml_tensor_overhead() * (2 * n + 1), mem_buffer: null_mut(), no_alloc: true });
+                let ple_conv = match &self.hp.per_layer.ngram {
+                    Some(ng) if self.layers.contains(&ng.layer) => sys::ggml_new_tensor_2d(ctx, sys::ggml_type::GGML_TYPE_F32, ng.history() as i64, self.hp.stream_width() as i64),
+                    _ => null_mut(),
+                };
                 let (mut k, mut v, mut conv, mut ssm) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
                 for (li, b) in self.blocks.iter().enumerate() {
                     let l = self.layers.start + li as u32;
@@ -1154,7 +1395,7 @@ impl LlamaStage {
                 // Unwritten cells are masked out, but NaN garbage times a zero weight is still NaN.
                 // Recurrent states start from zero.
                 sys::ggml_backend_buffer_clear(buf, 0);
-                self.caches.insert(request, KvCache { ctx, buf, k, v, conv, ssm, n_past: 0 });
+                self.caches.insert(request, KvCache { ctx, buf, k, v, conv, ssm, ple_conv, recent: Vec::new(), n_past: 0 });
             }
         }
         Ok(self.caches.get_mut(&request).unwrap())
@@ -1249,12 +1490,40 @@ impl LlamaStage {
             return Err(Error::Ggml(format!("request {request}: context full ({} > {n_ctx})", pos + n)));
         }
         let n_kv = (pos + n) as i64;
-        let (kc, vc, conv_st, ssm_st) = {
+        let (kc, vc, conv_st, ssm_st, ple_conv) = {
             let kv = self.kv_for(request)?;
-            (kv.k.clone(), kv.v.clone(), kv.conv.clone(), kv.ssm.clone())
+            (kv.k.clone(), kv.v.clone(), kv.conv.clone(), kv.ssm.clone(), kv.ple_conv)
+        };
+        // Qwen4 head: the n-gram table rows of every word, read from the file (raw, in the
+        // table's own type: the graph converts them).
+        let ngram_raw = match (&input, &self.ngram, &self.hp.per_layer.ngram) {
+            (LlamaInput::Tokens(t), Some(tab), Some(ng)) => {
+                let mut recent = self.caches[&request].recent.clone();
+                let mut raw = vec![0u8; t.len() * ng.heads() as usize * tab.row_bytes as usize];
+                let mut at = 0usize;
+                for &tok in t.iter() {
+                    let prev: Vec<u32> = recent.iter().rev().copied().collect();
+                    for row in ng.rows(tok, &prev) {
+                        if row >= tab.rows {
+                            return Err(Error::Ggml(format!("n-gram row {row} is past the table's {} rows", tab.rows)));
+                        }
+                        let len = tab.row_bytes as usize;
+                        read_at(&tab.file, &mut raw[at..at + len], tab.offset + row * tab.row_bytes).map_err(|e| Error::Ggml(format!("reading the n-gram table: {e}")))?;
+                        at += len;
+                    }
+                    recent.push(tok);
+                    if recent.len() >= ng.size as usize {
+                        recent.remove(0);
+                    }
+                }
+                self.caches.get_mut(&request).unwrap().recent = recent;
+                Some(raw)
+            }
+            _ => None,
         };
 
-        let graph_size = 128 * self.blocks.len() + 64;
+        // Qwen4's stream mixers and n-gram block add many small nodes per layer.
+        let graph_size = if self.hp.per_layer.hc > 0 { 384 } else { 128 } * self.blocks.len() + 128;
         unsafe {
             let ctx = sys::ggml_init(sys::ggml_init_params {
                 mem_size: sys::ggml_tensor_overhead() * graph_size + sys::ggml_graph_overhead_custom(graph_size, false),
@@ -1278,6 +1547,9 @@ impl LlamaStage {
             };
             // `ple`: every layer's per-layer embedding [pd * n_layer, n] (Gemma 4 E2B/E4B), which
             // the head computes and later stages receive after the hidden state.
+            let hc_n = hp.per_layer.hc as i64;
+            let sw = hp.stream_width() as i64;
+            let mut ngram_in: Option<(T, T)> = None;
             let (in_x, mut x, ple) = match &input {
                 LlamaInput::Tokens(_) => {
                     let ids = input_t(sys::ggml_type::GGML_TYPE_I32, n64, 1);
@@ -1296,13 +1568,25 @@ impl LlamaStage {
                         }
                         None => None,
                     };
+                    // Qwen4: every stream starts as the embedding; the n-gram rows, converted.
+                    let x = if hc_n > 0 { sys::ggml_reshape_2d(ctx, sys::ggml_repeat_4d(ctx, sys::ggml_reshape_3d(ctx, x, e, 1, n64), e, hc_n, n64, 1), sw, n64) } else { x };
+                    let ple = match (&self.ngram, &hp.per_layer.ngram) {
+                        (Some(tab), Some(ng)) => {
+                            let heads = ng.heads() as i64;
+                            let raw = input_t(tab.ty.clone(), ng.dim as i64, heads * n64);
+                            let ids = input_t(sys::ggml_type::GGML_TYPE_I32, heads * n64, 1);
+                            ngram_in = Some((raw, ids));
+                            Some(sys::ggml_reshape_2d(ctx, sys::ggml_get_rows(ctx, raw, ids), ng.dim as i64 * heads, n64))
+                        }
+                        _ => ple,
+                    };
                     (ids, x, ple)
                 }
                 LlamaInput::Hidden(_) => {
                     let h = input_t(sys::ggml_type::GGML_TYPE_F32, wdt, n64);
-                    if pd > 0 {
-                        let x = sys::ggml_cont(ctx, sys::ggml_view_2d(ctx, h, e, n64, (*h).nb[1], 0));
-                        (h, x, Some(sys::ggml_view_2d(ctx, h, wdt - e, n64, (*h).nb[1], e as usize * 4)))
+                    if wdt > sw {
+                        let x = sys::ggml_cont(ctx, sys::ggml_view_2d(ctx, h, sw, n64, (*h).nb[1], 0));
+                        (h, x, Some(sys::ggml_view_2d(ctx, h, wdt - sw, n64, (*h).nb[1], sw as usize * 4)))
                     } else {
                         (h, h, None)
                     }
@@ -1340,6 +1624,29 @@ impl LlamaStage {
             let mut any_attention = false;
             // Each layer's whole K and V cache after this batch's write (for layers that read it).
             let mut kv_written: Vec<Option<(T, T)>> = vec![None; self.blocks.len()];
+            // Qwen4's stream mixer on `x` [hc_dim, nt]: each stream RMS-normed (the norm's weight
+            // per stream), a low-rank sigmoid gate on every value, the mean of the streams; and
+            // (`inject`) each stream's weight for adding the block's output back.
+            let hc_mix = |x: T, [norm, down, up]: [T; 3], inject: bool, nt: i64| -> (T, Option<T>) {
+                let xn = sys::ggml_mul(ctx, sys::ggml_rms_norm(ctx, sys::ggml_reshape_3d(ctx, x, e, hc_n, nt), hp.rms_eps), sys::ggml_reshape_2d(ctx, norm, e, hc_n));
+                let xn = sys::ggml_reshape_2d(ctx, xn, sw, nt);
+                let li = sys::ggml_scale(ctx, sys::ggml_mul_mat(ctx, down, xn), 1.0 / hc_n as f32);
+                let rank = (*up).ne[0];
+                let lo = sys::ggml_silu(ctx, sys::ggml_cont(ctx, sys::ggml_view_2d(ctx, li, rank, nt, (*li).nb[1], 0)));
+                let inj = inject.then(|| sys::ggml_cont(ctx, sys::ggml_view_2d(ctx, li, hc_n, nt, (*li).nb[1], rank as usize * 4)));
+                let gated = sys::ggml_reshape_3d(ctx, sys::ggml_mul(ctx, xn, sys::ggml_sigmoid(ctx, sys::ggml_mul_mat(ctx, up, lo))), e, hc_n, nt);
+                let mut mixed = sys::ggml_cont(ctx, sys::ggml_view_2d(ctx, gated, e, nt, (*gated).nb[2], 0));
+                for c in 1..hc_n {
+                    mixed = sys::ggml_add(ctx, mixed, sys::ggml_view_2d(ctx, gated, e, nt, (*gated).nb[2], c as usize * (*gated).nb[1]));
+                }
+                (sys::ggml_scale(ctx, mixed, 1.0 / hc_n as f32), inj)
+            };
+            // Each stream += the block's output [e, n] x 2 sigmoid(its weight).
+            let hc_add = |res: T, block: T, inj: T| -> T {
+                let wgt = sys::ggml_reshape_3d(ctx, sys::ggml_scale(ctx, sys::ggml_sigmoid(ctx, inj), 2.0), 1, hc_n, n64);
+                let b = sys::ggml_repeat_4d(ctx, sys::ggml_reshape_3d(ctx, sys::ggml_cont(ctx, block), e, 1, n64), e, hc_n, n64, 1);
+                sys::ggml_reshape_2d(ctx, sys::ggml_add(ctx, sys::ggml_reshape_3d(ctx, res, e, hc_n, n64), sys::ggml_mul(ctx, b, wgt)), sw, n64)
+            };
             for (li, w) in self.blocks.iter().enumerate() {
                 if !runs(li) {
                     continue;
@@ -1348,7 +1655,38 @@ impl LlamaStage {
                 let (hd, nkv) = (hp.layer_head_dim(l) as i64, hp.layer_kv_heads(l) as i64);
                 let kq_scale = hp.scales.attention.unwrap_or(1.0 / (hd as f32).sqrt());
                 any_attention |= w.delta.is_none() && w.short.is_none();
-                let h = sys::ggml_mul(ctx, sys::ggml_rms_norm(ctx, x, hp.rms_eps), w.attn_norm);
+                if let (Some([kw, vw, nk, nq, nc, cw]), Some(emb), Some(ng)) = (w.ngram, ple, &hp.per_layer.ngram) {
+                    // Qwen4's n-gram block: the rows as a key (per stream) and a value; a gate per
+                    // stream from key . query (signed square root, sigmoid); the gated value, plus
+                    // a dilated causal convolution of it (normed), added to every stream.
+                    let emb = sys::ggml_cont(ctx, emb);
+                    let gn = |t: T, g: T| sys::ggml_mul(ctx, sys::ggml_rms_norm(ctx, sys::ggml_reshape_3d(ctx, t, e, hc_n, n64), hp.rms_eps), sys::ggml_reshape_2d(ctx, g, e, hc_n));
+                    let key = gn(sys::ggml_mul_mat(ctx, kw, emb), nk);
+                    let value = sys::ggml_mul_mat(ctx, vw, emb);
+                    let s = sys::ggml_scale(ctx, sys::ggml_sum_rows(ctx, sys::ggml_mul(ctx, key, gn(x, nq))), 1.0 / (e as f32).sqrt()); // [1, hc, n]
+                    let mag = sys::ggml_sqrt(ctx, sys::ggml_clamp(ctx, sys::ggml_abs(ctx, s), 1e-6, f32::INFINITY));
+                    let gate = sys::ggml_sigmoid(ctx, sys::ggml_mul(ctx, sys::ggml_sgn(ctx, s), mag));
+                    let gated = sys::ggml_mul(ctx, sys::ggml_repeat_4d(ctx, sys::ggml_reshape_3d(ctx, value, e, 1, n64), e, hc_n, n64, 1), gate); // [e, hc, n]
+                    let normed = sys::ggml_reshape_2d(ctx, gn(gated, nc), sw, n64);
+                    // out[c, t] = sum_k w[k, c] x[c, t - (K-1-k) size], over the stored inputs then this batch's.
+                    let hist = ng.history() as i64;
+                    let conv_in = sys::ggml_concat(ctx, ple_conv, sys::ggml_cont(ctx, sys::ggml_transpose(ctx, normed)), 0); // [hist + n, sw]
+                    let keep = sys::ggml_view_2d(ctx, conv_in, hist, sw, (*conv_in).nb[1], n as usize * 4);
+                    sys::ggml_build_forward_expand(gf, sys::ggml_cpy(ctx, keep, ple_conv));
+                    let wf = sys::ggml_cast(ctx, sys::ggml_reshape_2d(ctx, cw, ng.conv_kernel as i64, sw), sys::ggml_type::GGML_TYPE_F32);
+                    let mut conv: T = null_mut();
+                    for k in 0..ng.conv_kernel as i64 {
+                        let xs = sys::ggml_cont(ctx, sys::ggml_view_2d(ctx, conv_in, n64, sw, (*conv_in).nb[1], (k * ng.size as i64) as usize * 4));
+                        let term = sys::ggml_mul(ctx, xs, sys::ggml_view_2d(ctx, wf, 1, sw, (*wf).nb[1], k as usize * 4));
+                        conv = if conv.is_null() { term } else { sys::ggml_add(ctx, conv, term) };
+                    }
+                    let conv = sys::ggml_silu(ctx, sys::ggml_cont(ctx, sys::ggml_transpose(ctx, conv))); // [sw, n]
+                    x = sys::ggml_add(ctx, x, sys::ggml_add(ctx, sys::ggml_reshape_2d(ctx, gated, sw, n64), conv));
+                }
+                let (h, inject_attn) = match w.hc {
+                    Some([attn, _]) => hc_mix(x, attn, true, n64),
+                    None => (sys::ggml_mul(ctx, sys::ggml_rms_norm(ctx, x, hp.rms_eps), w.attn_norm), None),
+                };
                 if let Some([inp, kernel, outp]) = w.short {
                     // LFM2's short convolution: b, c, x = in_proj(h); y = c * conv(b * x) over the
                     // last few tokens (the stored ones, then this batch's), projected back.
@@ -1410,8 +1748,14 @@ impl LlamaStage {
                     let new_state = sys::ggml_view_4d(ctx, r, st, st, nv, 1, st as usize * f, (st * st) as usize * f, (st * st * nv) as usize * f, (st * nv * n64) as usize * f);
                     sys::ggml_build_forward_expand(gf, sys::ggml_cpy(ctx, new_state, ssm_st[li]));
                     // Norm each head, gate with SiLU(z), project back.
-                    let o = sys::ggml_mul(ctx, sys::ggml_mul(ctx, sys::ggml_rms_norm(ctx, sys::ggml_cont(ctx, out), hp.rms_eps), d.norm), sys::ggml_silu(ctx, z));
-                    x = sys::ggml_add(ctx, x, sys::ggml_mul_mat(ctx, d.out, sys::ggml_reshape_2d(ctx, o, vd, n64)));
+                    // (Qwen4: a sigmoid gate instead.)
+                    let zg = if hp.arch == "qwen4exp" { sys::ggml_sigmoid(ctx, z) } else { sys::ggml_silu(ctx, z) };
+                    let o = sys::ggml_mul(ctx, sys::ggml_mul(ctx, sys::ggml_rms_norm(ctx, sys::ggml_cont(ctx, out), hp.rms_eps), d.norm), zg);
+                    let o = sys::ggml_mul_mat(ctx, d.out, sys::ggml_reshape_2d(ctx, o, vd, n64));
+                    x = match inject_attn {
+                        Some(inj) => hc_add(x, o, inj),
+                        None => sys::ggml_add(ctx, x, o),
+                    };
                 } else {
                 // Attention.
                 let proj = |wt: T, bias: Option<T>| {
@@ -1505,11 +1849,17 @@ impl LlamaStage {
                     Some(g) => sys::ggml_mul(ctx, sys::ggml_rms_norm(ctx, o, hp.rms_eps), g),
                     None => o,
                 };
-                x = sys::ggml_add(ctx, x, residual(o));
+                x = match inject_attn {
+                    Some(inj) => hc_add(x, o, inj),
+                    None => sys::ggml_add(ctx, x, residual(o)),
+                };
                 }
 
                 // Feed-forward (SwiGLU), or a mixture of SwiGLU experts.
-                let h = sys::ggml_mul(ctx, sys::ggml_rms_norm(ctx, x, hp.rms_eps), w.ffn_norm);
+                let (h, inject_ffn) = match w.hc {
+                    Some([_, ffn]) => hc_mix(x, ffn, true, n64),
+                    None => (sys::ggml_mul(ctx, sys::ggml_rms_norm(ctx, x, hp.rms_eps), w.ffn_norm), None),
+                };
                 let norm = |t: T, g: T| sys::ggml_mul(ctx, sys::ggml_rms_norm(ctx, t, hp.rms_eps), g);
                 if hp.arch == "gemma4" {
                     // A dense GELU block, plus (26B) a mixture of GELU experts beside it.
@@ -1613,7 +1963,10 @@ impl LlamaStage {
                         let gate = sys::ggml_sigmoid(ctx, sys::ggml_mul_mat(ctx, gi, h)); // [1, n]
                         sum = sys::ggml_add(ctx, sum, sys::ggml_mul(ctx, sys::ggml_mul_mat(ctx, d, ff), gate));
                     }
-                    x = sys::ggml_add(ctx, x, residual(sum));
+                    x = match inject_ffn {
+                        Some(inj) => hc_add(x, sum, inj),
+                        None => sys::ggml_add(ctx, x, residual(sum)),
+                    };
                 } else {
                     // Gate and up in one matrix (Phi-3/4-mini): SwiGLU over its two halves.
                     let ff = if w.w_gate.is_null() {
@@ -1629,7 +1982,10 @@ impl LlamaStage {
                         Some(g) => sys::ggml_mul(ctx, sys::ggml_rms_norm(ctx, f, hp.rms_eps), g),
                         None => f,
                     };
-                    x = sys::ggml_add(ctx, x, residual(f));
+                    x = match inject_ffn {
+                        Some(inj) => hc_add(x, f, inj),
+                        None => sys::ggml_add(ctx, x, residual(f)),
+                    };
                 }
                 if trace {
                     sys::ggml_set_output(x);
@@ -1640,9 +1996,13 @@ impl LlamaStage {
             let out = if tail {
                 if logits == Logits::Last && n > 1 {
                     // Just the last token's row (x is contiguous [e, n]).
-                    x = sys::ggml_view_2d(ctx, x, e, 1, (*x).nb[1], (n as usize - 1) * (*x).nb[1]);
+                    x = sys::ggml_view_2d(ctx, x, (*x).ne[0], 1, (*x).nb[1], (n as usize - 1) * (*x).nb[1]);
                 }
-                let h = sys::ggml_mul(ctx, sys::ggml_rms_norm(ctx, x, hp.rms_eps), self.out_norm.unwrap());
+                let h = match self.out_hc {
+                    // Qwen4: the last stream mixer is the output norm.
+                    Some([down, up]) => hc_mix(x, [self.out_norm.unwrap(), down, up], false, (*x).ne[1]).0,
+                    None => sys::ggml_mul(ctx, sys::ggml_rms_norm(ctx, x, hp.rms_eps), self.out_norm.unwrap()),
+                };
                 let l = sys::ggml_mul_mat(ctx, self.output.unwrap(), h);
                 let l = if hp.scales.logit != 1.0 { sys::ggml_scale(ctx, l, 1.0 / hp.scales.logit) } else { l };
                 // Gemma: cap * tanh(logits / cap).
@@ -1678,6 +2038,11 @@ impl LlamaStage {
                 LlamaInput::Tokens(t) => {
                     let ids: Vec<i32> = t.iter().map(|&x| x as i32).collect();
                     sys::ggml_backend_tensor_set(in_x, ids.as_ptr().cast(), 0, ids.len() * 4);
+                    if let (Some((raw_t, ids_t)), Some(raw)) = (ngram_in, &ngram_raw) {
+                        sys::ggml_backend_tensor_set(raw_t, raw.as_ptr().cast(), 0, raw.len());
+                        let rid: Vec<i32> = (0..(*ids_t).ne[0] as i32).collect();
+                        sys::ggml_backend_tensor_set(ids_t, rid.as_ptr().cast(), 0, rid.len() * 4);
+                    }
                 }
                 LlamaInput::Hidden(h) => sys::ggml_backend_tensor_set(in_x, h.as_ptr().cast(), 0, h.len() * 4),
             }

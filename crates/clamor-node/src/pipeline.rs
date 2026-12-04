@@ -55,6 +55,8 @@ pub struct Pipeline {
     /// The first layer that must run on the same device as the last (Gemma 4's shared caches);
     /// `n_layer` when any split works.
     pub tail_block: u32,
+    /// The first stage reads a word table from the model file (Qwen4): it must run where the file is.
+    pub table_on_disk: bool,
     pub act_dtype: ActDType,
     pub stages: Vec<PipeStage>,
     /// What to blame: the first *cause* (a device left, a stage failed to load), else the first
@@ -546,6 +548,16 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
         };
         Some(table.into_iter().collect())
     };
+    // Qwen4's n-gram table stays on disk (the first stage reads a few rows per word from the
+    // model file), so it takes no device's memory, and the coordinator must have the file.
+    let off_disk = if hp.per_layer.ngram.is_some() {
+        if !holders.contains(&coordinator) {
+            bail!("{} reads its word table from the model file on the coordinator: download the model to the coordinator first", req.model);
+        }
+        sizes.as_ref().and_then(|s| s.get("per_layer_token_embd.weight").copied()).unwrap_or(0)
+    } else {
+        0
+    };
 
     // The planner's view of the devices (when it chooses the layout). If a stage it planned turns
     // out not to fit when sized exactly, that device is planned with less and the planner tries
@@ -583,7 +595,7 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
                     }
                     planner_nodes = Some(nodes);
                 }
-                let p = plan::plan_model_with(&model_spec(&req.model, info.size, &hp), n_ctx, planner_nodes.as_ref().unwrap(), plan::Topology::Ring);
+                let p = plan::plan_model_with(&model_spec(&req.model, info.size.saturating_sub(off_disk), &hp), n_ctx, planner_nodes.as_ref().unwrap(), plan::Topology::Ring);
                 if !p.feasible {
                     bail!("the planner found no layout that fits: {}", p.notes.join("; "));
                 }
@@ -766,6 +778,7 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
             n_ctx,
             n_layer: hp.n_layer,
             tail_block: hp.tail_block_start(),
+            table_on_disk: hp.per_layer.ngram.is_some(),
             act_dtype,
             first_failure: None,
             failure_is_cause: false,
@@ -778,7 +791,7 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
             local_exec: None,
             rings: Vec::new(),
             model_id: Some(info.id.clone()),
-            spec: Some(model_spec(&req.model, info.size, &hp)),
+            spec: Some(model_spec(&req.model, info.size.saturating_sub(off_disk), &hp)),
             request_settings,
             group,
             speed_hint,
@@ -1131,7 +1144,7 @@ mod tests {
     #[test]
     fn failure_blames_the_cause_not_the_knock_on_effects() {
         let st = |n: &str| PipeStage { node: id(n), layer_start: 0, layer_end: 0, addr: String::new(), status: StageStatus::Loading, need_bytes: 0, device: None, ms: None };
-        let mut p = Pipeline { model: "m".into(), epoch: 2, n_ctx: 8, n_layer: 4, tail_block: 4, act_dtype: ActDType::F16, stages: vec![st("c"), st("a"), st("b")], first_failure: None, failure_is_cause: false, tokenizer: None, local_stats: None, tokenizer_note: None, head: None, local: None, local_exec: None, rings: Vec::new(), model_id: None, spec: None, request_settings: false, group: 2, speed_hint: 0.0, stages_stopped: false, local_path: None, request: None, blamed: None, note: None, retried: false, draft_model: None, drafting: false };
+        let mut p = Pipeline { model: "m".into(), epoch: 2, n_ctx: 8, n_layer: 4, tail_block: 4, table_on_disk: false, act_dtype: ActDType::F16, stages: vec![st("c"), st("a"), st("b")], first_failure: None, failure_is_cause: false, tokenizer: None, local_stats: None, tokenizer_note: None, head: None, local: None, local_exec: None, rings: Vec::new(), model_id: None, spec: None, request_settings: false, group: 2, speed_hint: 0.0, stages_stopped: false, local_path: None, request: None, blamed: None, note: None, retried: false, draft_model: None, drafting: false };
         p.mark_failed(2, 0, None, "ring broken: tail link closed".into(), false);
         p.mark_failed(2, 1, Some(&id("a")), "upstream link closed".into(), false);
         assert_eq!(p.failure().as_deref(), Some("stage 0 (c): ring broken: tail link closed"), "only knock-on effects so far: the first");
@@ -1227,6 +1240,9 @@ pub fn open_private(shared: &Shared, engine: &crate::stage::EngineConfig, asker:
     let p = sw.pipeline().ok_or_else(|| anyhow!("no model is running"))?;
     if !p.ready() || p.failure().is_some() {
         bail!("the model is not ready");
+    }
+    if p.table_on_disk {
+        bail!("private chats do not work with {} yet: its word table (11 GB or more) would have to be on your device", p.model);
     }
     let (n_layer, epoch, n_ctx, act_dtype, model) = (p.n_layer, p.epoch, p.n_ctx, p.act_dtype, p.model.clone());
     let k = private_layers(n_layer);

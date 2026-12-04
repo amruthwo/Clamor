@@ -69,6 +69,9 @@ fn pre_rules(pre: &str) -> Option<(&'static [&'static str], bool)> {
         // Tencent's Hunyuan (Hy-MT2): Qwen2's rules too (llama.cpp's "hunyuan").
         "qwen2" | "deepseek-r1-qwen" | "hunyuan" => (&[QWEN2], false),
         "qwen35" => (&[QWEN35], false),
+        // Qwen4: Qwen3.5's rules, whole words looked up before merging (llama.cpp's ignore_merges), and
+        // no NFC composition first (unlike Qwen3.5: checked against its tokenizer-compat/).
+        "qwen4" => (&[QWEN35], true),
         "hunyuan-dense" => (&DEEPSEEK3, false),
         // tiktoken style: a piece that is a whole token is used as it is.
         "tekken" => (&[TEKKEN], true),

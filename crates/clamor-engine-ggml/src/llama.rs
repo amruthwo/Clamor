@@ -144,7 +144,9 @@ impl LlamaHparams {
         let rope_neox = match arch.as_str() {
             // SmolLM3: Llama with no RoPE on every 4th layer.
             "llama" | "smollm3" | "granite" => false,
-            "qwen2" | "qwen3" | "qwen35" | "qwen3moe" | "qwen35moe" | "phi3" | "gpt-oss" | "gemma3" => true,
+            // Qwen3-VL (text): Qwen3 (and Qwen3 MoE) layers; its multi-axis RoPE equals plain RoPE
+            // when every axis carries the same text position.
+            "qwen2" | "qwen3" | "qwen35" | "qwen3moe" | "qwen35moe" | "phi3" | "gpt-oss" | "gemma3" | "qwen3vl" | "qwen3vlmoe" => true,
             _ => return Err(Error::Gguf(format!("unsupported architecture {arch:?} (supported: {})", crate::ARCHITECTURES.join(", ")))),
         };
         let key = |k: &str| format!("{arch}.{k}");

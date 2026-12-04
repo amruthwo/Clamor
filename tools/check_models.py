@@ -44,6 +44,8 @@ MODELS = [
     "unsloth/gpt-oss-20b-GGUF",
     "ggml-org/gemma-3-1b-it-GGUF",
     "ggml-org/gemma-3-4b-it-GGUF",
+    "Qwen/Qwen3-VL-4B-Instruct-GGUF",
+    "unsloth/Qwen3-VL-30B-A3B-Instruct-GGUF",
 ]
 
 HELPERS = ("mmproj", "mtp-", "dflash", "dspark", "imatrix", "draft")

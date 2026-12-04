@@ -351,9 +351,38 @@ pub fn harmony_to_think(raw: &str) -> String {
     }
 }
 
+/// Gemma 4 thinks in a channel: `<|channel>thought\n...<channel|>` before its answer. Shown as
+/// Clamor's `<think>` block (still open while the channel is).
+pub fn gemma4_to_think(raw: &str) -> String {
+    let Some((before, rest)) = raw.split_once("<|channel>") else { return raw.to_string() };
+    let rest = rest.strip_prefix("thought").unwrap_or(rest).trim_start_matches('\n');
+    match rest.split_once("<channel|>") {
+        Some((think, answer)) => format!("{before}<think>\n{}\n</think>\n\n{}", think.trim(), answer.trim_start()),
+        None => format!("{before}<think>\n{}", rest.trim_end()),
+    }
+}
+
+/// Hunyuan writes `<answer>\n...\n</answer>` (after its thinking, if any): keep what is inside.
+pub fn strip_answer_tags(raw: &str) -> String {
+    raw.replace("<answer>\n", "").replace("\n</answer>", "").replace("<answer>", "").replace("</answer>", "")
+}
+
 #[cfg(test)]
 mod harmony_tests {
-    use super::harmony_to_think;
+    use super::{gemma4_to_think, harmony_to_think, strip_answer_tags};
+
+    #[test]
+    fn hunyuan_answer_tags_are_hidden() {
+        assert_eq!(strip_answer_tags("<think>\nHmm.\n</think>\n<answer>\nParis.\n</answer>"), "<think>\nHmm.\n</think>\nParis.");
+        assert_eq!(strip_answer_tags("<answer>\nPar"), "Par", "while it is still writing");
+    }
+
+    #[test]
+    fn gemma4_thinking_becomes_a_think_block() {
+        assert_eq!(gemma4_to_think("<|channel>thought\n91 = 7 x 13.<channel|>No, 91 is not prime."), "<think>\n91 = 7 x 13.\n</think>\n\nNo, 91 is not prime.");
+        assert_eq!(gemma4_to_think("<|channel>thought\nStill going"), "<think>\nStill going", "unfinished: open");
+        assert_eq!(gemma4_to_think("Just the answer"), "Just the answer");
+    }
 
     #[test]
     fn channels_become_thinking_and_an_answer() {

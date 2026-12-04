@@ -245,6 +245,21 @@ impl GgufFile {
         Some(unsafe { std::slice::from_raw_parts(p, n) }.to_vec())
     }
 
+    /// An unsigned (or non-negative signed) 32-bit array, e.g. Gemma 4's per-layer head counts.
+    pub fn get_arr_u32(&self, key: &str) -> Option<Vec<u32>> {
+        if let Some((i, n)) = self.arr(key, sys::gguf_type::GGUF_TYPE_UINT32) {
+            let p = unsafe { sys::gguf_get_arr_data(self.ctx, i) } as *const u32;
+            return Some(unsafe { std::slice::from_raw_parts(p, n) }.to_vec());
+        }
+        self.get_arr_i32(key).and_then(|v| v.into_iter().map(|x| u32::try_from(x).ok()).collect())
+    }
+    /// A boolean array, e.g. Gemma 4's sliding-window pattern.
+    pub fn get_arr_bool(&self, key: &str) -> Option<Vec<bool>> {
+        let (i, n) = self.arr(key, sys::gguf_type::GGUF_TYPE_BOOL)?;
+        let p = unsafe { sys::gguf_get_arr_data(self.ctx, i) } as *const u8;
+        Some(unsafe { std::slice::from_raw_parts(p, n) }.iter().map(|&b| b != 0).collect())
+    }
+
     pub fn tensors(&self) -> Vec<GgufTensorInfo> {
         let n = unsafe { sys::gguf_get_n_tensors(self.ctx) };
         (0..n)

@@ -55,19 +55,24 @@ def kv(k):
     f = r.fields[k]
     return f.contents()
 arch = str(kv("general.architecture"))
-assert arch in ("llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "smollm3", "granite", "phi3", "gpt-oss", "gemma3"), f"unsupported architecture {arch}"
+assert arch in ("llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "smollm3", "granite", "phi3", "gpt-oss", "gemma3", "gemma4", "hunyuan-dense"), f"unsupported architecture {arch}"
 P = arch + "."
 def kv_or(k, d):
     return kv(k) if k in r.fields else d
 # Qwen3.5 files append MTP (draft) blocks after the model's own: they are not run.
 n_layer = int(kv(P + "block_count")) - int(kv_or(P + "nextn_predict_layers", 0)); E = int(kv(P + "embedding_length"))
-H = int(kv(P + "attention.head_count")); HKV = int(kv(P + "attention.head_count_kv"))
+H = int(kv(P + "attention.head_count")); HKV = kv(P + "attention.head_count_kv")
+HKV_L = [int(h) for h in HKV] if isinstance(HKV, list) else [int(HKV)] * n_layer  # Gemma 4: per layer
+HKV = max(HKV_L)
 eps = float(kv(P + "attention.layer_norm_rms_epsilon")); base = float(kv(P + "rope.freq_base"))
+if (P + "rope.scaling.alpha") in r.fields:  # Hunyuan's NTK alpha: base * alpha^(d / (d - 2))
+    _d = int(kv_or(P + "attention.key_length", int(kv(P + "embedding_length")) // int(kv(P + "attention.head_count"))))
+    base = base * float(kv(P + "rope.scaling.alpha")) ** (_d / (_d - 2))
 # Qwen3 states its head size (key_length); otherwise it is embedding / heads.
 HD = int(kv(P + "attention.key_length")) if (P + "attention.key_length") in r.fields else E // H
 # Qwen2/3 rotate the two halves of each head (NEOX); llama.cpp's converter permutes Llama's q/k
 # weights so Llama rotates adjacent pairs (NORM).
-NEOX = arch in ("qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "phi3", "gpt-oss", "gemma3")
+NEOX = arch in ("qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "phi3", "gpt-oss", "gemma3", "gemma4", "hunyuan-dense")
 Q35 = arch in ("qwen35", "qwen35moe")
 # Dimensions of each head that RoPE rotates (Qwen3.5: the first quarter; the rest pass through).
 ROT = int(kv_or(P + "rope.dimension_count", HD))
@@ -82,9 +87,12 @@ ROPE_ATTN = float(kv_or(P + "rope.scaling.attn_factor", 1.0))
 # not rounded (gpt-oss's config: "truncate": false).
 YARN = float(kv_or(P + "rope.scaling.factor", 0)) if str(kv_or(P + "rope.scaling.type", "")) == "yarn" else 0.0
 YARN_ORIG = int(kv_or(P + "rope.scaling.original_context_length", 0))
-SWA = int(kv_or(P + "attention.sliding_window", 0)) if arch in ("gpt-oss", "gemma3") else 0
+SWA = int(kv_or(P + "attention.sliding_window", 0)) if arch in ("gpt-oss", "gemma3", "gemma4") else 0
 SWA_PATTERN = 6 if arch == "gemma3" else 2
+SWA_LAYERS = kv_or(P + "attention.sliding_window_pattern", None)  # Gemma 4: stated per layer
 def sliding(l):
+    if SWA_LAYERS is not None:
+        return SWA > 0 and bool(SWA_LAYERS[l])
     return SWA > 0 and l % SWA_PATTERN < SWA_PATTERN - 1
 # Gemma 3: sliding layers use RoPE base 10000 unscaled; the others the model's base, scaled
 # linearly; the logits are soft-capped.
@@ -101,10 +109,11 @@ if arch == "gemma3":
     EMB_SCALE = np.sqrt(E)  # Gemma scales the embeddings by sqrt(width)
 
 def rms(x, g): return x / np.sqrt((x * x).mean(-1, keepdims=True) + eps) * g
-def rope(x, pos, b=None, scale=1.0):  # x: [T, heads, HD]; rotates the first ROT dims
-    R = ROT
+def rope(x, pos, b=None, scale=1.0, R=None, ff=None):  # x: [T, heads, HD]; rotates the first R (ROT) dims
+    R = R or ROT
+    ff = FF if ff is None else ff
     i = np.arange(R // 2)
-    ang = pos[:, None] * scale * (b or base) ** (-2.0 * i / R) / FF
+    ang = pos[:, None] * scale * (b or base) ** (-2.0 * i / R) / ff
     mscale = ROPE_ATTN
     if YARN > 1:
         corr = lambda n_rot: R * np.log(YARN_ORIG / (n_rot * 2 * np.pi)) / (2 * np.log(base))
@@ -254,7 +263,7 @@ def forward(toks):
             k = qkv[:, H * HD : H * HD + HKV * HD].reshape(n, HKV, HD)
         else:
             k = (h @ g("attn_k").T + bias(l, "attn_k")).reshape(n, HKV, HD)
-        if f"blk.{l}.attn_q_norm.weight" in T:  # Qwen3: RMS norm over each head, before RoPE
+        if f"blk.{l}.attn_q_norm.weight" in T and arch != "hunyuan-dense":  # Qwen3: RMS norm over each head, before RoPE
             q, k = rms(q, g("attn_q_norm")), rms(k, g("attn_k_norm"))
         if not (arch == "smollm3" and (l + 1) % 4 == 0):  # SmolLM3: no RoPE on every 4th layer
             if arch == "gemma3":
@@ -262,6 +271,8 @@ def forward(toks):
                 q, k = rope(q, pos, b, sc_), rope(k, pos, b, sc_)
             else:
                 q, k = rope(q, pos), rope(k, pos)
+        if arch == "hunyuan-dense":  # Hunyuan: the head norms after RoPE
+            q, k = rms(q, g("attn_q_norm")), rms(k, g("attn_k_norm"))
         if f"blk.{l}.attn_qkv.weight" in T:
             v = qkv[:, H * HD + HKV * HD :].reshape(n, HKV, HD)
         else:
@@ -306,6 +317,87 @@ def forward(toks):
         logits = SOFTCAP * np.tanh(logits / SOFTCAP)
     return hidden, logits
 
+def gelu(x):
+    """GELU (tanh approximation) as ggml's CPU computes it: the input rounded to half precision,
+    the result read from a half-precision table (exact outside [-10, 10])."""
+    x16 = x.astype(np.float16).astype(np.float64)
+    g = (0.5 * x16 * (1 + np.tanh(np.sqrt(2 / np.pi) * (x16 + 0.044715 * x16 ** 3)))).astype(np.float16).astype(np.float64)
+    return np.where(x <= -10, 0.0, np.where(x >= 10, x, g))
+
+def forward_gemma4(toks):
+    """Gemma 4, written after transformers' Gemma4 text model (norm weights as stored in GGUF,
+    i.e. with Gemma's +1 already added)."""
+    n = len(toks); pos = np.arange(n)
+    HS = int(kv_or(P + "attention.key_length_swa", HD)); ROT_S = int(kv_or(P + "rope.dimension_count_swa", HS))
+    shared = int(kv_or(P + "attention.shared_kv_layers", 0)); first_shared = n_layer - shared
+    PD = int(kv_or(P + "embedding_length_per_layer_input", 0))
+    unit = lambda x: x / np.sqrt((x * x).mean(-1, keepdims=True) + eps)
+    x = T["token_embd.weight"][toks] * np.sqrt(E)
+    if PD:
+        # Per-layer inputs: the table's rows scaled by sqrt(PD), plus the embedding projected to
+        # every layer (scaled by 1/sqrt(E), RMS-normed per layer); the sum scaled by 1/sqrt(2).
+        tab = T["per_layer_token_embd.weight"][toks].reshape(n, n_layer, PD) * np.sqrt(PD)
+        pr = (x @ T["per_layer_model_proj.weight"].T).reshape(n, n_layer, PD) / np.sqrt(E)
+        ple = (rms(pr, T["per_layer_proj_norm.weight"]) + tab) / np.sqrt(2)
+    caches, hidden = {}, []
+    mask = np.triu(np.full((n, n), -np.inf, dtype=np.float32), 1)
+    for l in range(n_layer):
+        g = lambda s: T[f"blk.{l}.{s}.weight"]
+        sl = sliding(l)
+        hd, R = (HS, ROT_S) if sl else (HD, ROT)
+        b, ff = (BASE_SWA, np.ones(R // 2)) if sl else (base, FF)
+        h = rms(x, g("attn_norm"))
+        q = rope(rms((h @ g("attn_q").T).reshape(n, H, hd), g("attn_q_norm")), pos, b, 1.0, R, ff)
+        if l < first_shared:
+            kr = h @ g("attn_k").T
+            vr = h @ g("attn_v").T if f"blk.{l}.attn_v.weight" in T else kr  # no v: v is k's projection
+            k = rope(rms(kr.reshape(n, HKV_L[l], hd), g("attn_k_norm")), pos, b, 1.0, R, ff)
+            v = unit(vr.reshape(n, HKV_L[l], hd))
+            caches[l] = (k, v)
+        else:  # the last earlier layer of the same kind
+            k, v = caches[max(s for s in range(first_shared) if sliding(s) == sl)]
+        rep = H // k.shape[1]
+        k = np.repeat(k, rep, axis=1); v = np.repeat(v, rep, axis=1)
+        m = mask
+        if sl:
+            m = mask + np.where(np.arange(n)[:, None] - np.arange(n)[None, :] >= SWA, -np.inf, 0).astype(np.float32)
+        sc = np.einsum("qhd,khd->hqk", q, k) + m  # no 1/sqrt(head size)
+        sc = np.exp(sc - sc.max(-1, keepdims=True)); sc /= sc.sum(-1, keepdims=True)
+        att = np.einsum("hqk,khd->qhd", sc, v).reshape(n, H * hd)
+        x = x + rms(att @ g("attn_output").T, g("post_attention_norm"))
+        hf = rms(x, g("ffn_norm"))
+        f = (gelu(hf @ g("ffn_gate").T) * (hf @ g("ffn_up").T)) @ g("ffn_down").T
+        if f"blk.{l}.ffn_gate_inp.weight" in T:
+            f = rms(f, g("post_ffw_norm_1"))
+            used = int(kv(P + "expert_used_count"))
+            logits_r = (unit(x) / np.sqrt(E) * T[f"blk.{l}.ffn_gate_inp.scale"]) @ g("ffn_gate_inp").T
+            p = np.exp(logits_r - logits_r.max(-1, keepdims=True)); p /= p.sum(-1, keepdims=True)
+            hm = rms(x, g("pre_ffw_norm_2"))
+            out = np.zeros_like(x)
+            gu, down, esc = g("ffn_gate_up_exps"), g("ffn_down_exps"), T[f"blk.{l}.ffn_down_exps.scale"]
+            half = gu.shape[1] // 2
+            for t in range(n):
+                top = np.argsort(-p[t])[:used]
+                wts = p[t, top] / p[t, top].sum()
+                for e, wt in zip(top, wts):
+                    y = gu[e] @ hm[t]
+                    out[t] += wt * esc[e] * (down[e] @ (gelu(y[:half]) * y[half:]))
+            f = f + rms(out, g("post_ffw_norm_2"))
+        x = x + rms(f, g("post_ffw_norm"))
+        if PD:
+            gt = gelu(x @ g("inp_gate").T) * ple[:, l, :]
+            x = x + rms(gt @ g("proj").T, g("post_norm"))
+        if f"blk.{l}.layer_output_scale.weight" in T:
+            x = x * T[f"blk.{l}.layer_output_scale.weight"][0]
+        hidden.append(x.copy())
+    lm_head = T.get("output.weight", T["token_embd.weight"])
+    logits = rms(x, T["output_norm.weight"]) @ lm_head.T
+    if SOFTCAP > 0:
+        logits = SOFTCAP * np.tanh(logits / SOFTCAP)
+    return hidden, logits
+
+if arch == "gemma4":
+    forward = forward_gemma4
 hidden, logits = forward(toks)
 
 # Greedy generation: append the argmax and rerun, recomputing everything (no KV cache).

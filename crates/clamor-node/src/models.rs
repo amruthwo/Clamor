@@ -78,6 +78,7 @@ impl CatalogModel {
             hidden_dim: self.hidden_dim.max(1),
             kv_ratio: self.kv_ratio,
             active: 1.0,
+            tail_layers: 0,
         }
     }
 

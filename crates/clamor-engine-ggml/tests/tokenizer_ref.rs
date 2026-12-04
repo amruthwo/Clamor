@@ -55,6 +55,7 @@ const FAMILIES: &[Family] = &[
     Family { repo: "Qwen/Qwen3-0.6B", pre: "qwen2", tekken: None, strips_around_specials: false },
     Family { repo: "tencent/Hy-MT2-7B", pre: "hunyuan", tekken: None, strips_around_specials: false },
     Family { repo: "tencent/Hunyuan-1.8B-Instruct", pre: "hunyuan-dense", tekken: None, strips_around_specials: false },
+    Family { repo: "LiquidAI/LFM2.5-1.2B-Instruct", pre: "lfm2", tekken: None, strips_around_specials: false },
     Family { repo: "Qwen/Qwen3.5-0.8B", pre: "qwen35", tekken: None, strips_around_specials: false },
     Family { repo: "unsloth/Llama-3.2-1B-Instruct", pre: "llama-bpe", tekken: None, strips_around_specials: false },
     Family { repo: "openai-community/gpt2", pre: "gpt2", tekken: None, strips_around_specials: false },

@@ -53,6 +53,9 @@ MODELS = [
     "tencent/Hy-MT2-7B-GGUF",
     "bartowski/tencent_Hunyuan-7B-Instruct-GGUF",
     "bartowski/tencent_Hunyuan-1.8B-Instruct-GGUF",
+    "LiquidAI/LFM2.5-1.2B-Instruct-GGUF",
+    "LiquidAI/LFM2.5-8B-A1B-GGUF",
+    "LiquidAI/LFM2.5-24B-A2B-GGUF",
 ]
 
 HELPERS = ("mmproj", "mtp-", "dflash", "dspark", "imatrix", "draft")

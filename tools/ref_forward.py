@@ -55,7 +55,7 @@ def kv(k):
     f = r.fields[k]
     return f.contents()
 arch = str(kv("general.architecture"))
-assert arch in ("llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "smollm3", "granite", "phi3", "gpt-oss", "gemma3", "gemma4", "hunyuan-dense"), f"unsupported architecture {arch}"
+assert arch in ("llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "smollm3", "granite", "phi3", "gpt-oss", "gemma3", "gemma4", "hunyuan-dense", "lfm2", "lfm2moe"), f"unsupported architecture {arch}"
 P = arch + "."
 def kv_or(k, d):
     return kv(k) if k in r.fields else d
@@ -72,7 +72,8 @@ if (P + "rope.scaling.alpha") in r.fields:  # Hunyuan's NTK alpha: base * alpha^
 HD = int(kv(P + "attention.key_length")) if (P + "attention.key_length") in r.fields else E // H
 # Qwen2/3 rotate the two halves of each head (NEOX); llama.cpp's converter permutes Llama's q/k
 # weights so Llama rotates adjacent pairs (NORM).
-NEOX = arch in ("qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "phi3", "gpt-oss", "gemma3", "gemma4", "hunyuan-dense")
+NEOX = arch in ("qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "phi3", "gpt-oss", "gemma3", "gemma4", "hunyuan-dense", "lfm2", "lfm2moe")
+LFM2 = arch in ("lfm2", "lfm2moe")
 Q35 = arch in ("qwen35", "qwen35moe")
 # Dimensions of each head that RoPE rotates (Qwen3.5: the first quarter; the rest pass through).
 ROT = int(kv_or(P + "rope.dimension_count", HD))
@@ -173,9 +174,12 @@ def ffn(l, h):
     used = int(kv(P + "expert_used_count"))
     logits = h @ g("ffn_gate_inp").T  # [n, experts]
     p = np.exp(logits - logits.max(-1, keepdims=True)); p /= p.sum(-1, keepdims=True)
+    sel = p
+    if f"blk.{l}.exp_probs_b.bias" in T:  # LFM2 MoE: sigmoids, chosen by sigmoid + bias
+        p = sigmoid(logits); sel = p + T[f"blk.{l}.exp_probs_b.bias"]
     out = np.zeros_like(h)
     for t in range(h.shape[0]):
-        top = np.argsort(-p[t])[:used]
+        top = np.argsort(-sel[t])[:used]
         wts = p[t, top] / p[t, top].sum()  # Qwen3 MoE renormalizes the chosen experts' weights
         for e, wt in zip(top, wts):
             gate, up, down = g("ffn_gate_exps")[e], g("ffn_up_exps")[e], g("ffn_down_exps")[e]
@@ -193,7 +197,18 @@ if Q35:
     SS = int(kv(P + "ssm.state_size")); NG = int(kv(P + "ssm.group_count")); NV = int(kv(P + "ssm.time_step_rank"))
     KCONV = int(kv(P + "ssm.conv_kernel")); KD, VD = SS * NG, SS * NV
 def is_recurrent(l):
-    return Q35 and (l + 1) % interval != 0
+    return (Q35 and (l + 1) % interval != 0) or (LFM2 and HKV_L[l] == 0)
+
+def short_conv(l, h):
+    """LFM2's short convolution on h [n, E] from zeros: b, c, x = in_proj(h); c * conv(b * x)."""
+    g = lambda s: T[f"blk.{l}.shortconv.{s}.weight"]
+    bcx = h @ g("in_proj").T
+    b, c, xx = bcx[:, :E], bcx[:, E:2 * E], bcx[:, 2 * E:]
+    w = g("conv")  # [E, K]
+    K = w.shape[1]
+    padded = np.concatenate([np.zeros((K - 1, E)), b * xx])
+    conv = np.stack([(padded[t : t + K] * w.T).sum(0) for t in range(h.shape[0])])
+    return (c * conv) @ g("out_proj").T
 
 def l2norm(x):  # ggml_l2_norm: x / max(|x|, eps)
     return x / np.maximum(np.sqrt((x * x).sum(-1, keepdims=True)), eps)
@@ -244,6 +259,11 @@ def forward(toks):
     for l in range(n_layer):
         g = lambda s: T[f"blk.{l}.{s}.weight"]
         h = rms(x, g("attn_norm"))
+        if LFM2 and is_recurrent(l):
+            x = x + short_conv(l, h)
+            x = x + ffn(l, rms(x, g("ffn_norm")))
+            hidden.append(x.copy())
+            continue
         if is_recurrent(l):
             x = x + delta_net(l, h)
             h = rms(x, g("post_attention_norm"))
@@ -312,7 +332,7 @@ def forward(toks):
         x = x + f * RES_SCALE
         hidden.append(x.copy())
     lm_head = T.get("output.weight", T["token_embd.weight"])  # tied when output.weight is absent
-    logits = rms(x, T["output_norm.weight"]) @ lm_head.T / LOGIT_SCALE
+    logits = rms(x, T["token_embd_norm.weight" if LFM2 else "output_norm.weight"]) @ lm_head.T / LOGIT_SCALE
     if SOFTCAP > 0:
         logits = SOFTCAP * np.tanh(logits / SOFTCAP)
     return hidden, logits

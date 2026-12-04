@@ -19,7 +19,7 @@ p.add_argument("out")
 p.add_argument("--layers", type=int, default=4)
 p.add_argument("--seed", type=int, default=0)
 p.add_argument("--tied", action="store_true", help="omit output.weight (lm_head tied to token_embd)")
-p.add_argument("--arch", choices=["llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "smollm3", "granite", "phi3", "gpt-oss", "gemma3", "gemma4", "hunyuan-dense"], default="llama",
+p.add_argument("--arch", choices=["llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "smollm3", "granite", "phi3", "gpt-oss", "gemma3", "gemma4", "hunyuan-dense", "lfm2", "lfm2moe"], default="llama",
                help="qwen2: q/k/v biases and NEOX RoPE (as Qwen2/2.5); qwen3: per-head RMS norm on q and k, "
                     "NEOX RoPE, and a head size that is not embedding / heads (as Qwen3)")
 p.add_argument("--moe", action="store_true", help="gemma4: the 26B-A4B's shape (experts beside the dense block, fused gate/up, head counts per layer, full layers without v) instead of E2B's (per-layer embeddings, shared KV caches)")
@@ -168,6 +168,69 @@ def gemma4(a):
     wr.close()
     print(f"wrote {a.out}")
 
+def lfm2(a):
+    """LFM2 (LiquidAI): short convolutions where a layer has no KV heads, attention (q/k norms,
+    NEOX RoPE) elsewhere; lfm2moe: dense blocks first, then experts chosen by sigmoid + bias.
+    Final norm named token_embd_norm; lm_head tied, as the real files."""
+    wr = gguf.GGUFWriter(a.out, a.arch)
+    hd = E // H
+    kv = [0, 0, HKV, 0, HKV, 0][: a.layers] + [0] * max(0, a.layers - 6)
+    ones = lambda n: (1 + 0.1 * rng.standard_normal(n)).astype(np.float32)
+    wr.add_name("clamor-tiny-lfm2")
+    wr.add_context_length(CTX)
+    wr.add_embedding_length(E)
+    wr.add_block_count(a.layers)
+    wr.add_feed_forward_length(FF)
+    wr.add_head_count(H)
+    wr.add_head_count_kv(kv)
+    wr.add_layer_norm_rms_eps(1e-5)
+    wr.add_rope_freq_base(10000.0)
+    wr.add_uint32(f"{a.arch}.shortconv.l_cache", 3)
+    moe = a.arch == "lfm2moe"
+    if moe:
+        wr.add_uint32("lfm2moe.expert_count", NEXP)
+        wr.add_uint32("lfm2moe.expert_used_count", NUSED)
+        wr.add_uint32("lfm2moe.expert_feed_forward_length", FFE)
+        wr.add_uint32("lfm2moe.leading_dense_block_count", 2)
+        wr.add_uint32("lfm2moe.expert_gating_func", 2)
+    wr.add_vocab_size(V)
+    if a.bytes_vocab:
+        add_bytes_vocab(wr)
+    wr.add_tensor("token_embd.weight", w(V, E, scale=0.5))
+    for i in range(a.layers):
+        wr.add_tensor(f"blk.{i}.attn_norm.weight", ones(E))
+        if kv[i] == 0:
+            wr.add_tensor(f"blk.{i}.shortconv.in_proj.weight", w(3 * E, E))
+            wr.add_tensor(f"blk.{i}.shortconv.conv.weight", w(E, 3, scale=0.8))
+            wr.add_tensor(f"blk.{i}.shortconv.out_proj.weight", w(E, E))
+        else:
+            wr.add_tensor(f"blk.{i}.attn_q.weight", w(H * hd, E))
+            wr.add_tensor(f"blk.{i}.attn_k.weight", w(kv[i] * hd, E))
+            wr.add_tensor(f"blk.{i}.attn_v.weight", w(kv[i] * hd, E))
+            wr.add_tensor(f"blk.{i}.attn_output.weight", w(E, H * hd))
+            wr.add_tensor(f"blk.{i}.attn_q_norm.weight", (1 + 0.2 * rng.standard_normal(hd)).astype(np.float32))
+            wr.add_tensor(f"blk.{i}.attn_k_norm.weight", (1 + 0.2 * rng.standard_normal(hd)).astype(np.float32))
+        wr.add_tensor(f"blk.{i}.ffn_norm.weight", ones(E))
+        if moe and i >= 2:
+            wr.add_tensor(f"blk.{i}.ffn_gate_inp.weight", w(NEXP, E, scale=1.0))
+            wr.add_tensor(f"blk.{i}.exp_probs_b.bias", (0.5 * rng.standard_normal(NEXP)).astype(np.float32))
+            wr.add_tensor(f"blk.{i}.ffn_gate_exps.weight", w(NEXP, FFE, E))
+            wr.add_tensor(f"blk.{i}.ffn_up_exps.weight", w(NEXP, FFE, E))
+            wr.add_tensor(f"blk.{i}.ffn_down_exps.weight", w(NEXP, E, FFE))
+        else:
+            wr.add_tensor(f"blk.{i}.ffn_gate.weight", w(FF, E))
+            wr.add_tensor(f"blk.{i}.ffn_up.weight", w(FF, E))
+            wr.add_tensor(f"blk.{i}.ffn_down.weight", w(E, FF))
+    wr.add_tensor("token_embd_norm.weight", ones(E))
+    wr.write_header_to_file()
+    wr.write_kv_data_to_file()
+    wr.write_tensors_to_file()
+    wr.close()
+    print(f"wrote {a.out}")
+
+if a.arch in ("lfm2", "lfm2moe"):
+    lfm2(a)
+    raise SystemExit
 if a.arch == "gemma4":
     gemma4(a)
     raise SystemExit

@@ -84,6 +84,11 @@ pub struct PerLayer {
     /// Width of each layer's per-layer embedding (0: none). The head computes them for every
     /// layer and they travel with the hidden state (see `LlamaHparams::hidden_width`).
     pub ple_dim: u32,
+    /// LFM2: the short convolution's length (0: none). Layers without KV heads are short
+    /// convolutions (gated by the input, over the last few tokens) instead of attention.
+    pub short_conv: u32,
+    /// LFM2 MoE: the first layers have a dense feed-forward block, the rest experts.
+    pub dense_lead: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -168,7 +173,7 @@ impl LlamaHparams {
             "llama" | "smollm3" | "granite" => false,
             // Qwen3-VL (text): Qwen3 (and Qwen3 MoE) layers; its multi-axis RoPE equals plain RoPE
             // when every axis carries the same text position.
-            "qwen2" | "qwen3" | "qwen35" | "qwen3moe" | "qwen35moe" | "phi3" | "gpt-oss" | "gemma3" | "gemma4" | "qwen3vl" | "qwen3vlmoe" | "hunyuan-dense" => true,
+            "qwen2" | "qwen3" | "qwen35" | "qwen3moe" | "qwen35moe" | "phi3" | "gpt-oss" | "gemma3" | "gemma4" | "qwen3vl" | "qwen3vlmoe" | "hunyuan-dense" | "lfm2" | "lfm2moe" => true,
             _ => return Err(Error::Gguf(format!("unsupported architecture {arch:?} (supported: {})", crate::ARCHITECTURES.join(", ")))),
         };
         let key = |k: &str| format!("{arch}.{k}");
@@ -246,7 +251,12 @@ impl LlamaHparams {
                 k => req("block_count")?.checked_sub(k).filter(|&f| f >= 2).ok_or_else(|| Error::Gguf(format!("{k} shared KV layers?")))?,
             },
             ple_dim: g.get_u32(&key("embedding_length_per_layer_input")).unwrap_or(0),
+            short_conv: g.get_u32(&key("shortconv.l_cache")).unwrap_or(0),
+            dense_lead: g.get_u32(&key("leading_dense_block_count")).unwrap_or(0),
         };
+        if per_layer.short_conv == 1 {
+            return Err(Error::Gguf("a short convolution of length 1?".into()));
+        }
         if arch == "gemma3" {
             // Gemma scales the embeddings by sqrt(width); its 27B (62 layers) scales queries by
             // 1/sqrt(width / heads) rather than 1/sqrt(head size).
@@ -336,7 +346,19 @@ impl LlamaHparams {
     }
     /// Layer `l` is a gated delta net (Qwen3.5), not attention.
     pub fn is_recurrent(&self, l: u32) -> bool {
-        self.ssm.is_some_and(|s| (l + 1) % s.interval != 0)
+        self.ssm.is_some_and(|s| (l + 1) % s.interval != 0) || (self.per_layer.short_conv > 0 && self.layer_kv_heads(l) == 0)
+    }
+    /// Some layers keep a recurrent state (it holds every token so far: no going back).
+    pub fn has_recurrent_state(&self) -> bool {
+        (0..self.n_layer).any(|l| self.is_recurrent(l))
+    }
+    /// Layer `l` runs experts (not before LFM2 MoE's leading dense layers).
+    pub fn layer_moe(&self, l: u32) -> Option<MoeHparams> {
+        self.moe.filter(|_| l >= self.per_layer.dense_lead)
+    }
+    /// The final norm's tensor (LFM2 calls it token_embd_norm).
+    pub fn output_norm_name(&self) -> &'static str {
+        if self.per_layer.short_conv > 0 { "token_embd_norm.weight" } else { "output_norm.weight" }
     }
     /// SmolLM3 leaves out RoPE on every 4th layer (positions come from the other layers).
     pub fn skips_rope(&self, l: u32) -> bool {
@@ -356,9 +378,11 @@ impl LlamaHparams {
     }
     /// Bytes of one request's recurrent state in `layers` (their delta net layers).
     pub fn recurrent_bytes(&self, layers: Range<u32>) -> u64 {
+        let recurrent = layers.len() as u64 - self.attention_layers(layers) as u64;
         match self.ssm {
-            Some(s) => (layers.len() as u64 - self.attention_layers(layers) as u64) * s.state_bytes(),
-            None => 0,
+            Some(s) => recurrent * s.state_bytes(),
+            // LFM2: the short convolution's last inputs, f32.
+            None => recurrent * self.per_layer.short_conv.saturating_sub(1) as u64 * self.n_embd as u64 * 4,
         }
     }
     /// The per-head q/k norms come after RoPE, not before (Hunyuan).
@@ -507,6 +531,8 @@ struct MoeW {
     router_scale: Option<T>,
     expert_scale: Option<T>,
     norms: Option<[T; 3]>,
+    /// LFM2 MoE: experts are chosen by sigmoid(logit) + this bias, weighted by the sigmoids.
+    sel_bias: Option<T>,
 }
 
 struct LayerW {
@@ -544,6 +570,9 @@ struct LayerW {
     /// `[n_embd, ple]` and norm; and the scale on the layer's whole output.
     ple: Option<[T; 3]>,
     out_scale: Option<T>,
+    /// LFM2's short convolution: input projection (to b, c, x), kernel `[length, n_embd]`,
+    /// output projection. The attention weights are null then.
+    short: Option<[T; 3]>,
 }
 
 struct KvCache {
@@ -655,7 +684,7 @@ pub fn stage_tensors_with(has: impl Fn(&str) -> bool, hp: &LlamaHparams, layers:
     }
     // Heads share the KV heads evenly. (The width need not divide by the head count: Qwen3 and
     // Qwen3.8 state their head size, 24 heads of 256 in a 5120-wide model.)
-    if hp.n_head == 0 || hp.n_head_kv == 0 || hp.head_dim == 0 || (0..hp.n_layer).any(|l| hp.layer_kv_heads(l) == 0 || hp.n_head % hp.layer_kv_heads(l) != 0) {
+    if hp.n_head == 0 || hp.n_head_kv == 0 || hp.head_dim == 0 || (0..hp.n_layer).any(|l| !hp.is_recurrent(l) && (hp.layer_kv_heads(l) == 0 || hp.n_head % hp.layer_kv_heads(l) != 0)) {
         return Err(Error::Gguf("head counts do not divide evenly".into()));
     }
     // Gemma 4: a layer that reads another layer's KV cache needs that layer on its stage.
@@ -697,6 +726,18 @@ pub fn stage_tensors_with(has: impl Fn(&str) -> bool, hp: &LlamaHparams, layers:
             }
             for s in ["attn_norm", "attn_q", "attn_q_norm", "attn_output", "post_attention_norm", "ffn_norm", "ffn_gate", "ffn_up", "ffn_down", "post_ffw_norm"] {
                 names.push(format!("blk.{l}.{s}.weight"));
+            }
+            continue;
+        }
+        if hp.per_layer.short_conv > 0 {
+            // LFM2: a short convolution or attention, then a dense block or experts.
+            let mix: &[&str] = if hp.is_recurrent(l) { &["shortconv.conv", "shortconv.in_proj", "shortconv.out_proj"] } else { &["attn_q", "attn_k", "attn_v", "attn_output", "attn_q_norm", "attn_k_norm"] };
+            let ffn: &[&str] = if hp.layer_moe(l).is_some() { &["ffn_gate_inp", "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"] } else { &["ffn_gate", "ffn_up", "ffn_down"] };
+            for s in ["attn_norm", "ffn_norm"].iter().chain(mix).chain(ffn) {
+                names.push(format!("blk.{l}.{s}.weight"));
+            }
+            if hp.layer_moe(l).is_some() {
+                names.push(format!("blk.{l}.exp_probs_b.bias"));
             }
             continue;
         }
@@ -752,7 +793,7 @@ pub fn stage_tensors_with(has: impl Fn(&str) -> bool, hp: &LlamaHparams, layers:
         names.push("rope_freqs.weight".into());
     }
     if is_tail {
-        names.push("output_norm.weight".into());
+        names.push(hp.output_norm_name().into());
         // Some models tie lm_head to the embedding and omit output.weight.
         let lm_head = if has("output.weight") { "output.weight" } else { "token_embd.weight" };
         if !names.iter().any(|n| n == lm_head) {
@@ -861,7 +902,7 @@ impl LlamaStage {
                 let opt = |n: String| by_name.get(&n).copied();
                 let gate_up = opt(format!("blk.{l}.ffn_gate_up_exps.weight"));
                 let gemma4 = hp.arch == "gemma4";
-                let moe = hp.moe.map(|m| MoeW {
+                let moe = hp.layer_moe(l).map(|m| MoeW {
                     router: w("ffn_gate_inp"),
                     gate: if gate_up.is_some() { null_mut() } else { w("ffn_gate_exps") },
                     up: if gate_up.is_some() { null_mut() } else { w("ffn_up_exps") },
@@ -875,10 +916,11 @@ impl LlamaStage {
                     gate_b: b("ffn_gate_exps"),
                     up_b: b("ffn_up_exps"),
                     down_b: b("ffn_down_exps"),
+                    sel_bias: b("exp_probs_b"),
                 });
                 // Gemma 4's expert layers also run a dense block.
                 let dense = |s: &str| if moe.is_some() && !gemma4 { null_mut() } else { by_name.get(&format!("blk.{l}.{s}.weight")).copied().unwrap_or(null_mut()) };
-                if hp.is_recurrent(l) {
+                if hp.is_recurrent(l) && hp.ssm.is_some() {
                     stage.blocks.push(LayerW {
                         delta: Some(DeltaW {
                             qkvz: match by_name.get(&format!("blk.{l}.attn_qkv_gate.weight")) {
@@ -916,6 +958,7 @@ impl LlamaStage {
                         k_norm: None,
                         ple: None,
                         out_scale: None,
+                        short: None,
                         moe,
                     });
                     continue;
@@ -931,7 +974,7 @@ impl LlamaStage {
                     wq: by_name.get(&format!("blk.{l}.attn_q.weight")).copied().unwrap_or(null_mut()),
                     wk: by_name.get(&format!("blk.{l}.attn_k.weight")).copied().unwrap_or(null_mut()),
                     wv: by_name.get(&format!("blk.{l}.attn_v.weight")).copied().unwrap_or(null_mut()),
-                    wo: w("attn_output"),
+                    wo: opt(format!("blk.{l}.attn_output.weight")).unwrap_or(null_mut()),
                     ffn_norm: w(hp.ffn_norm_name()),
                     w_gate: dense("ffn_gate"),
                     w_up: dense("ffn_up"),
@@ -946,6 +989,7 @@ impl LlamaStage {
                         _ => None,
                     },
                     out_scale: opt(format!("blk.{l}.layer_output_scale.weight")),
+                    short: (hp.per_layer.short_conv > 0 && hp.is_recurrent(l)).then(|| [w("shortconv.in_proj"), w("shortconv.conv"), w("shortconv.out_proj")]),
                     moe,
                 });
             }
@@ -956,7 +1000,7 @@ impl LlamaStage {
                 .or_else(|| by_name.get(if long { "rope_factors_long.weight" } else { "rope_factors_short.weight" }))
                 .copied();
             if is_tail {
-                stage.out_norm = Some(get("output_norm.weight".into()));
+                stage.out_norm = Some(get(hp.output_norm_name().into()));
                 // Lazily: a tail-only stage has output.weight and never loads token_embd.
                 stage.output = Some(by_name.get("output.weight").copied().unwrap_or_else(|| get("token_embd.weight".into())));
             }
@@ -1019,7 +1063,7 @@ impl LlamaStage {
     /// Whether `rewind` can go back to any position. Not with recurrent (delta net) layers: their
     /// state holds every token so far, and only a restart from 0 is possible.
     pub fn can_rewind(&self) -> bool {
-        self.hp.ssm.is_none()
+        !self.hp.has_recurrent_state()
     }
 
     /// Free `request`'s KV cache. Unknown ids are ignored.
@@ -1079,6 +1123,13 @@ impl LlamaStage {
                             v.push(null_mut());
                             conv.push(sys::ggml_new_tensor_2d(ctx, sys::ggml_type::GGML_TYPE_F32, (s.conv_kernel - 1) as i64, s.conv_dim() as i64));
                             ssm.push(sys::ggml_new_tensor_4d(ctx, sys::ggml_type::GGML_TYPE_F32, s.state as i64, s.state as i64, s.value_heads as i64, 1));
+                        }
+                        // LFM2's short convolution keeps its last inputs.
+                        _ if b.short.is_some() => {
+                            k.push(null_mut());
+                            v.push(null_mut());
+                            conv.push(sys::ggml_new_tensor_2d(ctx, sys::ggml_type::GGML_TYPE_F32, (self.hp.per_layer.short_conv - 1) as i64, self.hp.n_embd as i64));
+                            ssm.push(null_mut());
                         }
                         // Gemma 4's last layers read an earlier layer's cache.
                         _ if !self.hp.has_own_kv(l) => {
@@ -1296,9 +1347,23 @@ impl LlamaStage {
                 let l = first + li as u32;
                 let (hd, nkv) = (hp.layer_head_dim(l) as i64, hp.layer_kv_heads(l) as i64);
                 let kq_scale = hp.scales.attention.unwrap_or(1.0 / (hd as f32).sqrt());
-                any_attention |= w.delta.is_none();
+                any_attention |= w.delta.is_none() && w.short.is_none();
                 let h = sys::ggml_mul(ctx, sys::ggml_rms_norm(ctx, x, hp.rms_eps), w.attn_norm);
-                if let (Some(d), Some(s)) = (&w.delta, hp.ssm) {
+                if let Some([inp, kernel, outp]) = w.short {
+                    // LFM2's short convolution: b, c, x = in_proj(h); y = c * conv(b * x) over the
+                    // last few tokens (the stored ones, then this batch's), projected back.
+                    let f = 4usize;
+                    let kc1 = (hp.per_layer.short_conv - 1) as i64;
+                    let bcx = sys::ggml_mul_mat(ctx, inp, h); // [3e, n]
+                    let part = |i: usize| sys::ggml_cont(ctx, sys::ggml_view_2d(ctx, bcx, e, n64, (*bcx).nb[1], i * e as usize * f));
+                    let bx = sys::ggml_mul(ctx, part(0), part(2));
+                    let conv_in = sys::ggml_concat(ctx, conv_st[li], sys::ggml_cont(ctx, sys::ggml_transpose(ctx, bx)), 0); // [kc1 + n, e]
+                    let keep = sys::ggml_view_2d(ctx, conv_in, kc1, e, (*conv_in).nb[1], n as usize * f);
+                    sys::ggml_build_forward_expand(gf, sys::ggml_cpy(ctx, keep, conv_st[li]));
+                    let conv = sys::ggml_ssm_conv(ctx, sys::ggml_reshape_3d(ctx, conv_in, kc1 + n64, e, 1), kernel); // [e, n, 1]
+                    let y = sys::ggml_mul(ctx, part(1), sys::ggml_reshape_2d(ctx, conv, e, n64));
+                    x = sys::ggml_add(ctx, x, sys::ggml_mul_mat(ctx, outp, y));
+                } else if let (Some(d), Some(s)) = (&w.delta, hp.ssm) {
                     // Gated delta net (Qwen3.5); see tools/ref_forward.py's delta_net.
                     let f = 4usize;
                     let (st, ng, nv, kc1) = (s.state as i64, s.key_heads as i64, s.value_heads as i64, (s.conv_kernel - 1) as i64);
@@ -1510,6 +1575,13 @@ impl LlamaStage {
                         let chosen = sys::ggml_argsort_top_k(ctx, logits, used as i32);
                         let w = sys::ggml_get_rows(ctx, sys::ggml_reshape_3d(ctx, logits, 1, ne, n64), chosen);
                         (chosen, sys::ggml_reshape_3d(ctx, sys::ggml_soft_max(ctx, sys::ggml_reshape_2d(ctx, w, used, n64)), 1, used, n64))
+                    } else if let Some(sb) = m.sel_bias {
+                        // LFM2 MoE: sigmoids; the top `used` by sigmoid + bias, weighted by their
+                        // sigmoids renormalized to sum to one.
+                        let probs = sys::ggml_sigmoid(ctx, logits);
+                        let chosen = sys::ggml_argsort_top_k(ctx, sys::ggml_add(ctx, probs, sb), used as i32);
+                        let w = sys::ggml_reshape_2d(ctx, sys::ggml_get_rows(ctx, sys::ggml_reshape_3d(ctx, probs, 1, ne, n64), chosen), used, n64);
+                        (chosen, sys::ggml_reshape_3d(ctx, sys::ggml_div(ctx, w, sys::ggml_sum_rows(ctx, w)), 1, used, n64))
                     } else {
                         // The router's probabilities, the top `used`, renormalized to sum to one.
                         let probs = sys::ggml_soft_max(ctx, logits);

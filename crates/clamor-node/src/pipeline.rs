@@ -262,7 +262,7 @@ pub struct PipelineRequest {
 
 /// Whether a model can go back to an earlier position (a KV cache can; a recurrent state cannot).
 pub fn can_rewind(hp: &LlamaHparams) -> bool {
-    hp.ssm.is_none()
+    !hp.has_recurrent_state()
 }
 
 /// A draft model for `target` (speculative decoding): a model file in `dir` with exactly its

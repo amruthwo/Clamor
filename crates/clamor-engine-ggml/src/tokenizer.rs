@@ -62,7 +62,8 @@ fn pre_rules(pre: &str) -> Option<(&'static [&'static str], bool)> {
         // Digits split one by one, then GPT-2's rules.
         "smollm" | "starcoder" => (&[r"\p{N}", GPT2], false),
         // Llama 3 also takes a whole word straight from the vocabulary when it is there.
-        "llama-bpe" | "llama3" => (&[LLAMA3], true),
+        // LFM2: Llama 3's rules (llama.cpp's "lfm2").
+        "llama-bpe" | "llama3" | "lfm2" => (&[LLAMA3], true),
         // DeepSeek's R1 distills of Qwen2.5 name their own, but use exactly Qwen2's rules
         // (checked against their tokenizer.json; tests/tokenizer_ref.rs).
         // Tencent's Hunyuan (Hy-MT2): Qwen2's rules too (llama.cpp's "hunyuan").

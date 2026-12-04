@@ -19,9 +19,10 @@ p.add_argument("out")
 p.add_argument("--layers", type=int, default=4)
 p.add_argument("--seed", type=int, default=0)
 p.add_argument("--tied", action="store_true", help="omit output.weight (lm_head tied to token_embd)")
-p.add_argument("--arch", choices=["llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "smollm3", "granite", "phi3", "gpt-oss", "gemma3"], default="llama",
+p.add_argument("--arch", choices=["llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "smollm3", "granite", "phi3", "gpt-oss", "gemma3", "gemma4", "hunyuan-dense", "lfm2", "lfm2moe"], default="llama",
                help="qwen2: q/k/v biases and NEOX RoPE (as Qwen2/2.5); qwen3: per-head RMS norm on q and k, "
                     "NEOX RoPE, and a head size that is not embedding / heads (as Qwen3)")
+p.add_argument("--moe", action="store_true", help="gemma4: the 26B-A4B's shape (experts beside the dense block, fused gate/up, head counts per layer, full layers without v) instead of E2B's (per-layer embeddings, shared KV caches)")
 p.add_argument("--separate", action="store_true", help="qwen35: write attn_qkv + attn_gate and ssm_beta + ssm_alpha (as the 4B and larger files) instead of the fused attn_qkv_gate and ssm_beta_alpha")
 p.add_argument("--rope-freqs", action="store_true", help="add a rope_freqs.weight tensor (Llama 3 RoPE scaling)")
 p.add_argument("--ctx", type=int, default=64, help="context_length to declare (the weights do not depend on it)")
@@ -35,7 +36,7 @@ E, H, HKV, FF, V, CTX = 64, 4, 2, 128, 128, a.ctx
 if a.bytes_vocab:
     V = 259
 HD = E // H
-if a.arch in ("qwen3", "qwen3moe", "gemma3"):
+if a.arch in ("qwen3", "qwen3moe", "gemma3", "hunyuan-dense"):
     HD = 24  # q is H * HD = 96 wide while the embedding is 64: the head size is stated, not derived
 # qwen35: attention heads of 32 with 8 rotated dims; delta nets with 2 key heads and 4 value heads of
 # 16 (each key head serves value heads h with h % 2 == its index), convolution over 4 tokens.
@@ -57,6 +58,182 @@ def w(*shape, scale=None):
     scale = scale or (1.0 / np.sqrt(shape[-1]))
     return (rng.standard_normal(shape) * scale).astype(np.float32)
 
+def add_bytes_vocab(wr):
+    """A byte-level BPE tokenizer: GPT-2's byte alphabet, in byte order, then the ChatML control
+    tokens (vocab 259), no merges."""
+    printable = list(range(ord("!"), ord("~") + 1)) + list(range(0xA1, 0xAD)) + list(range(0xAE, 0x100))
+    enc, n = {}, 0
+    for b in range(256):
+        if b in printable:
+            enc[b] = chr(b)
+        else:
+            n += 1
+            enc[b] = chr(255 + n)
+    tokens = [enc[b] for b in range(256)] + ["<|endoftext|>", "<|im_start|>", "<|im_end|>"]
+    wr.add_tokenizer_model("gpt2")
+    wr.add_tokenizer_pre("gpt2")
+    wr.add_token_list(tokens)
+    wr.add_token_types([1] * 256 + [3, 3, 3])
+    wr.add_token_merges([])
+    wr.add_bos_token_id(256)
+    wr.add_eos_token_id(258)
+
+def gemma4(a):
+    """Gemma 4. Layers slide in a pattern (here 2 of every 3, window 3) with heads of 16, all
+    rotated with base 10000; full layers have heads of 32 with base 1e6 and frequency factors
+    (half the pairs barely turn: Gemma 4's "proportional" RoPE). q, k and v are RMS-normed per
+    head (v without a weight), scores are not scaled, every block's output is normed before it is
+    added, and each layer's output is scaled. Default (E2B/E4B): the last 2 layers read the caches
+    of the last earlier layer of their kind; a per-layer embedding (8 wide) is added to every
+    layer; widths differ per layer. --moe (26B-A4B): 8 experts (2 used) beside the dense block,
+    KV heads per layer, and full layers without v (v is k's projection)."""
+    L, E, H, V, PD, HS, HF = a.layers, 64, 4, 259 if a.bytes_vocab else 128, 8, 16, 32
+    sliding = [i % 3 < 2 for i in range(L)]
+    kvh = [2 if s else 1 for s in sliding] if a.moe else [2] * L
+    ff = [96] * L if a.moe else [128 if i < L // 2 else 192 for i in range(L)]
+    wr = gguf.GGUFWriter(a.out, "gemma4")
+    wr.add_name("clamor-tiny-gemma4")
+    P = "gemma4."
+    wr.add_context_length(a.ctx)
+    wr.add_embedding_length(E)
+    wr.add_block_count(L)
+    wr.add_array(P + "feed_forward_length", ff)
+    wr.add_head_count(H)
+    wr.add_array(P + "attention.head_count_kv", kvh)
+    wr.add_layer_norm_rms_eps(1e-6)
+    wr.add_rope_freq_base(1e6)
+    wr.add_float32(P + "rope.freq_base_swa", 10000.0)
+    wr.add_key_length(HF)
+    wr.add_value_length(HF)
+    wr.add_uint32(P + "attention.key_length_swa", HS)
+    wr.add_uint32(P + "attention.value_length_swa", HS)
+    wr.add_rope_dimension_count(HF)
+    wr.add_uint32(P + "rope.dimension_count_swa", HS)
+    wr.add_uint32(P + "attention.sliding_window", 3)
+    wr.add_array(P + "attention.sliding_window_pattern", sliding)
+    wr.add_float32(P + "final_logit_softcapping", 30.0)
+    wr.add_uint32(P + "attention.shared_kv_layers", 0 if a.moe else 2)
+    wr.add_uint32(P + "embedding_length_per_layer_input", 0 if a.moe else PD)
+    if a.moe:
+        wr.add_uint32(P + "expert_count", 8)
+        wr.add_uint32(P + "expert_used_count", 2)
+        wr.add_uint32(P + "expert_feed_forward_length", 32)
+    wr.add_vocab_size(V)
+    if a.bytes_vocab:
+        add_bytes_vocab(wr)
+    norm = lambda n: (1 + 0.1 * rng.standard_normal(n)).astype(np.float32)
+    wr.add_tensor("token_embd.weight", w(V, E, scale=0.5))
+    if not a.moe:
+        wr.add_tensor("per_layer_token_embd.weight", w(V, PD * L, scale=0.5))
+        wr.add_tensor("per_layer_model_proj.weight", w(PD * L, E))
+        wr.add_tensor("per_layer_proj_norm.weight", norm(PD))
+    shared_from = L if a.moe else L - 2
+    for i in range(L):
+        hd = HS if sliding[i] else HF
+        b = f"blk.{i}."
+        wr.add_tensor(b + "attn_norm.weight", norm(E))
+        wr.add_tensor(b + "attn_q.weight", w(H * hd, E))
+        wr.add_tensor(b + "attn_q_norm.weight", norm(hd))
+        if i < shared_from:
+            wr.add_tensor(b + "attn_k.weight", w(kvh[i] * hd, E))
+            wr.add_tensor(b + "attn_k_norm.weight", norm(hd))
+            if not (a.moe and not sliding[i]):
+                wr.add_tensor(b + "attn_v.weight", w(kvh[i] * hd, E))
+        wr.add_tensor(b + "attn_output.weight", w(E, H * hd))
+        wr.add_tensor(b + "post_attention_norm.weight", norm(E))
+        wr.add_tensor(b + "ffn_norm.weight", norm(E))
+        wr.add_tensor(b + "ffn_gate.weight", w(ff[i], E))
+        wr.add_tensor(b + "ffn_up.weight", w(ff[i], E))
+        wr.add_tensor(b + "ffn_down.weight", w(E, ff[i]))
+        wr.add_tensor(b + "post_ffw_norm.weight", norm(E))
+        wr.add_tensor(b + "layer_output_scale.weight", np.array([0.6 + 0.1 * i], dtype=np.float32))
+        if a.moe:
+            wr.add_tensor(b + "ffn_gate_inp.weight", w(8, E, scale=1.0))
+            wr.add_tensor(b + "ffn_gate_inp.scale", norm(E))
+            wr.add_tensor(b + "ffn_gate_up_exps.weight", w(8, 64, E))
+            wr.add_tensor(b + "ffn_down_exps.weight", w(8, E, 32))
+            wr.add_tensor(b + "ffn_down_exps.scale", norm(8))
+            for n in ("pre_ffw_norm_2", "post_ffw_norm_1", "post_ffw_norm_2"):
+                wr.add_tensor(b + n + ".weight", norm(E))
+        else:
+            wr.add_tensor(b + "inp_gate.weight", w(PD, E))
+            wr.add_tensor(b + "proj.weight", w(E, PD))
+            wr.add_tensor(b + "post_norm.weight", norm(E))
+    # Full layers' frequency factors: the low half of the pairs turn very slowly.
+    wr.add_tensor("rope_freqs.weight", np.array([1.0] * (HF // 4) + [1e4] * (HF // 4), dtype=np.float32))
+    wr.add_tensor("output_norm.weight", norm(E))
+    wr.write_header_to_file()
+    wr.write_kv_data_to_file()
+    wr.write_tensors_to_file()
+    wr.close()
+    print(f"wrote {a.out}")
+
+def lfm2(a):
+    """LFM2 (LiquidAI): short convolutions where a layer has no KV heads, attention (q/k norms,
+    NEOX RoPE) elsewhere; lfm2moe: dense blocks first, then experts chosen by sigmoid + bias.
+    Final norm named token_embd_norm; lm_head tied, as the real files."""
+    wr = gguf.GGUFWriter(a.out, a.arch)
+    hd = E // H
+    kv = [0, 0, HKV, 0, HKV, 0][: a.layers] + [0] * max(0, a.layers - 6)
+    ones = lambda n: (1 + 0.1 * rng.standard_normal(n)).astype(np.float32)
+    wr.add_name("clamor-tiny-lfm2")
+    wr.add_context_length(CTX)
+    wr.add_embedding_length(E)
+    wr.add_block_count(a.layers)
+    wr.add_feed_forward_length(FF)
+    wr.add_head_count(H)
+    wr.add_head_count_kv(kv)
+    wr.add_layer_norm_rms_eps(1e-5)
+    wr.add_rope_freq_base(10000.0)
+    wr.add_uint32(f"{a.arch}.shortconv.l_cache", 3)
+    moe = a.arch == "lfm2moe"
+    if moe:
+        wr.add_uint32("lfm2moe.expert_count", NEXP)
+        wr.add_uint32("lfm2moe.expert_used_count", NUSED)
+        wr.add_uint32("lfm2moe.expert_feed_forward_length", FFE)
+        wr.add_uint32("lfm2moe.leading_dense_block_count", 2)
+        wr.add_uint32("lfm2moe.expert_gating_func", 2)
+    wr.add_vocab_size(V)
+    if a.bytes_vocab:
+        add_bytes_vocab(wr)
+    wr.add_tensor("token_embd.weight", w(V, E, scale=0.5))
+    for i in range(a.layers):
+        wr.add_tensor(f"blk.{i}.attn_norm.weight", ones(E))
+        if kv[i] == 0:
+            wr.add_tensor(f"blk.{i}.shortconv.in_proj.weight", w(3 * E, E))
+            wr.add_tensor(f"blk.{i}.shortconv.conv.weight", w(E, 3, scale=0.8))
+            wr.add_tensor(f"blk.{i}.shortconv.out_proj.weight", w(E, E))
+        else:
+            wr.add_tensor(f"blk.{i}.attn_q.weight", w(H * hd, E))
+            wr.add_tensor(f"blk.{i}.attn_k.weight", w(kv[i] * hd, E))
+            wr.add_tensor(f"blk.{i}.attn_v.weight", w(kv[i] * hd, E))
+            wr.add_tensor(f"blk.{i}.attn_output.weight", w(E, H * hd))
+            wr.add_tensor(f"blk.{i}.attn_q_norm.weight", (1 + 0.2 * rng.standard_normal(hd)).astype(np.float32))
+            wr.add_tensor(f"blk.{i}.attn_k_norm.weight", (1 + 0.2 * rng.standard_normal(hd)).astype(np.float32))
+        wr.add_tensor(f"blk.{i}.ffn_norm.weight", ones(E))
+        if moe and i >= 2:
+            wr.add_tensor(f"blk.{i}.ffn_gate_inp.weight", w(NEXP, E, scale=1.0))
+            wr.add_tensor(f"blk.{i}.exp_probs_b.bias", (0.5 * rng.standard_normal(NEXP)).astype(np.float32))
+            wr.add_tensor(f"blk.{i}.ffn_gate_exps.weight", w(NEXP, FFE, E))
+            wr.add_tensor(f"blk.{i}.ffn_up_exps.weight", w(NEXP, FFE, E))
+            wr.add_tensor(f"blk.{i}.ffn_down_exps.weight", w(NEXP, E, FFE))
+        else:
+            wr.add_tensor(f"blk.{i}.ffn_gate.weight", w(FF, E))
+            wr.add_tensor(f"blk.{i}.ffn_up.weight", w(FF, E))
+            wr.add_tensor(f"blk.{i}.ffn_down.weight", w(E, FF))
+    wr.add_tensor("token_embd_norm.weight", ones(E))
+    wr.write_header_to_file()
+    wr.write_kv_data_to_file()
+    wr.write_tensors_to_file()
+    wr.close()
+    print(f"wrote {a.out}")
+
+if a.arch in ("lfm2", "lfm2moe"):
+    lfm2(a)
+    raise SystemExit
+if a.arch == "gemma4":
+    gemma4(a)
+    raise SystemExit
 wr = gguf.GGUFWriter(a.out, a.arch)
 if a.alignment:
     wr.add_custom_alignment(a.alignment)
@@ -102,6 +279,9 @@ if a.arch == "phi3":
     # LongRoPE: short factors up to 4096 tokens (the tests stay below), long ones beyond.
     wr.add_float32("phi3.rope.scaling.attn_factor", 1.19)
     wr.add_uint32("phi3.rope.scaling.original_context_length", 4096)
+if a.arch == "hunyuan-dense":
+    # Hunyuan's NTK "alpha" (the base becomes 10000 * 3^(24/22)).
+    wr.add_float32("hunyuan-dense.rope.scaling.alpha", 3.0)
 if a.arch == "granite":
     # Granite's multipliers, at values that change the result (the real 4.2-8B: attention 1/128, others 1).
     wr.add_float32("granite.attention.scale", 0.05)
@@ -115,7 +295,7 @@ if a.arch in ("qwen3moe", "qwen35moe", "gpt-oss"):
 if a.arch == "qwen35moe":
     # Qwen3.6-35B-A3B also has a shared expert every token runs, scaled by sigmoid(its gate).
     wr.add_uint32("qwen35moe.expert_shared_feed_forward_length", FFE)
-if a.arch in ("qwen3", "qwen3moe", "gemma3"):
+if a.arch in ("qwen3", "qwen3moe", "gemma3", "hunyuan-dense"):
     wr.add_key_length(HD)
     wr.add_value_length(HD)
 wr.add_rope_freq_base(1e6 if a.arch == "gemma3" else 10000.0)
@@ -129,23 +309,7 @@ if a.arch == "gemma3":
 if a.arch != "qwen35moe":  # the real Qwen3.6 files leave it out too
     wr.add_vocab_size(V)
 if a.bytes_vocab:
-    # GPT-2's byte alphabet, in byte order, then the ChatML control tokens.
-    printable = list(range(ord("!"), ord("~") + 1)) + list(range(0xA1, 0xAD)) + list(range(0xAE, 0x100))
-    enc, n = {}, 0
-    for b in range(256):
-        if b in printable:
-            enc[b] = chr(b)
-        else:
-            n += 1
-            enc[b] = chr(255 + n)
-    tokens = [enc[b] for b in range(256)] + ["<|endoftext|>", "<|im_start|>", "<|im_end|>"]
-    wr.add_tokenizer_model("gpt2")
-    wr.add_tokenizer_pre("gpt2")
-    wr.add_token_list(tokens)
-    wr.add_token_types([1] * 256 + [3, 3, 3])
-    wr.add_token_merges([])
-    wr.add_bos_token_id(256)
-    wr.add_eos_token_id(258)
+    add_bytes_vocab(wr)
 
 wr.add_tensor("token_embd.weight", w(V, E, scale=0.5))
 def qwen35_block(i, attention):
@@ -220,7 +384,7 @@ for i in range(0 if Q35 or a.arch == "phi3" else a.layers):
     if a.arch in ("qwen2", "gpt-oss"):
         for nm, rows in (("attn_q", H * HD), ("attn_k", HKV * HD), ("attn_v", HKV * HD)):
             wr.add_tensor(f"blk.{i}.{nm}.bias", (0.5 * rng.standard_normal(rows)).astype(np.float32))
-    if a.arch in ("qwen3", "qwen3moe", "gemma3"):
+    if a.arch in ("qwen3", "qwen3moe", "gemma3", "hunyuan-dense"):
         wr.add_tensor(f"blk.{i}.attn_q_norm.weight", (1 + 0.2 * rng.standard_normal(HD)).astype(np.float32))
         wr.add_tensor(f"blk.{i}.attn_k_norm.weight", (1 + 0.2 * rng.standard_normal(HD)).astype(np.float32))
     wr.add_tensor(f"blk.{i}.attn_output.weight", w(E, H * HD))

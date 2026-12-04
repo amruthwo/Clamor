@@ -44,6 +44,18 @@ MODELS = [
     "unsloth/gpt-oss-20b-GGUF",
     "ggml-org/gemma-3-1b-it-GGUF",
     "ggml-org/gemma-3-4b-it-GGUF",
+    "Qwen/Qwen3-VL-4B-Instruct-GGUF",
+    "unsloth/Qwen3-VL-30B-A3B-Instruct-GGUF",
+    "ggml-org/gemma-4-E2B-it-GGUF",
+    "ggml-org/gemma-4-E4B-it-GGUF",
+    "ggml-org/gemma-4-26B-A4B-it-GGUF",
+    "ggml-org/gemma-4-31B-it-GGUF",
+    "tencent/Hy-MT2-7B-GGUF",
+    "bartowski/tencent_Hunyuan-7B-Instruct-GGUF",
+    "bartowski/tencent_Hunyuan-1.8B-Instruct-GGUF",
+    "LiquidAI/LFM2.5-1.2B-Instruct-GGUF",
+    "LiquidAI/LFM2.5-8B-A1B-GGUF",
+    "LiquidAI/LFM2.5-24B-A2B-GGUF",
 ]
 
 HELPERS = ("mmproj", "mtp-", "dflash", "dspark", "imatrix", "draft")

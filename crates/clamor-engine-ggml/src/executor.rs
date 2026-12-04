@@ -110,7 +110,7 @@ impl GgmlExecutor {
                         let ends = match t.as_str() {
                             "<|end|>" => !harmony,
                             "<|call|>" => harmony,
-                            "<|eom_id|>" | "<|eot_id|>" | "<|im_end|>" | "<end_of_turn>" | "<|endoftext|>" | "<|end_of_text|>" => true,
+                            "<|eom_id|>" | "<|eot_id|>" | "<|im_end|>" | "<end_of_turn>" | "<|endoftext|>" | "<|end_of_text|>" | "<turn|>" => true,
                             _ => false,
                         };
                         if ends && !ids.contains(&(i as u32)) {
@@ -167,9 +167,9 @@ impl GgmlExecutor {
             DType::I8 => codec::dequantize_i8(&a.data, a.scale),
             DType::None => bail!("activations without a dtype"),
         };
-        let want = a.n_tokens as usize * self.stage.hparams().n_embd as usize;
+        let want = a.n_tokens as usize * self.stage.hparams().hidden_width() as usize;
         if h.len() != want {
-            bail!("activation frame has {} values, expected {} ({} tokens x {} embd)", h.len(), want, a.n_tokens, self.stage.hparams().n_embd);
+            bail!("activation frame has {} values, expected {} ({} tokens x {} wide)", h.len(), want, a.n_tokens, self.stage.hparams().hidden_width());
         }
         Ok(h)
     }
@@ -299,7 +299,7 @@ impl StageExecutor for GgmlExecutor {
         self.update_live();
         match res.map_err(|e| anyhow!(e))? {
             LlamaOutput::Hidden(h) => {
-                let n = (h.len() / self.stage.hparams().n_embd as usize) as u32;
+                let n = (h.len() / self.stage.hparams().hidden_width() as usize) as u32;
                 Ok(StageOutput::Acts(self.encode(&h, n)))
             }
             LlamaOutput::Logits(l) => {

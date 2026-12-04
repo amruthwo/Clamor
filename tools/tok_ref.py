@@ -46,6 +46,8 @@ for text in corpus:
     special = tk.encode(text, add_special_tokens=False).ids
     tk.encode_special_tokens = True
     plain = tk.encode(text, add_special_tokens=False).ids
-    cases.append({"text": text, "special": special, "plain": plain})
+    # Hugging Face's own decoding of the plain ids: what a round trip can give back at best (a
+    # vocabulary without a token for a character drops it: Hunyuan's has no "\r").
+    cases.append({"text": text, "special": special, "plain": plain, "decoded": tk.decode(plain, skip_special_tokens=False)})
 json.dump({"tokens": tokens, "merges": merges, "types": types, "cases": cases}, open(out_path, "w", encoding="utf-8"))
 print(f"{src}: {n} tokens, {len(merges)} merges, {len(cases)} cases")

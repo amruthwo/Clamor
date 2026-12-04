@@ -53,6 +53,9 @@ const FAMILIES: &[Family] = &[
     Family { repo: "Qwen/Qwen2.5-0.5B-Instruct", pre: "qwen2", tekken: None, strips_around_specials: false },
     Family { repo: "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B", pre: "deepseek-r1-qwen", tekken: None, strips_around_specials: false },
     Family { repo: "Qwen/Qwen3-0.6B", pre: "qwen2", tekken: None, strips_around_specials: false },
+    Family { repo: "tencent/Hy-MT2-7B", pre: "hunyuan", tekken: None, strips_around_specials: false },
+    Family { repo: "tencent/Hunyuan-1.8B-Instruct", pre: "hunyuan-dense", tekken: None, strips_around_specials: false },
+    Family { repo: "LiquidAI/LFM2.5-1.2B-Instruct", pre: "lfm2", tekken: None, strips_around_specials: false },
     Family { repo: "Qwen/Qwen3.5-0.8B", pre: "qwen35", tekken: None, strips_around_specials: false },
     Family { repo: "unsloth/Llama-3.2-1B-Instruct", pre: "llama-bpe", tekken: None, strips_around_specials: false },
     Family { repo: "openai-community/gpt2", pre: "gpt2", tekken: None, strips_around_specials: false },
@@ -129,11 +132,12 @@ fn matches_hugging_face_on_every_supported_family() {
                 }
             }
             // Round trip: decoding the plain ids gives the text back exactly (composed to NFC for
-            // the families whose tokenizer does that first, as Hugging Face's does).
+            // the families whose tokenizer does that first, as Hugging Face's does), or exactly
+            // what Hugging Face's own round trip gives (Hunyuan's vocabulary has no "\r").
             let back = tok.decode(&tok.encode(text, false), false);
             let nfc = matches!(f.pre, "qwen2" | "deepseek-r1-qwen" | "qwen35");
             let expect: String = if nfc { unicode_normalization::UnicodeNormalization::nfc(text).collect() } else { text.to_string() };
-            if back != expect {
+            if back != expect && case["decoded"].as_str() != Some(back.as_str()) {
                 failures.push(format!("  [roundtrip] {text:?} -> {back:?}"));
             }
         }

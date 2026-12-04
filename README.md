@@ -107,9 +107,8 @@ Tried by hand: Linux on an Apple M1 (Fedora Asahi, including GPU inference with 
 Ultra. The macOS and Windows apps are built by CI but not yet tried on real machines. CUDA builds are
 compile-checked only.
 
-**Coming next:** tool calling (for coding agents) with an
-optional online mode and MCP, model handover when a device leaves, using your swarm away from home, and more model
-families (Gemma 3, vision and embedding models).
+**Coming next:** tool calling for gpt-oss and Gemma 4, pictures (vision), finding models on Hugging Face from inside
+Clamor, using your swarm away from home, and Clamor improving itself ("Molt").
 
 ## Try it
 

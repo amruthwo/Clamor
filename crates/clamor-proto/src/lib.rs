@@ -90,6 +90,10 @@ pub struct StageTime {
     pub epoch: u32,
     pub stage_index: u32,
     pub ms: f32,
+    /// The largest |value| it has sent to the next stage (0.9.10 and later; f16 carries up to
+    /// 65504 without scaling).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_max: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

@@ -624,6 +624,8 @@ async fn swarm_map(State(shared): State<Shared>) -> Json<Value> {
                 "stages": p.stages.iter().enumerate().map(|(i, s)| json!({
                     "node": s.node,
                     "ms": if i == 0 { p.local_stats.as_ref().and_then(|st| st.decode_ms()) } else { s.ms },
+                    // How close the model comes to f16's limit between devices (0.9.9 scales past it).
+                    "sent_max": if i == 0 { p.local_stats.as_ref().and_then(|st| st.sent_max()).map(|v| v.min(f32::MAX)) } else { s.sent_max },
                 })).collect::<Vec<_>>(),
             }),
             // Devices running a whole copy of it (they answer requests too).
@@ -988,7 +990,7 @@ pub(crate) fn ready_pipeline_for(shared: &Shared, want: Option<&str>) -> Result<
 
 async fn generate(State(shared): State<Shared>, Json(g): Json<GenerateRequest>) -> ApiResult {
     let (head, epoch, _, _) = ready_pipeline(&shared)?;
-    let r = crate::generate::run(head, g.tokens, g.max_new.unwrap_or(64).min(1 << 16)).await;
+    let r = crate::generate::run(head, g.tokens, g.max_new.unwrap_or(64).min(1 << 16), None).await;
     Ok(Json(json!({ "tokens": r.tokens, "done": r.done, "error": r.error, "epoch": epoch, "ms": r.ms, "first_token_ms": r.first_token_ms, "decode_tok_s": r.decode_tok_s })))
 }
 
@@ -1011,7 +1013,7 @@ async fn chat(State(shared): State<Shared>, Json(c): Json<ChatRequest>) -> ApiRe
     if room == 0 {
         return Err((StatusCode::BAD_REQUEST, format!("the conversation is {} tokens; the context holds {n_ctx}", prompt.len())));
     }
-    let r = crate::generate::run(head, prompt.clone(), c.max_new.unwrap_or(512).min(room)).await;
+    let r = crate::generate::run(head, prompt.clone(), c.max_new.unwrap_or(512).min(room), Some(tok.clone())).await;
     let text = tok.decode(&r.tokens, true);
     Ok(Json(json!({
         "message": { "role": "assistant", "content": text },

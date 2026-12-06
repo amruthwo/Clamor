@@ -29,22 +29,39 @@ pub struct Run {
     pub decode_tok_s: Option<f64>,
 }
 
+/// Invisible (control) tokens in a row after which a reply is stopped as broken. Real replies
+/// write a few at most (a tool call's markers, the end of a turn); a model whose numbers broke
+/// down wrote `<pad>` until the context filled (Gemma 3 split in 0.9.8): a chat that looked frozen.
+pub const INVISIBLE_RUN: usize = 32;
+
+/// How many invisible tokens in a row the reply ends with after `id`.
+fn next_invisible_run(tok: Option<&Tokenizer>, run: usize, id: u32) -> usize {
+    if tok.is_some_and(|t| t.is_control(id)) {
+        run + 1
+    } else {
+        0
+    }
+}
+
 /// Submit a prompt to the head and collect the reply.
-pub async fn run(head: HeadHandle, prompt: Vec<u32>, max_new: u32) -> Run {
-    run_with(head, prompt, max_new, None, None, |_| {}).await
+pub async fn run(head: HeadHandle, prompt: Vec<u32>, max_new: u32, tok: Option<Arc<Tokenizer>>) -> Run {
+    run_with(head, prompt, max_new, None, None, tok, |_| {}).await
 }
 
 /// `run`, calling `on_token` with the tokens so far after each one, and stopping early (the
 /// head cancels the request; what was written is kept) when `stop` is notified.
 /// `sampling`: this request's own settings (only for pipelines whose devices all take them:
-/// `Pipeline::request_settings`); None uses the pipeline's.
-pub async fn run_with(head: HeadHandle, prompt: Vec<u32>, max_new: u32, stop: Option<Arc<tokio::sync::Notify>>, sampling: Option<clamor_engine_ggml::Sampling>, mut on_token: impl FnMut(&[u32])) -> Run {
+/// `Pipeline::request_settings`); None uses the pipeline's. `tok`: the model's tokenizer, to stop
+/// a reply that writes `INVISIBLE_RUN` invisible tokens in a row (None: token-id requests).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_with(head: HeadHandle, prompt: Vec<u32>, max_new: u32, stop: Option<Arc<tokio::sync::Notify>>, sampling: Option<clamor_engine_ggml::Sampling>, tok: Option<Arc<Tokenizer>>, mut on_token: impl FnMut(&[u32])) -> Run {
     let t0 = Instant::now();
     let (req, mut rx) = head.submit_with(prompt, max_new, sampling.map(|s| s.to_params()));
     let mut guard = CancelOnDrop { head: head.clone(), req, done: false };
     let mut tokens = Vec::new();
     let mut first_ms = None;
     let mut stopping = false;
+    let mut invisible = 0usize;
     let reason = loop {
         let stop_now = async {
             match (&stop, stopping) {
@@ -64,6 +81,12 @@ pub async fn run_with(head: HeadHandle, prompt: Vec<u32>, max_new: u32, stop: Op
                     first_ms.get_or_insert(t0.elapsed().as_millis() as u64);
                     tokens.push(id);
                     on_token(&tokens);
+                    invisible = next_invisible_run(tok.as_deref(), invisible, id);
+                    if invisible >= INVISIBLE_RUN {
+                        head.cancel(req);
+                        tokens.truncate(tokens.len() - invisible);
+                        break DoneReason::Failed(format!("the model wrote {INVISIBLE_RUN} invisible tokens in a row and was stopped (its numbers may have broken down)"));
+                    }
                 }
                 Ok(Some(Event::Done(r))) => break r,
             }
@@ -209,7 +232,7 @@ pub fn spawn_reply(
         let (tx2, tok2, conv2) = (tx.clone(), tok.clone(), conv.clone());
         // All the room the context has left: a fixed cap (it was 1024) stopped thinking models
         // before they had finished thinking, so they never answered.
-        let r = run_with(head, prompt, room, Some(stop), sampling, move |tokens| {
+        let r = run_with(head, prompt, room, Some(stop), sampling, Some(tok.clone()), move |tokens| {
             let text = crate::chats::tidy_reply(&conv2, &with_opening(opened, tok2.decode_reply(tokens)));
             tx2.send_replace(Progress { text, tokens: tokens.len() as u32, ..Default::default() });
         })
@@ -314,7 +337,7 @@ pub fn spawn_reply_online(
             let (tx2, tok2, conv2, srcs) = (tx.clone(), tok.clone(), conv.clone(), sources.clone());
             let prompt_again = prompt.clone();
             let (tx3, tok3, conv3, srcs3) = (tx.clone(), tok.clone(), conv.clone(), sources.clone());
-            let mut r = run_with(head.clone(), prompt, room, Some(stop.clone()), sampling, move |tokens| {
+            let mut r = run_with(head.clone(), prompt, room, Some(stop.clone()), sampling, Some(tok.clone()), move |tokens| {
                 let text = with_opening(opened, tok2.decode_reply(tokens));
                 // A tool call is never shown as text.
                 let visible = &text[..tool_parse::text_len_before_calls(&text)];
@@ -334,7 +357,7 @@ pub fn spawn_reply_online(
                 if room > 16 {
                     let before = format!("{text}{close}");
                     let b2 = before.clone();
-                    let more = run_with(head.clone(), again, room, Some(stop.clone()), sampling, move |tokens| {
+                    let more = run_with(head.clone(), again, room, Some(stop.clone()), sampling, Some(tok.clone()), move |tokens| {
                         let t = format!("{b2}{}", tok3.decode_reply(tokens));
                         let visible = &t[..tool_parse::text_len_before_calls(&t)];
                         tx3.send_replace(Progress { text: crate::chats::tidy_reply(&conv3, visible), tokens: tokens.len() as u32, sources: srcs3.clone(), ..Default::default() });
@@ -571,6 +594,23 @@ mod tool_tests {
         // fix the prompt began with the reply "a1".
         let p = fit_prompt(&tok, msgs, &ChatOptions::default(), 2 * 40).expect("fits");
         assert_eq!(tok.decode(&p, false), "<user>q2<assistant>a2<user>q3");
+    }
+
+    /// Gemma 3 split in 0.9.8 wrote `<pad>` (a control token) until the context filled.
+    #[test]
+    fn runs_of_invisible_tokens_are_counted() {
+        let mut words: Vec<String> = (0u8..=255).map(|b| if b.is_ascii_graphic() { (b as char).to_string() } else { format!("<0x{b:02X}>") }).collect();
+        words.push("<pad>".into());
+        let mut types = vec![1; 256];
+        types.push(3); // control
+        let tok = Tokenizer::from_parts(words, &[], types, "gpt2").unwrap();
+        let mut run = 0;
+        for _ in 0..INVISIBLE_RUN {
+            run = next_invisible_run(Some(&tok), run, 256);
+        }
+        assert_eq!(run, INVISIBLE_RUN);
+        assert_eq!(next_invisible_run(Some(&tok), run, b'a' as u32), 0, "a visible word ends the run");
+        assert_eq!(next_invisible_run(None, 5, 256), 0, "token-id requests are not checked");
     }
 
     #[test]

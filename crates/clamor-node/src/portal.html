@@ -859,6 +859,10 @@ function renderMap() {
   const head = m ? `<div class="row" style="gap:8px"><b>${esc(modelName(m.name))}</b><span class="muted body-s">${plural(m.n_layer, 'layer')}${m.stages.filter(s => s.layers[1] > s.layers[0]).length > 1 ? ', split across ' + plural(m.stages.filter(s => s.layers[1] > s.layers[0]).length, 'device') : ''}${copies.length ? ' · ' + plural(copies.length, 'copy', 'copies') + ' on ' + copies.map(c => dn(c.node)).join(', ') : ''}</span></div>
     <div class="layerbar" title="Which device runs which layers">${m.stages.filter(s => s.layers[1] > s.layers[0]).map(s => `<i title="${esc(dn(s.node))}: layers ${s.layers[0]}–${s.layers[1] - 1}" style="flex:${s.layers[1] - s.layers[0]};background:${colorOf(s.node)}"></i>`).join('')}</div>`
     : `<p class="muted body-s" style="margin:0 0 12px">No model is running. Each device's files are below.</p>`;
+  // The biggest number one device has passed to the next: f16 carries up to 65,504; past that
+  // Clamor scales the frame down (0.9.9). Seeing it helps when a model misbehaves only when split.
+  const sentMax = Math.max(0, ...((m?.timing?.stages || []).map(s => s.sent_max || 0)));
+  const sentLine = sentMax > 0 ? `<div class="body-s muted" style="margin-top:6px" title="Numbers passed between devices are sent in 16-bit form, which holds up to 65,504">Biggest number passed between devices: ${sentMax >= 3e38 ? 'not a number (something broke)' : Math.round(sentMax).toLocaleString()}${sentMax > 65504 && sentMax < 3e38 ? ' (over the 16-bit limit, so it is sent scaled down)' : ''}</div>` : '';
   // Where the time goes: each device's part of a word, the network the rest.
   const tm = m?.timing, parts = (tm?.stages || []).filter(s => s.ms != null && s.ms >= 0.5);
   const timing = tm && tm.round_ms && parts.length ? (() => {
@@ -866,7 +870,7 @@ function renderMap() {
     const seg = (label, ms, color) => `<i title="${esc(label)}: ${ms.toFixed(0)} ms" style="flex:${ms.toFixed(2)};background:${color}"></i>`;
     return `<div class="section-title" style="margin:16px 0 4px">Where the time goes</div>
       <div class="body-s muted" style="margin-bottom:6px">${tm.round_ms.toFixed(0)} ms per word lately (about ${(1000 / tm.round_ms).toFixed(1)} tok/s): ${parts.map(s => `${esc(dn(s.node))} ${s.ms.toFixed(0)} ms`).join(' · ')}${net >= 1 ? ` · network ${net.toFixed(0)} ms` : ''}</div>
-      <div class="layerbar" title="Each device's part of a word, and the network">${parts.map(s => seg(dn(s.node), s.ms, colorOf(s.node))).join('')}${net >= 1 ? seg('Network', net, 'var(--outline-variant)') : ''}</div>`;
+      <div class="layerbar" title="Each device's part of a word, and the network">${parts.map(s => seg(dn(s.node), s.ms, colorOf(s.node))).join('')}${net >= 1 ? seg('Network', net, 'var(--outline-variant)') : ''}</div>${sentLine}`;
   })() : '';
   const tiles = order.map(d => {
     const s = stageOf(d.id), c = copyOf(d.id), n = s ? s.layers[1] - s.layers[0] : 0, t = inbound(d.id);

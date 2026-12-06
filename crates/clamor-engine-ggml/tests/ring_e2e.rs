@@ -341,7 +341,10 @@ async fn cancel_works_on_a_one_stage_ring() {
         assert!(matches!(e, Event::Token { .. }), "a finished before b started");
         a_so_far += 1;
     }
-    assert!(a_so_far < 50, "a wrote {a_so_far} tokens before b's first");
+    // The bug made b wait for all 400 of a's. How many come first otherwise depends on how fast
+    // the engine is next to this test's own turn on a busy machine (53 on Windows CI once its
+    // builds stopped running ggml's debug asserts), so the bound only needs to tell the two apart.
+    assert!(a_so_far < 200, "a wrote {a_so_far} tokens before b's first");
     let _ = (collect(a).await, collect(b).await);
     ring.assert_all_released().await;
 }
@@ -448,6 +451,23 @@ fn executor_rejects_malformed_activations() {
     let untyped = Acts { dtype: DType::None, scale: 1.0, n_tokens: 1, data: vec![0u8; 64 * 2].into() };
     assert!(tail.forward(1, 0, StageInput::Acts(untyped)).is_err());
     assert!(GgmlExecutor::load(&f.model, 0..4, ExecutorOptions { wire: DType::None, ..opts(DType::F16, 64) }).is_err());
+}
+
+/// Hidden states that are not numbers (an overflow upstream) made the tail pick an invisible
+/// token every step until the context filled: the chat looked frozen. Now the request fails
+/// with a plain message, and the stage keeps serving other requests.
+#[test]
+fn broken_numbers_fail_the_request_instead_of_writing_nothing() {
+    let Some(f) = fixture() else { return };
+    let mut tail = GgmlExecutor::load(&f.model, 2..4, opts(DType::F16, 64)).unwrap();
+    let nan = clamor_engine_ggml::encode_acts(&vec![f32::NAN; PROMPT.len() * 64], PROMPT.len() as u32, DType::F16);
+    let Err(e) = tail.forward(1, 0, StageInput::Acts(nan)) else { panic!("NaN scores must fail the request") };
+    let e = e.to_string();
+    assert!(e.starts_with(clamor_engine_ggml::NON_FINITE), "{e}");
+    tail.release(1);
+    let mut head = GgmlExecutor::load(&f.model, 0..2, opts(DType::F16, 64)).unwrap();
+    let StageOutput::Acts(a) = head.forward(2, 0, StageInput::Tokens(&PROMPT)).unwrap() else { panic!("head sends activations") };
+    assert!(matches!(tail.forward(2, 0, StageInput::Acts(a)).unwrap(), StageOutput::Token { .. }), "a healthy request still works");
 }
 
 #[test]

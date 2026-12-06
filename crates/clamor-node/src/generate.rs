@@ -201,12 +201,17 @@ pub fn chat_sampling(model: &str, style: &str, thinking: bool) -> Sampling {
     s
 }
 
+/// The longest prompt for a context of `n_ctx`: the rest is room for the reply.
+pub fn prompt_budget(n_ctx: u32) -> usize {
+    n_ctx.saturating_sub(REPLY_ROOM.min(n_ctx / 2)) as usize
+}
+
 /// `msgs` as a prompt (with `opts`: tools, thinking), the oldest messages dropped until it fits
 /// with room for a reply.
 pub fn fit_prompt(tok: &Tokenizer, mut msgs: Vec<ChatMessage>, opts: &ChatOptions, n_ctx: u32) -> Result<Vec<u32>, String> {
     let mut keep_system = usize::from(msgs.first().is_some_and(|m| m.role == "system"));
     // Keep room for the reply: thinking models write hundreds of words before they answer.
-    let budget = n_ctx.saturating_sub(REPLY_ROOM.min(n_ctx / 2)) as usize;
+    let budget = prompt_budget(n_ctx);
     let prompt = loop {
         match encode_chat_opts(tok, &msgs, opts) {
             Ok(p) if p.len() <= budget => break p,

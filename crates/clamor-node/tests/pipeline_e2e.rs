@@ -2159,3 +2159,61 @@ fn an_embedding_model_answers_v1_embeddings() {
     let (st, r) = http(portal, "POST", "/api/chats/group/model", Some(json!({ "model": "emb" })));
     assert_eq!(st, 400, "a chat cannot pick it: {r}");
 }
+
+/// A document far longer than the chat model's context: alone it cannot be answered; with an
+/// embedding model running beside it, the parts that match the question are kept, the reply is
+/// written, and it says what was read.
+#[test]
+fn long_documents_are_searched_with_an_embedding_model() {
+    let dir = std::env::temp_dir().join(format!("clamor-node-docsearch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+    let template = dir.join("template.jinja");
+    std::fs::write(&template, "{% for m in messages %}{{ m.content }}{% endfor %}").unwrap();
+    let py = |args: Vec<String>| Command::new("python3").args(&args).output().map(|o| o.status.success()).unwrap_or(false);
+    let ok = py(vec![format!("{tools}/gen_tiny_llama.py"), dir.join("chat.gguf").display().to_string(), "--layers".into(), "2".into(), "--bytes-vocab".into(), "--ctx".into(), "4096".into(), "--template".into(), template.display().to_string()])
+        && py(vec![format!("{tools}/gen_tiny_llama.py"), dir.join("emb.gguf").display().to_string(), "--layers".into(), "2".into(), "--arch".into(), "gemma3".into(), "--embed".into(), "--bytes-vocab".into(), "--ctx".into(), "4096".into()]);
+    if !ok {
+        assert_ne!(std::env::var("CLAMOR_REQUIRE_PY").as_deref(), Ok("1"), "python3 with numpy+gguf is required (CLAMOR_REQUIRE_PY=1)");
+        return;
+    }
+    let models = dir.display().to_string();
+    let (ctrl, portal, data) = (free_port(), free_port(), free_port_run(8));
+    let (ctrl_s, portal_s, data_s) = (format!("127.0.0.1:{ctrl}"), format!("127.0.0.1:{portal}"), data.to_string());
+    let coord = spawn(&dir, "coordinator", &["coordinator", "--swarm", "t", "--passphrase", "tiny-test-words", "--id", "coord", "--bind", &ctrl_s, "--portal", &portal_s, "--models", &models, "--data-port", &data_s, "--quick-bench", "--no-update-check", "--config-dir", &cfg_dir(&dir, "coordinator"), "--participation", "full", "--allow-battery"]);
+    wait_for("the portal", Duration::from_secs(120), &[&coord], || TcpStream::connect(("127.0.0.1", portal)).is_ok());
+    wait_for("the coordinator's muster", Duration::from_secs(120), &[&coord], || {
+        let (_, r) = http(portal, "GET", "/api/roster", None);
+        r["nodes"].as_array().is_some_and(|ns| ns.iter().any(|n| n["id"] == "coord" && n["state"] == "ready"))
+    });
+    let start = |body: Value| {
+        let (st, r) = http(portal, "POST", "/api/pipeline", Some(body));
+        assert_eq!(st, 200, "{r}");
+        wait_for("the models", Duration::from_secs(180), &[&coord], || {
+            let (_, o) = http(portal, "GET", "/api/overview", None);
+            o["models"].as_array().is_some_and(|ms| !ms.is_empty() && ms.iter().all(|m| m["state"] == "ready"))
+        });
+    };
+    start(json!({ "model": "chat.gguf", "ctx": 4096 }));
+    // About 9000 bytes (one token each): more than twice the chat model's room for a prompt.
+    let doc: String = (0..150).map(|i| format!("Line {i}: the quick brown fox jumps over the lazy dog.\n")).collect();
+    let message = format!("Which line mentions line 42?\n\n--- file: notes.txt ---\n{}\n--- end of notes.txt ---", doc.trim_end());
+    let (_, c) = http(portal, "POST", "/api/chats", None);
+    let chat = c["id"].as_str().unwrap().to_string();
+    let (st, _, done) = chat_send(portal, &chat, &message);
+    assert_eq!(st, 200);
+    assert!(done["error"].as_str().is_some_and(|e| e.contains("longer than")), "without an embedding model it cannot fit: {done}");
+    start(json!({ "model": "emb.gguf", "ctx": 2048, "add": true }));
+    let (_, c) = http(portal, "POST", "/api/chats", None);
+    let chat = c["id"].as_str().unwrap().to_string();
+    let (st, lines, done) = chat_send(portal, &chat, &message);
+    assert_eq!(st, 200, "{lines:?}");
+    assert!(done["error"].is_null(), "{done}");
+    let read = done["read"].as_str().unwrap_or_else(|| panic!("no note of what was read: {done}"));
+    assert!(read.starts_with("Read ") && read.ends_with(" parts of notes.txt"), "{read}");
+    // The conversation keeps the whole document (only the model's prompt was shortened).
+    let (_, g) = http(portal, "GET", &format!("/api/chats/{chat}"), None);
+    assert_eq!(g["messages"][0]["content"].as_str(), Some(message.as_str()));
+    assert_eq!(g["messages"][1]["read"].as_str(), Some(read));
+}

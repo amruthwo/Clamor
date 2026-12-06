@@ -1535,6 +1535,22 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
         let question = conv.messages.iter().rev().find(|m| m.role == "user").map(|m| m.content.clone()).unwrap_or_default();
         want = crate::router::choose(&shared.lock().unwrap(), &question, crate::chats::model_messages(&conv).len());
     }
+    // Documents too long for the model: keep the parts that match the question (when an
+    // embedding model is running; docsearch.rs).
+    let mut read = None;
+    let conv = match ready_pipeline_for(&shared, want.as_deref()) {
+        Ok((_, _, n_ctx, Some(tok))) => {
+            let opts = think_for(&shared, &caller.person, &tok).opts(None);
+            match crate::docsearch::fit_documents(&shared, &tok, &conv, &opts, crate::generate::prompt_budget(n_ctx)).await {
+                Some((shorter, note)) => {
+                    read = Some(note);
+                    shorter
+                }
+                None => conv,
+            }
+        }
+        _ => conv,
+    };
     let mut chosen_epoch = 0;
     let setup = ready_pipeline_for(&shared, want.as_deref()).map_err(|(_, e)| e).and_then(|(head, epoch, n_ctx, tok)| {
         chosen_epoch = epoch;
@@ -1581,6 +1597,7 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
             let answered_by = shared.lock().unwrap().pipeline_at(chosen_epoch).map(|p| p.model.clone());
             let finish = move |msg: &mut crate::chats::ChatMsg| {
                 msg.model = answered_by;
+                msg.read = read;
                 let mut sw = shared2.lock().unwrap();
                 if let Some(s) = msg.tok_s {
                     sw.speeds.push_back((msg.at, s));

@@ -1779,6 +1779,65 @@ fn auto_sends_each_question_to_the_model_that_suits_it() {
     }
 }
 
+/// Reasoning effort reaches the template in its own words (here Qwen4's: xhigh, high, low, off),
+/// from the API's `reasoning_effort` and from a person's choice; never together with thinking off
+/// (Qwen4's template refuses that). The template writes the effort into the prompt, so the
+/// prompt's length (one token per byte) shows which word it got.
+#[test]
+fn reasoning_effort_reaches_the_template() {
+    let dir = std::env::temp_dir().join(format!("clamor-node-effort-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+    let template = dir.join("template.jinja");
+    std::fs::write(&template, "{%- set reasoning_effort = reasoning_effort | default(none) -%}\
+        {%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}{{ raise_exception('bad effort') }}{%- endif -%}\
+        {%- if enable_thinking is defined and enable_thinking is false and reasoning_effort is not none -%}{{ raise_exception('conflicting thinking settings') }}{%- endif -%}\
+        [{{ reasoning_effort or '' }}]{% for m in messages %}{{ m.content }}{% endfor %}").unwrap();
+    let ok = Command::new("python3").args([format!("{tools}/gen_tiny_llama.py"), dir.join("think.gguf").display().to_string(), "--layers".into(), "2".into(), "--bytes-vocab".into(), "--ctx".into(), "4096".into(), "--template".into(), template.display().to_string()]).output().is_ok_and(|o| o.status.success());
+    if !ok {
+        assert_ne!(std::env::var("CLAMOR_REQUIRE_PY").as_deref(), Ok("1"), "python3 with numpy+gguf is required (CLAMOR_REQUIRE_PY=1)");
+        return;
+    }
+    let models = dir.display().to_string();
+    let (ctrl, portal, data) = (free_port(), free_port(), free_port_run(4));
+    let (ctrl_s, portal_s, data_s) = (format!("127.0.0.1:{ctrl}"), format!("127.0.0.1:{portal}"), data.to_string());
+    let coord = spawn(&dir, "coordinator", &["coordinator", "--swarm", "t", "--passphrase", "tiny-test-words", "--id", "coord", "--bind", &ctrl_s, "--portal", &portal_s, "--models", &models, "--data-port", &data_s, "--quick-bench", "--no-update-check", "--config-dir", &cfg_dir(&dir, "coordinator"), "--participation", "full", "--allow-battery"]);
+    wait_for("the portal", Duration::from_secs(120), &[&coord], || TcpStream::connect(("127.0.0.1", portal)).is_ok());
+    let (st, r) = http(portal, "POST", "/api/pipeline", Some(json!({ "model": "think.gguf", "ctx": 256, "copies": 1, "stages": [{ "node": "coord", "layers": [0, 2] }] })));
+    assert_eq!(st, 200, "{r}");
+    wait_for("the model", Duration::from_secs(120), &[&coord], || http(portal, "GET", "/api/overview", None).1["model"]["state"] == "ready");
+    let (_, o) = http(portal, "GET", "/api/overview", None);
+    assert_eq!((o["model"]["has_effort"].as_bool(), o["model"]["thinks"].as_bool()), (Some(true), Some(true)), "{o}");
+    // "[" + effort + "]" + "hi": the prompt's length says which word the template got.
+    let prompt_len = |effort: Option<&str>| {
+        let mut body = json!({ "model": "think.gguf", "max_tokens": 1, "messages": [{ "role": "user", "content": "hi" }] });
+        if let Some(e) = effort {
+            body["reasoning_effort"] = json!(e);
+        }
+        let (st, r) = http(portal, "POST", "/v1/chat/completions", Some(body));
+        (st == 200).then(|| r["usage"]["prompt_tokens"].as_u64().unwrap() as usize - "[]hi".len())
+    };
+    assert_eq!(prompt_len(None), Some(0), "unset: the template's default");
+    assert_eq!(prompt_len(Some("low")), Some("low".len()));
+    assert_eq!(prompt_len(Some("medium")), Some("high".len()), "Qwen4 has no medium: its high is the middle");
+    assert_eq!(prompt_len(Some("high")), Some("xhigh".len()));
+    assert_eq!(prompt_len(Some("xhigh")), Some("xhigh".len()), "the model's own word");
+    assert_eq!(prompt_len(Some("none")), Some(0), "none: thinking off, no effort");
+    assert_eq!(prompt_len(Some("sideways")), None, "refused");
+    // A person's choice, for their chats; with thinking off, no effort (or the template refuses).
+    assert_eq!(http(portal, "POST", "/api/me/prefs", Some(json!({ "effort": "sideways" }))).0, 400);
+    for prefs in [json!({ "effort": "low" }), json!({ "effort": "high", "thinking": false }), json!({ "effort": "", "thinking": true })] {
+        assert_eq!(http(portal, "POST", "/api/me/prefs", Some(prefs.clone())).0, 200);
+        let (st, _, done) = chat_send(portal, "group", "hi");
+        assert_eq!(st, 200);
+        assert!(done["error"].is_null(), "{prefs}: {done}");
+    }
+    assert_eq!(http(portal, "GET", "/api/me", None).1["effort"], Value::Null, "\"\" goes back to the model's default");
+    http(portal, "POST", "/api/me/prefs", Some(json!({ "effort": "medium" })));
+    assert_eq!(http(portal, "GET", "/api/me", None).1["effort"], "medium");
+}
+
 /// Qwen3.5 (gated delta nets + gated attention) split between the coordinator and a member: the
 /// ring writes numpy's greedy reply word for word, every time (each request starts from an empty
 /// recurrent state), and planner-chosen layouts work too.

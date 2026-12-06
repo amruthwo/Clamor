@@ -44,6 +44,10 @@ pub struct Person {
     /// Thinking off (models that can skip it, such as Qwen3); None or true: on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<bool>,
+    /// How hard the model thinks, for models that take a reasoning effort: "low", "medium" or
+    /// "high"; None: the model's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// Online mode: the model may search the web while answering this person (off by default).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub online: bool,

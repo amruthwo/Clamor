@@ -18,7 +18,7 @@ mod smoke;
 mod tokenizer;
 pub mod tools;
 
-pub use chat::{encode_chat, encode_chat_opts, taking_turns, encode_chat_with_tools, render as render_chat, render_opts, render_with_tools, template_can_skip_thinking, template_supports_tools, ChatMessage, ChatOptions, CHATML};
+pub use chat::{encode_chat, encode_chat_opts, taking_turns, encode_chat_with_tools, render as render_chat, render_opts, render_with_tools, template_can_skip_thinking, template_efforts, effort_value, EFFORTS, template_supports_tools, ChatMessage, ChatOptions, CHATML};
 pub use cpu::default_threads;
 pub use devices::{list_devices, DeviceInfo, DeviceKind};
 

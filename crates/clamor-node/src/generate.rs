@@ -144,12 +144,31 @@ pub const REPLY_ROOM: u32 = 2048;
 /// Build the prompt for a conversation: the whole conversation, the oldest messages dropped
 /// until it fits with room for a reply (and as a last resort the group's system note).
 pub fn chat_prompt(tok: &Tokenizer, conv: &crate::chats::Conversation, n_ctx: u32) -> Result<Vec<u32>, String> {
-    chat_prompt_opts(tok, conv, n_ctx, None)
+    chat_prompt_opts(tok, conv, n_ctx, &Think::default())
 }
 
-/// `chat_prompt`, with thinking switched on or off (models whose template can).
-pub fn chat_prompt_opts(tok: &Tokenizer, conv: &crate::chats::Conversation, n_ctx: u32, thinking: Option<bool>) -> Result<Vec<u32>, String> {
-    fit_prompt(tok, crate::chats::model_messages(conv), &ChatOptions { tools: None, enable_thinking: thinking }, n_ctx)
+/// How the model thinks for one reply: thinking on or off (templates that can switch it) and
+/// how hard (templates that take a reasoning effort, in their own words).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Think {
+    pub on: Option<bool>,
+    pub effort: Option<String>,
+}
+
+impl Think {
+    /// A person's choices, kept to what this model's template takes.
+    pub fn for_model(tok: &Tokenizer, on: bool, effort: Option<&str>) -> Think {
+        let effort = effort.and_then(|e| clamor_engine_ggml::template_efforts(tok).and_then(|l| clamor_engine_ggml::effort_value(&l, e)));
+        Think { on: clamor_engine_ggml::template_can_skip_thinking(tok).then_some(on), effort }
+    }
+    pub fn opts(&self, tools: Option<serde_json::Value>) -> ChatOptions {
+        ChatOptions { tools, enable_thinking: self.on, reasoning_effort: self.effort.clone() }
+    }
+}
+
+/// `chat_prompt`, with thinking switched on or off and its effort (models whose template can).
+pub fn chat_prompt_opts(tok: &Tokenizer, conv: &crate::chats::Conversation, n_ctx: u32, think: &Think) -> Result<Vec<u32>, String> {
+    fit_prompt(tok, crate::chats::model_messages(conv), &think.opts(None), n_ctx)
 }
 
 /// How a person's chats pick words: the model family's recommended settings ("balanced"), or
@@ -298,7 +317,7 @@ pub fn spawn_reply_online(
     stop: Arc<tokio::sync::Notify>,
     rt: ReplyTools,
     sampling: Option<Sampling>,
-    thinking: Option<bool>,
+    think: Think,
     tx: tokio::sync::watch::Sender<Progress>,
     finish: impl FnOnce(&mut crate::chats::ChatMsg) + Send + 'static,
 ) {
@@ -328,7 +347,7 @@ pub fn spawn_reply_online(
         let mut rounds = 0;
         let mut total_tokens = 0u32;
         let mut msg = loop {
-            let prompt = match fit_prompt(&tok, msgs.clone(), &ChatOptions { tools: Some(tools.clone()), enable_thinking: thinking }, n_ctx) {
+            let prompt = match fit_prompt(&tok, msgs.clone(), &think.opts(Some(tools.clone())), n_ctx) {
                 Ok(p) => p,
                 Err(e) => break failed(e),
             };
@@ -368,7 +387,7 @@ pub fn spawn_reply_online(
                     r = more;
                 }
             }
-            let parsed = tool_parse::parse(&text);
+            let parsed = tool_parse::parse_with(&text, Some(&tools));
             // Every call gets an answer: small models sometimes drop the server prefix (resolved when
             // unambiguous) or make a name up (told which tools there are).
             let calls: Vec<_> = if rt.online || !rt.mcp.is_empty() { parsed.calls } else { Vec::new() };

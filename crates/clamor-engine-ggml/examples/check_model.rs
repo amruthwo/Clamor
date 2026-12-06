@@ -38,14 +38,14 @@ fn check(path: &str) -> std::result::Result<String, String> {
         result.tool_call_id = Some("call01001".into());
         result.name = Some("get_weather".into());
         let with_call = vec![msgs[0].clone(), msgs[1].clone(), call, result];
-        let opts = ChatOptions { tools: Some(tools), enable_thinking: None };
+        let opts = ChatOptions { tools: Some(tools), ..Default::default() };
         encode_chat_opts(&tok, &msgs, &opts).map_err(|e| format!("template with tools: {e}"))?;
         encode_chat_opts(&tok, &with_call, &opts).map_err(|e| format!("template with a tool call: {e}"))?;
         notes.push("tools");
     }
     if template_can_skip_thinking(&tok) {
         for on in [true, false] {
-            encode_chat_opts(&tok, &msgs, &ChatOptions { tools: None, enable_thinking: Some(on) }).map_err(|e| format!("template, thinking {on}: {e}"))?;
+            encode_chat_opts(&tok, &msgs, &ChatOptions { enable_thinking: Some(on), ..Default::default() }).map_err(|e| format!("template, thinking {on}: {e}"))?;
         }
         notes.push("thinking switch");
     }

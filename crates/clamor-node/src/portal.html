@@ -1014,13 +1014,18 @@ function renderAnswerCard() {
     + (m && !m.uses_tools ? ' <b>This model can\'t search</b> (it doesn\'t use tools).' : '');
   const old = m && m.request_settings === false ? `<div class="banner warn" style="margin-bottom:8px">${ic('update')}<div class="text">Answers and thinking apply once every device in the swarm runs Clamor 0.9.0 or later.</div></div>` : '';
   const thinkOff = m && !m.can_skip_thinking;
+  // How hard it thinks (gpt-oss, Qwen3.8, Qwen4): only while it thinks.
+  const effort = me.effort || '', effortOff = !!(m && m.can_skip_thinking && me.thinking === false);
+  const effortRow = m && m.has_effort ? `<div class="item st"${effortOff ? ' style="opacity:.6"' : ''}>${ic('tune', 'lead-icon')}<div class="text"><span class="h">How much it thinks</span><span class="s">${effortOff ? 'Thinking is off.' : effort ? 'More is better for hard questions, but slower.' : 'Not chosen: the model decides. More is better for hard questions, but slower.'}</span>
+      <div class="seg" id="ac-effort" style="margin-top:8px">${[['low', 'Less'], ['medium', 'Normal'], ['high', 'More']].map(([v, l]) => `<button type="button" class="st" data-v="${v}" aria-pressed="${effort === v}"${effortOff ? ' disabled' : ''}>${l}</button>`).join('')}</div></div></div>` : '';
   box.innerHTML = `${old}<div class="title-s">Answers</div><div class="seg" id="ac-answers"><button type="button" class="st" data-v="precise" aria-pressed="${style === 'precise'}">Precise</button><button type="button" class="st" data-v="balanced" aria-pressed="${style === 'balanced'}">Balanced</button><button type="button" class="st" data-v="creative" aria-pressed="${style === 'creative'}">Creative</button></div>
     <div class="body-s muted" style="margin:4px 0 8px">${ANSWER_HELP[style]}</div>
-    <div class="list" style="margin:0 -16px -16px"><label class="item st"${thinkOff ? ' style="opacity:.6"' : ''}>${ic('psychology', 'lead-icon')}<div class="text"><span class="h">Let the model think first</span><span class="s">${thinkNote}</span></div><span class="switch"><input type="checkbox" id="ac-thinking" ${(m && !m.can_skip_thinking) ? (m.thinks ? 'checked' : '') : (me.thinking !== false ? 'checked' : '')} ${thinkOff ? 'disabled' : ''}></span></label>
+    <div class="list" style="margin:0 -16px -16px"><label class="item st"${thinkOff ? ' style="opacity:.6"' : ''}>${ic('psychology', 'lead-icon')}<div class="text"><span class="h">Let the model think first</span><span class="s">${thinkNote}</span></div><span class="switch"><input type="checkbox" id="ac-thinking" ${(m && !m.can_skip_thinking) ? (m.thinks ? 'checked' : '') : (me.thinking !== false ? 'checked' : '')} ${thinkOff ? 'disabled' : ''}></span></label>${effortRow}
     <label class="item st">${ic('travel_explore', 'lead-icon')}<div class="text"><span class="h">Online mode</span><span class="s">${onlineNote}</span></div><span class="switch"><input type="checkbox" id="ac-online" ${me.online ? 'checked' : ''}></span></label></div>`;
   bindSegs(box);
   $('ac-answers').addEventListener('change', () => setPref({ answer_style: segValue($('ac-answers')) }));
   $('ac-thinking').addEventListener('change', e => setPref({ thinking: e.target.checked }));
+  if ($('ac-effort')) $('ac-effort').addEventListener('change', () => setPref({ effort: segValue($('ac-effort')) }));
   $('ac-online').addEventListener('change', e => { const on = e.target.checked; setPref({ online: on }, () => snack(on ? 'Online mode on: the model may search the web' : 'Online mode off')); });
 }
 // The chat box's thinking shortcut: only when the running model can switch thinking off.

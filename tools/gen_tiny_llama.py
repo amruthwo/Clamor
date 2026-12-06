@@ -30,7 +30,12 @@ p.add_argument("--alignment", type=int, default=0, help="GGUF data alignment (de
 p.add_argument("--q8", action="store_true", help="store the 2-D weights as Q8_0 (as most real GGUFs are quantized)")
 p.add_argument("--bytes-vocab", action="store_true",
                help="add a byte-level BPE tokenizer: the 256 byte tokens + ChatML specials, no merges (vocab 259)")
+p.add_argument("--template", help="a file holding a chat template to store as tokenizer.chat_template")
 a = p.parse_args()
+
+def add_template(wr):
+    if a.template:
+        wr.add_chat_template(open(a.template).read())
 
 E, H, HKV, FF, V, CTX = 64, 4, 2, 128, 128, a.ctx
 if a.bytes_vocab:
@@ -162,6 +167,7 @@ def gemma4(a):
     # Full layers' frequency factors: the low half of the pairs turn very slowly.
     wr.add_tensor("rope_freqs.weight", np.array([1.0] * (HF // 4) + [1e4] * (HF // 4), dtype=np.float32))
     wr.add_tensor("output_norm.weight", norm(E))
+    add_template(wr)
     wr.write_header_to_file()
     wr.write_kv_data_to_file()
     wr.write_tensors_to_file()
@@ -222,6 +228,7 @@ def lfm2(a):
             wr.add_tensor(f"blk.{i}.ffn_up.weight", w(FF, E))
             wr.add_tensor(f"blk.{i}.ffn_down.weight", w(E, FF))
     wr.add_tensor("token_embd_norm.weight", ones(E))
+    add_template(wr)
     wr.write_header_to_file()
     wr.write_kv_data_to_file()
     wr.write_tensors_to_file()
@@ -322,6 +329,7 @@ def qwen4(a):
     # Large logits: the streams' mean is small, and near-ties would make greedy text depend on
     # the 16-bit rounding of activations on the network (the e2e test compares greedy text).
     put("output.weight", w(V, E, scale=3.0))
+    add_template(wr)
     wr.write_header_to_file()
     wr.write_kv_data_to_file()
     wr.write_tensors_to_file()
@@ -523,6 +531,7 @@ wr.add_tensor("output_norm.weight", (1 + 0.1 * rng.standard_normal(E)).astype(np
 if not a.tied:
     wr.add_tensor("output.weight", w(V, E))
 
+add_template(wr)
 wr.write_header_to_file()
 wr.write_kv_data_to_file()
 wr.write_tensors_to_file()

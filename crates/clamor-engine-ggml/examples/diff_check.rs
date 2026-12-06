@@ -151,7 +151,7 @@ fn run_variant(path: &str, hp: &LlamaHparams, vocab: usize, r: &Reference, v: &V
 fn prompts(tok: &Tokenizer, quick: bool) -> Vec<(&'static str, Vec<u32>)> {
     let enc = |m: &[(&str, &str)]| {
         let msgs: Vec<ChatMessage> = m.iter().map(|(r, c)| ChatMessage::new(r, c)).collect();
-        encode_chat_opts(tok, &msgs, &ChatOptions { tools: None, enable_thinking: template_can_skip_thinking(tok).then_some(false) }).expect("chat template")
+        encode_chat_opts(tok, &msgs, &ChatOptions { tools: None, enable_thinking: template_can_skip_thinking(tok).then_some(false), ..Default::default() }).expect("chat template")
     };
     let short = enc(&[("user", "What is the capital of France? Answer in one sentence.")]);
     let turns = enc(&[

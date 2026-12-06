@@ -1341,6 +1341,12 @@ impl LlamaStage {
         self.run(request, pos, input, Logits::All, true, None)
     }
 
+    /// `forward_traced` with a choice of logits (`Logits::Last` for long prompts with big
+    /// vocabularies; used by the differential checker, examples/diff_check.rs).
+    pub fn forward_traced_with(&mut self, request: u64, pos: u32, input: LlamaInput<'_>, logits: Logits) -> Result<(LlamaOutput, Vec<Vec<f32>>)> {
+        self.run(request, pos, input, logits, true, None)
+    }
+
     fn kv_for(&mut self, request: u64) -> Result<&mut KvCache> {
         if !self.caches.contains_key(&request) {
             let n = self.blocks.len();

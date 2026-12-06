@@ -588,15 +588,22 @@ fn drafter(model: &str, n: usize) -> clamor_transport::stage::DraftConfig {
 }
 
 /// A different tiny model (another seed): its guesses are mostly wrong.
+/// Made once per run: tests run in parallel, and one used to read the file while another was
+/// still writing it ("reading weights: failed to fill whole buffer"). Written under another
+/// name, then renamed, so it is never seen half-written.
 fn other_model() -> String {
-    let dir = std::env::temp_dir().join(format!("clamor-ring-e2e-{}", std::process::id()));
-    let path = dir.join("other.gguf").display().to_string();
-    if !std::path::Path::new(&path).exists() {
+    static PATH: OnceLock<String> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("clamor-ring-e2e-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, part) = (dir.join("other.gguf"), dir.join("other.gguf.part"));
         let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
-        let ok = std::process::Command::new("python3").args([format!("{tools}/gen_tiny_llama.py"), path.clone(), "--layers".into(), "4".into(), "--seed".into(), "99".into()]).output().is_ok_and(|o| o.status.success());
+        let ok = std::process::Command::new("python3").args([format!("{tools}/gen_tiny_llama.py"), part.display().to_string(), "--layers".into(), "4".into(), "--seed".into(), "99".into()]).output().is_ok_and(|o| o.status.success());
         assert!(ok, "another tiny model");
-    }
-    path
+        std::fs::rename(&part, &path).unwrap();
+        path.display().to_string()
+    })
+    .clone()
 }
 
 /// Speculative decoding on real rings (one, two and three stages): the reply is numpy's greedy

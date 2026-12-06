@@ -17,6 +17,36 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+/// Hidden states as a stage sends them to the next device: f16 (scaled past its range) or int8.
+/// Public so tests (and the differential checker, examples/diff_check.rs) use exactly the wire.
+pub fn encode_acts(h: &[f32], n_tokens: u32, wire: DType) -> Acts {
+    let (dtype, scale, data) = match wire {
+        DType::I8 => {
+            let (q, s) = codec::quantize_i8(h);
+            (DType::I8, s, q)
+        }
+        _ => {
+            let (b, s) = codec::f32_to_f16_scaled(h);
+            (DType::F16, s, b)
+        }
+    };
+    Acts { dtype, scale, n_tokens, data: Bytes::from(data) }
+}
+
+/// The receiving side of `encode_acts`; `width` is the model's hidden width per token.
+pub fn decode_acts(a: &Acts, width: u32) -> Result<Vec<f32>> {
+    let h = match a.dtype {
+        DType::F16 => codec::f16_to_f32_scaled(&a.data, a.scale),
+        DType::I8 => codec::dequantize_i8(&a.data, a.scale),
+        DType::None => bail!("activations without a dtype"),
+    };
+    let want = a.n_tokens as usize * width as usize;
+    if h.len() != want {
+        bail!("activation frame has {} values, expected {} ({} tokens x {} wide)", h.len(), want, a.n_tokens, width);
+    }
+    Ok(h)
+}
+
 /// How the tail picks the next token. `temperature == 0` is greedy (argmax).
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -151,30 +181,11 @@ impl GgmlExecutor {
     }
 
     fn encode(&self, h: &[f32], n_tokens: u32) -> Acts {
-        let (dtype, scale, data) = match self.wire {
-            DType::I8 => {
-                let (q, s) = codec::quantize_i8(h);
-                (DType::I8, s, q)
-            }
-            _ => {
-                let (b, s) = codec::f32_to_f16_scaled(h);
-                (DType::F16, s, b)
-            }
-        };
-        Acts { dtype, scale, n_tokens, data: Bytes::from(data) }
+        encode_acts(h, n_tokens, self.wire)
     }
 
     fn decode(&self, a: &Acts) -> Result<Vec<f32>> {
-        let h = match a.dtype {
-            DType::F16 => codec::f16_to_f32_scaled(&a.data, a.scale),
-            DType::I8 => codec::dequantize_i8(&a.data, a.scale),
-            DType::None => bail!("activations without a dtype"),
-        };
-        let want = a.n_tokens as usize * self.stage.hparams().hidden_width() as usize;
-        if h.len() != want {
-            bail!("activation frame has {} values, expected {} ({} tokens x {} wide)", h.len(), want, a.n_tokens, self.stage.hparams().hidden_width());
-        }
-        Ok(h)
+        decode_acts(a, self.stage.hparams().hidden_width())
     }
 
     /// The tail's half of speculative decoding. `input` is the last token's activations and then

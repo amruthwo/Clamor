@@ -46,7 +46,8 @@ jobs:
         shell: bash
         run: |
           F="${{ matrix.features }}"
-          if [ -n "$F" ]; then cargo test --workspace --release --features "clamor-engine-ggml/$F"; else cargo test --workspace --release; fi
+          # A hung test shows itself (which test, where) after 40 min instead of running for hours.
+          if [ -n "$F" ]; then tools/ci-watchdog.sh 40 cargo test --workspace --release --features "clamor-engine-ggml/$F"; else tools/ci-watchdog.sh 40 cargo test --workspace --release; fi
       - name: Report devices
         shell: bash
         run: |

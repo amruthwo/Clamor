@@ -328,12 +328,11 @@ mod tests {
                 assert!(!f.file.contains('/'), "{}", f.file);
             }
         }
-        // Recommended means runnable: every chat model in the list runs in Clamor (the embedding
-        // model is there for search, which is not built yet).
-        for m in c.iter().filter(|m| !m.caps.iter().any(|c| c == "embedding")) {
+        // Recommended means runnable: every model in the list runs in Clamor (embedding models too).
+        for m in c.iter() {
             assert!(m.support().is_ok(), "{}: {:?}", m.id, m.support());
         }
-        for id in ["qwen3.5-4b", "gemma-4-e4b", "gpt-oss-20b", "qwen4-35b-a3b", "lfm2.5-1.2b", "qwen3-0.6b"] {
+        for id in ["embeddinggemma-300m", "qwen3-embedding-0.6b", "qwen3.5-4b", "gemma-4-e4b", "gpt-oss-20b", "qwen4-35b-a3b", "lfm2.5-1.2b", "qwen3-0.6b"] {
             assert!(find(id).is_some(), "{id}");
         }
         assert_eq!(find("llama-3.2-3b").unwrap().file("q4").quant, "Q4_K_M");

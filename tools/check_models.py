@@ -163,9 +163,9 @@ def main():
     if sys.argv[1:2] == ["--header"]:
         print(header(sys.argv[2], cache)[0])
         return
-    # And every chat model the picker recommends (several come from other uploaders).
+    # And every model the picker recommends (several come from other uploaders).
     catalog = json.loads((root / "crates/clamor-node/src/catalog.json").read_text())["models"]
-    listed = [m["repo"] for m in catalog if "embedding" not in m["caps"]]
+    listed = [m["repo"] for m in catalog]
     repos = sys.argv[1:] or MODELS + [r for r in listed if r not in MODELS]
     subprocess.run(["cargo", "build", "-q", "--release", "-p", "clamor-engine-ggml", "--example", "check_model"], cwd=root, check=True)
     exe = root / os.environ.get("CARGO_TARGET_DIR", "target") / "release/examples/check_model"

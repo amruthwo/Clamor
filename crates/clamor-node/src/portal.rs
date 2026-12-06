@@ -1609,7 +1609,13 @@ async fn set_chat_model(State(shared): State<Shared>, Extension(caller): Extensi
     let model = match req["model"].as_str() {
         // Auto: the model that suits each question (router.rs).
         Some(name) if crate::router::is_auto(name) => Some(crate::router::AUTO.to_string()),
-        Some(name) => Some(sw.model_named(name).map(|p| p.model.clone()).ok_or((StatusCode::NOT_FOUND, format!("no running model called {name}")))?),
+        Some(name) => {
+            let p = sw.model_named(name).ok_or((StatusCode::NOT_FOUND, format!("no running model called {name}")))?;
+            if p.embedding {
+                return Err((StatusCode::BAD_REQUEST, format!("{} is an embedding model: it cannot chat", crate::models::display_name(&p.model))));
+            }
+            Some(p.model.clone())
+        }
         None => None,
     };
     sw.chats.set_model(&id, model.clone());

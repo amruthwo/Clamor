@@ -25,6 +25,15 @@ fn check(path: &str) -> std::result::Result<String, String> {
     if tok.decode(&ids, false) != text {
         return Err(format!("tokenizer round trip: {:?}", tok.decode(&ids, false)));
     }
+    // Embedding models never chat: their text gets the start and end tokens the file asks for
+    // (Qwen3-Embedding pools the end token).
+    if let Some(e) = hp.embed {
+        let ids = tok.encode_text(text);
+        if tok.add_eos && ids.last().copied() != tok.eos {
+            return Err("an embedding text must end with the end token".into());
+        }
+        return Ok(format!("{arch}/{pre}, {} layers, embedding ({:?} pooling{}), {} tensors", hp.n_layer, e.pooling, if e.bidirectional { ", both ways" } else { "" }, names.len()));
+    }
     // The chat template: plain, with tools (when it takes them), thinking on and off (when it
     // switches), and a tool call with its result.
     let msgs = vec![ChatMessage::new("system", "Be brief."), ChatMessage::new("user", "What is 2+2?")];

@@ -2156,4 +2156,6 @@ fn an_embedding_model_answers_v1_embeddings() {
     assert!(r["error"]["message"].as_str().unwrap().contains("embedding model"), "{r}");
     let (_, o) = http(portal, "GET", "/api/overview", None);
     assert_eq!(o["models"][0]["embedding"], true, "{o}");
+    let (st, r) = http(portal, "POST", "/api/chats/group/model", Some(json!({ "model": "emb" })));
+    assert_eq!(st, 400, "a chat cannot pick it: {r}");
 }

@@ -255,6 +255,12 @@ def qwen4(a):
     wr.add_layer_norm_rms_eps(1e-6)
     wr.add_rope_dimension_count(ROT4)
     wr.add_rope_freq_base(10000.0)
+    # As real files have them (llama.cpp requires them): interleaved-MRoPE sections (for text all
+    # positions are equal, so plain NEOX RoPE), and the sparse-attention indexer's sizes (its
+    # tensors are left out, as Clamor does not run it; attention is exact up to 2048 positions).
+    wr.add_array("qwen4exp.rope.dimension_sections", [2, 1, 1, 0])
+    for k, v in (("head_count", 1), ("key_length", 16), ("top_k", 64)):
+        wr.add_uint32(f"qwen4exp.attention.indexer.{k}", v)
     wr.add_uint32("qwen4exp.expert_count", NEXP)
     wr.add_uint32("qwen4exp.expert_used_count", NUSED)
     wr.add_uint32("qwen4exp.expert_feed_forward_length", FFE)

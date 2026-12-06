@@ -23,6 +23,7 @@ tokio-stream = "0.1"
 # Self-update (src/update.rs).
 ed25519-dalek = "3.0.0"
 flate2 = "1.1.11"
+base64 = "0.23"
 hex = "0.4.3"
 self-replace = "1.5.1"
 sha2 = "0.11.1"

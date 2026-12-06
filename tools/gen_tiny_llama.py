@@ -428,6 +428,10 @@ if a.arch != "qwen35moe":  # the real Qwen3.6 files leave it out too
     wr.add_vocab_size(V)
 if a.bytes_vocab:
     add_bytes_vocab(wr)
+    if a.embed:
+        # As the real files: an end token after each text (EmbeddingGemma: a start token too).
+        wr.add_add_bos_token(a.arch == "gemma3")
+        wr.add_add_eos_token(True)
 
 wr.add_tensor("token_embd.weight", w(V, E, scale=0.5))
 def qwen35_block(i, attention):

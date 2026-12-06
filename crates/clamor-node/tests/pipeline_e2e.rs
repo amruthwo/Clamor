@@ -2085,3 +2085,75 @@ fn a_draft_model_speeds_up_a_split_model() {
     assert_eq!(http(portal, "POST", "/api/pipeline/draft", Some(json!({ "on": false }))).0, 200);
     assert_eq!(reply(), with_draft, "the same reply without the draft");
 }
+
+/// An embedding model (EmbeddingGemma's shape: attention both ways, mean pooling, start and end
+/// tokens) split across two devices answers /v1/embeddings with numpy's vectors, shortens them
+/// when asked, and is never used for chat.
+#[test]
+fn an_embedding_model_answers_v1_embeddings() {
+    let dir = std::env::temp_dir().join(format!("clamor-node-embed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+    let model = dir.join("emb.gguf").display().to_string();
+    let texts = ["hello world", "a cat sat on the mat"];
+    // Byte vocabulary: byte b is token b; 256 starts a text and 258 ends it.
+    let ids = |t: &str| std::iter::once(256u32).chain(t.bytes().map(u32::from)).chain(std::iter::once(258)).collect::<Vec<u32>>();
+    let py = |args: Vec<String>| Command::new("python3").args(&args).output().map(|o| o.status.success()).unwrap_or(false);
+    let mut ok = py(vec![format!("{tools}/gen_tiny_llama.py"), model.clone(), "--layers".into(), "8".into(), "--arch".into(), "gemma3".into(), "--embed".into(), "--bytes-vocab".into(), "--ctx".into(), "64".into()]);
+    for (i, t) in texts.iter().enumerate() {
+        ok = ok && py(vec![format!("{tools}/ref_forward.py"), model.clone(), dir.join(format!("r{i}.npz")).display().to_string(), "--tokens".into(), ids(t).iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","), "--raw".into(), dir.join(format!("ref{i}")).display().to_string()]);
+    }
+    if !ok {
+        assert!(std::env::var("CLAMOR_REQUIRE_PY").as_deref() != Ok("1"), "python3 with numpy+gguf is required");
+        return;
+    }
+    let want: Vec<Vec<f32>> = (0..texts.len()).map(|i| std::fs::read(dir.join(format!("ref{i}/logits.f32"))).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()).collect();
+    let models = dir.display().to_string();
+    let (ctrl, portal, data) = (free_port(), free_port(), free_port_run(4));
+    let (ctrl_s, portal_s, data_s) = (format!("127.0.0.1:{ctrl}"), format!("127.0.0.1:{portal}"), data.to_string());
+    let coord = spawn(&dir, "coordinator", &["coordinator", "--swarm", "t", "--passphrase", "tiny-test-words", "--id", "coord", "--bind", &ctrl_s, "--portal", &portal_s, "--models", &models, "--data-port", &data_s, "--quick-bench", "--no-update-check", "--config-dir", &cfg_dir(&dir, "coordinator"), "--participation", "full", "--allow-battery"]);
+    wait_for("the portal", Duration::from_secs(120), &[&coord], || TcpStream::connect(("127.0.0.1", portal)).is_ok());
+    let a = spawn(&dir, "a", &["join", &ctrl_s, "--passphrase", "tiny-test-words", "--id", "a", "--models", &models, "--no-update-check", "--config-dir", &cfg_dir(&dir, "a"), "--participation", "full", "--allow-battery"]);
+    let all = [&coord, &a];
+    wait_for("a's muster", Duration::from_secs(120), &all, || {
+        let (_, r) = http(portal, "GET", "/api/roster", None);
+        r["nodes"].as_array().is_some_and(|ns| ns.iter().any(|n| n["id"] == "a" && n["state"] == "ready"))
+    });
+    // Nothing runs yet: a clear answer, not a hang.
+    let (st, r) = http(portal, "POST", "/v1/embeddings", Some(json!({ "input": "x" })));
+    assert_eq!(st, 503, "{r}");
+    let (st, r) = http(portal, "POST", "/api/pipeline", Some(json!({ "model": "emb.gguf", "ctx": 64, "stages": [{ "node": "coord", "layers": [0, 3] }, { "node": "a", "layers": [3, 8] }] })));
+    assert_eq!(st, 200, "{r}");
+    wait_for("the model", Duration::from_secs(180), &all, || {
+        let (_, r) = http(portal, "GET", "/api/pipeline", None);
+        assert!(r["failure"].is_null(), "pipeline failed: {r}");
+        r["ready"] == true
+    });
+    let (st, r) = http(portal, "POST", "/v1/embeddings", Some(json!({ "model": "emb", "input": texts })));
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["model"], "emb");
+    assert_eq!(r["usage"]["prompt_tokens"], texts.iter().map(|t| ids(t).len()).sum::<usize>(), "start and end tokens counted");
+    for (i, w) in want.iter().enumerate() {
+        assert_eq!(r["data"][i]["index"], i);
+        let got: Vec<f32> = r["data"][i]["embedding"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap() as f32).collect();
+        let err = got.iter().zip(w).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(got.len() == w.len() && err < 2e-3, "text {i}: err {err}");
+    }
+    // Shorter vectors, still length 1; base64 is 4 bytes per number.
+    let (_, r) = http(portal, "POST", "/v1/embeddings", Some(json!({ "input": "hello world", "dimensions": 16 })));
+    let short: Vec<f64> = r["data"][0]["embedding"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+    assert_eq!(short.len(), 16);
+    assert!((short.iter().map(|x| x * x).sum::<f64>() - 1.0).abs() < 1e-4);
+    let (_, r) = http(portal, "POST", "/v1/embeddings", Some(json!({ "input": ["hello world"], "encoding_format": "base64" })));
+    assert_eq!(r["data"][0]["embedding"].as_str().unwrap().len(), (64 * 4usize).div_ceil(3) * 4);
+    // Token ids from another model's tokenizer are refused with a hint.
+    let (st, r) = http(portal, "POST", "/v1/embeddings", Some(json!({ "input": [[1, 2, 3]] })));
+    assert_eq!(st, 400, "{r}");
+    // It cannot write: chats are refused, not answered with garbage.
+    let (st, r) = http(portal, "POST", "/v1/chat/completions", Some(json!({ "model": "emb", "messages": [{ "role": "user", "content": "hi" }] })));
+    assert_eq!(st, 400, "{r}");
+    assert!(r["error"]["message"].as_str().unwrap().contains("embedding model"), "{r}");
+    let (_, o) = http(portal, "GET", "/api/overview", None);
+    assert_eq!(o["models"][0]["embedding"], true, "{o}");
+}

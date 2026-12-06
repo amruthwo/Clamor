@@ -259,6 +259,11 @@ impl Swarm {
         out
     }
 
+    /// The running models that write (embedding models left out).
+    pub fn text_models(&self) -> Vec<&Pipeline> {
+        self.models().into_iter().filter(|p| !p.embedding).collect()
+    }
+
     /// The running model called `name` (its file name, with or without .gguf, any case): what a
     /// chat or an app asked for. None when no running model has that name.
     pub fn model_named(&self, name: &str) -> Option<&Pipeline> {

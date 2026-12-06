@@ -625,6 +625,11 @@ fn stated_head_sizes_need_not_divide_the_width() {
     assert!(stage_tensors_with(|_| true, &uneven, 0..4, true).is_err(), "24 heads cannot share 5 KV heads");
 }
 
+/// Gemma's tolerance. ggml's CPU GELU reads a half-precision table: a value a hair from a rounding
+/// boundary can land one table step off when sums are added in another order (x86 vs ARM, chunked
+/// vs whole prompt), which moves these tiny models' outputs past 1e-4 (seen on x86 CI). Real mistakes are ~1e-1.
+const GELU_TOL: f32 = 1e-3;
+
 /// Gemma 3: embeddings scaled by sqrt(width), norms after attention and after the feed-forward
 /// block, GELU, five of every six layers sliding (with their own RoPE base, unscaled; the others
 /// scaled linearly), soft-capped logits. 8 layers so both kinds run; every layer, a split
@@ -653,21 +658,19 @@ fn gemma3_matches_reference() {
         let w = &ref_hidden[l * per..(l + 1) * per];
         let scale = w.iter().fold(1f32, |m, v| m.max(v.abs()));
         let err = max_err(h, w) / scale;
-        // ggml's CPU GELU reads a half-precision table: a value a hair from a rounding boundary
-        // can land on the other side when the matrix sums are added in another order (x86 vs
-        // ARM), one table step off. 1e-4 relative still catches any real mistake (those are ~1e-1).
-        assert!(err < 1e-4, "layer {l} relative err {err}");
+        // See GELU_TOL.
+        assert!(err < GELU_TOL, "layer {l} relative err {err}");
     }
     let rel = |got: &[f32], want: &[f32]| max_err(got, want) / want.iter().fold(1f32, |m, v| m.max(v.abs()));
-    assert!(rel(&logits(out), &want) < 1e-4, "logits (soft-capped, up to 30)");
+    { let e = rel(&logits(out), &want); assert!(e < GELU_TOL, "logits (soft-capped, up to 30): relative err {e}"); }
     let mut a = LlamaStage::load(&model, 0..5, o()).unwrap();
     let mut b = LlamaStage::load(&model, 5..8, o()).unwrap();
     let h = hidden(a.forward(1, 0, LlamaInput::Tokens(&TOKENS)).unwrap());
-    assert!(rel(&logits(b.forward(1, 0, LlamaInput::Hidden(&h)).unwrap()), &want) < 1e-4, "split 0..5 | 5..8");
+    { let e = rel(&logits(b.forward(1, 0, LlamaInput::Hidden(&h)).unwrap()), &want); assert!(e < GELU_TOL, "split 0..5 | 5..8: relative err {e}"); }
     let mut s = LlamaStage::load(&model, 0..8, o()).unwrap();
     for p in 0..TOKENS.len() {
         let got = logits(s.forward(9, p as u32, LlamaInput::Tokens(&TOKENS[p..p + 1])).unwrap());
-        assert!(rel(&got, rows(&want, V, p..p + 1)) < 1e-4, "decode pos {p}");
+        { let e = rel(&got, rows(&want, V, p..p + 1)); assert!(e < GELU_TOL, "decode pos {p}: relative err {e}"); }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -723,11 +726,11 @@ fn gemma4_check(moe: bool) {
     let (out, traced) = full.forward_traced(1, 0, LlamaInput::Tokens(&TOKENS)).unwrap();
     assert_eq!(traced.len(), 6);
     for (l, h) in traced.iter().enumerate() {
-        // As Gemma 3: ggml's GELU reads a half-precision table (see gemma3_matches_reference).
+        // See GELU_TOL.
         let err = rel(h, &ref_hidden[l * per..(l + 1) * per]);
-        assert!(err < 1e-4, "layer {l} relative err {err}");
+        assert!(err < GELU_TOL, "layer {l} relative err {err}");
     }
-    assert!(rel(&logits(out), &want) < 1e-4, "logits");
+    { let e = rel(&logits(out), &want); assert!(e < GELU_TOL, "logits: relative err {e}"); }
 
     // Splits (with the per-layer embeddings passed along), including an embedding-only head as
     // the coordinator runs it.
@@ -745,13 +748,13 @@ fn gemma4_check(moe: bool) {
                 LlamaOutput::Logits(l) => out = Some(l),
             }
         }
-        assert!(rel(&out.unwrap(), &want) < 1e-4, "split {c:?}");
+        { let e = rel(&out.unwrap(), &want); assert!(e < GELU_TOL, "split {c:?}: relative err {e}"); }
     }
     let mut head = LlamaStage::load(&model, 0..0, StageOptions { embed: Some(true), ..o() }).unwrap();
     let h = hidden(head.forward(1, 0, LlamaInput::Tokens(&TOKENS)).unwrap());
     assert_eq!(h.len(), TOKENS.len() * hp.hidden_width() as usize);
     let mut rest = LlamaStage::load(&model, 0..6, StageOptions { embed: Some(false), ..o() }).unwrap();
-    assert!(rel(&logits(rest.forward(1, 0, LlamaInput::Hidden(&h)).unwrap()), &want) < 1e-4, "embedding-only head");
+    { let e = rel(&logits(rest.forward(1, 0, LlamaInput::Hidden(&h)).unwrap()), &want); assert!(e < GELU_TOL, "embedding-only head: relative err {e}"); }
     if !moe {
         // Layers 4 and 5 read layers 3 and 2's caches: a stage without those is refused.
         let err = LlamaStage::load(&model, 3..6, o()).err().expect("layer 5 needs layer 2").to_string();
@@ -762,10 +765,10 @@ fn gemma4_check(moe: bool) {
     let mut s = LlamaStage::load(&model, 0..6, o()).unwrap();
     for p in 0..TOKENS.len() {
         let got = logits(s.forward(9, p as u32, LlamaInput::Tokens(&TOKENS[p..p + 1])).unwrap());
-        assert!(rel(&got, rows(&want, V, p..p + 1)) < 1e-4, "decode pos {p}");
+        { let e = rel(&got, rows(&want, V, p..p + 1)); assert!(e < GELU_TOL, "decode pos {p}: relative err {e}"); }
     }
     let mut c = LlamaStage::load(&model, 0..6, StageOptions { prefill_chunk: 2, ..o() }).unwrap();
-    assert!(rel(&logits(c.forward(1, 0, LlamaInput::Tokens(&TOKENS)).unwrap()), &want) < 1e-4, "chunked prefill");
+    { let e = rel(&logits(c.forward(1, 0, LlamaInput::Tokens(&TOKENS)).unwrap()), &want); assert!(e < GELU_TOL, "chunked prefill: relative err {e}"); }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

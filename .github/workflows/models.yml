@@ -1,0 +1,63 @@
+# Differential check of real models (tools/diff_models.py): each small model, one per family, runs
+# whole in f32 and the ways Clamor splits it across devices; any difference beyond rounding fails.
+# Nightly and on demand (Actions -> models -> Run workflow, optionally naming models), not on every
+# pull request: it downloads ~7 GB (cached) and runs for most of an hour.
+name: models
+
+on:
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+    inputs:
+      models:
+        description: "Repositories to check (space-separated, REPO or REPO:FILE); empty = the nightly list"
+        required: false
+        default: ""
+      quick:
+        description: "Quick mode (fewer cuts, shorter prompts)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  diff:
+    name: differential check (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-24.04 }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm }
+    env:
+      HF_HOME: ${{ github.workspace }}/.hf
+      HF_HUB_DISABLE_PROGRESS_BARS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install huggingface_hub
+      - uses: actions/cache@v4
+        with:
+          path: .hf
+          key: hf-models-${{ hashFiles('tools/diff_models.py') }}
+          restore-keys: hf-models-
+      - name: Check models
+        shell: bash
+        # Inputs reach the shell as environment variables, never pasted into the script.
+        env:
+          MODELS: ${{ inputs.models }}
+          QUICK: ${{ inputs.quick && '--quick' || '' }}
+        run: |
+          read -ra repos <<< "$MODELS"
+          tools/ci-watchdog.sh 220 python3 tools/diff_models.py --out target/diff-models $QUICK "${repos[@]}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: diff-models-${{ matrix.name }}
+          path: target/diff-models

@@ -25,7 +25,7 @@ pub use devices::{list_devices, DeviceInfo, DeviceKind};
 /// `StageOptions.device` for the CPU, reached without listing devices: that would start every
 /// GPU backend compiled into the build (slow, and Metal's start can hang on a virtual GPU).
 pub const CPU_DEVICE: usize = usize::MAX;
-pub use executor::{ExecutorOptions, GgmlExecutor, ModelDrafter, PartExecutor, Sampling, SharedExecutor};
+pub use executor::{decode_acts, encode_acts, ExecutorOptions, GgmlExecutor, ModelDrafter, PartExecutor, Sampling, SharedExecutor};
 pub use gguf::{GgufFile, GgufTensorInfo, SlicePlan};
 pub use llama::{MoeHparams, Ngram, PerLayer, Scales, SsmHparams, plan_stage_slice, stage_tensors, stage_tensors_with, DEFAULT_PREFILL_CHUNK, KvType, LlamaHparams, LlamaInput, LlamaOutput, LlamaStage, Logits, StageOptions};
 pub use smoke::{matmul_check, matmul_gflops, mem_bandwidth_gbps, MatmulReport};

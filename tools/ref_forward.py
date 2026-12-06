@@ -54,9 +54,11 @@ T = Weights(r.tensors)
 def kv(k):
     f = r.fields[k]
     return f.contents()
-arch = str(kv("general.architecture"))
+file_arch = str(kv("general.architecture"))
+# EmbeddingGemma: Gemma 3's layers attending both ways, for embeddings.
+arch = "gemma3" if file_arch == "gemma-embedding" else file_arch
 assert arch in ("llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "smollm3", "granite", "phi3", "gpt-oss", "gemma3", "gemma4", "hunyuan-dense", "lfm2", "lfm2moe", "qwen4exp"), f"unsupported architecture {arch}"
-P = arch + "."
+P = file_arch + "."
 def kv_or(k, d):
     return kv(k) if k in r.fields else d
 # Qwen3.5 files append MTP (draft) blocks after the model's own: they are not run.
@@ -108,6 +110,10 @@ RES_SCALE = float(kv(P + "residual_scale")) if (P + "residual_scale") in r.field
 LOGIT_SCALE = float(kv(P + "logit_scale")) if (P + "logit_scale") in r.fields else 1.0
 if arch == "gemma3":
     EMB_SCALE = np.sqrt(E)  # Gemma scales the embeddings by sqrt(width)
+
+# Embedding models: pooling (1 mean, 2 first token, 3 last token); EmbeddingGemma attends both ways.
+POOL = int(kv_or(P + "pooling_type", 0))
+BIDIR = file_arch == "gemma-embedding"
 
 def rms(x, g): return x / np.sqrt((x * x).mean(-1, keepdims=True) + eps) * g
 def rope(x, pos, b=None, scale=1.0, R=None, ff=None):  # x: [T, heads, HD]; rotates the first R (ROT) dims
@@ -257,6 +263,8 @@ def forward(toks):
     x = T["token_embd.weight"][toks] * EMB_SCALE
     hidden = []
     mask = np.triu(np.full((n, n), -np.inf, dtype=np.float32), 1)
+    if BIDIR:
+        mask = np.zeros((n, n), dtype=np.float32)
     for l in range(n_layer):
         g = lambda s: T[f"blk.{l}.{s}.weight"]
         h = rms(x, g("attn_norm"))
@@ -301,7 +309,9 @@ def forward(toks):
         rep = H // HKV
         k = np.repeat(k, rep, axis=1); v = np.repeat(v, rep, axis=1)
         m = mask
-        if sliding(l):  # sliding-window layers see only the last SWA positions
+        if sliding(l) and BIDIR:  # both ways: at most half the window away on either side
+            m = mask + np.where(np.abs(np.arange(n)[:, None] - np.arange(n)[None, :]) > SWA // 2, -np.inf, 0).astype(np.float32)
+        elif sliding(l):  # sliding-window layers see only the last SWA positions
             m = mask + np.where(np.arange(n)[:, None] - np.arange(n)[None, :] >= SWA, -np.inf, 0).astype(np.float32)
         sc = np.einsum("qhd,khd->hqk", q, k) * (ATT_SCALE if ATT_SCALE else 1 / np.sqrt(HD)) + m
         if f"blk.{l}.attn_sinks.weight" in T:
@@ -332,6 +342,14 @@ def forward(toks):
             f = rms(f, g("post_ffw_norm"))
         x = x + f * RES_SCALE
         hidden.append(x.copy())
+    if POOL:
+        # An embedding model: the normed states pooled into one vector, projected, length 1.
+        h = rms(x, T["output_norm.weight"])
+        v = {1: h.mean(0), 2: h[0], 3: h[-1]}[POOL]
+        for d in ("dense_2.weight", "dense_3.weight"):
+            if d in T:
+                v = v @ T[d].T
+        return hidden, (v / np.linalg.norm(v))[None, :]
     lm_head = T.get("output.weight", T["token_embd.weight"])  # tied when output.weight is absent
     logits = rms(x, T["token_embd_norm.weight" if LFM2 else "output_norm.weight"]) @ lm_head.T / LOGIT_SCALE
     if SOFTCAP > 0:

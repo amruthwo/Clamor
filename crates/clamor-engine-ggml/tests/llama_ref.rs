@@ -115,13 +115,13 @@ fn stage(f: &Fixture, layers: std::ops::Range<u32>, device: usize) -> LlamaStage
 fn hidden(o: LlamaOutput) -> Vec<f32> {
     match o {
         LlamaOutput::Hidden(h) => h,
-        LlamaOutput::Logits(_) => panic!("expected hidden states, got logits"),
+        LlamaOutput::Logits(_) | LlamaOutput::Embedding(_) => panic!("expected hidden states, got logits"),
     }
 }
 fn logits(o: LlamaOutput) -> Vec<f32> {
     match o {
         LlamaOutput::Logits(l) => l,
-        LlamaOutput::Hidden(_) => panic!("expected logits, got hidden states"),
+        LlamaOutput::Hidden(_) | LlamaOutput::Embedding(_) => panic!("expected logits, got hidden states"),
     }
 }
 
@@ -589,7 +589,7 @@ fn qwen35_check(arch: &str, separate: bool) {
             };
             match r {
                 LlamaOutput::Hidden(h) => x = Some(h),
-                LlamaOutput::Logits(l) => out = Some(l),
+                LlamaOutput::Logits(l) | LlamaOutput::Embedding(l) => out = Some(l),
             }
         }
         assert!(max_err(&out.unwrap(), &want) < 1e-4, "split {cuts:?}");
@@ -619,7 +619,7 @@ fn qwen35_check(arch: &str, separate: bool) {
 /// does not divide by 24). Its tensors must still be listed; only the KV heads must divide evenly.
 #[test]
 fn stated_head_sizes_need_not_divide_the_width() {
-    let hp = LlamaHparams { n_layer: 4, n_embd: 5120, n_head: 24, n_head_kv: 4, n_ff: 17408, n_vocab: 1000, n_ctx_train: 4096, n_rot: 64, rms_eps: 1e-6, rope_freq_base: 1e7, arch: "qwen3".into(), head_dim: 256, rope_neox: true, ssm: None, moe: None, scales: Scales::default(), per_layer: Default::default() };
+    let hp = LlamaHparams { n_layer: 4, n_embd: 5120, n_head: 24, n_head_kv: 4, n_ff: 17408, n_vocab: 1000, n_ctx_train: 4096, n_rot: 64, rms_eps: 1e-6, rope_freq_base: 1e7, arch: "qwen3".into(), head_dim: 256, rope_neox: true, ssm: None, moe: None, scales: Scales::default(), per_layer: Default::default(), embed: None };
     assert!(stage_tensors_with(|_| true, &hp, 0..4, true).is_ok());
     let uneven = LlamaHparams { n_head_kv: 5, ..hp };
     assert!(stage_tensors_with(|_| true, &uneven, 0..4, true).is_err(), "24 heads cannot share 5 KV heads");
@@ -745,7 +745,7 @@ fn gemma4_check(moe: bool) {
                 Some(h) => s.forward(1, 0, LlamaInput::Hidden(h)).unwrap(),
             } {
                 LlamaOutput::Hidden(h) => x = Some(h),
-                LlamaOutput::Logits(l) => out = Some(l),
+                LlamaOutput::Logits(l) | LlamaOutput::Embedding(l) => out = Some(l),
             }
         }
         { let e = rel(&out.unwrap(), &want); assert!(e < GELU_TOL, "split {c:?}: relative err {e}"); }
@@ -829,7 +829,7 @@ fn qwen4_check(q8: bool) {
                 Some(h) => s.forward(1, 0, LlamaInput::Hidden(h)).unwrap(),
             } {
                 LlamaOutput::Hidden(h) => x = Some(h),
-                LlamaOutput::Logits(l) => out = Some(l),
+                LlamaOutput::Logits(l) | LlamaOutput::Embedding(l) => out = Some(l),
             }
         }
         assert!(rel(&out.unwrap(), &want) < 1e-4, "q8 {q8}: split {c:?}");
@@ -851,4 +851,82 @@ fn qwen4_check(q8: bool) {
         assert!(rel(&logits(c.forward(1, 0, LlamaInput::Tokens(&TOKS)).unwrap()), &want) < 1e-4, "q8 {q8}: chunks of {chunk}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Embedding models: Qwen3-Embedding (causal, last token) and EmbeddingGemma (attention both
+/// ways, its sliding windows reaching half their width each side; mean pooling; two projections
+/// after pooling). The vector matches numpy per layer and at the end, whole and split, and every
+/// way of asking the tail gives the vector (it has no words).
+#[test]
+fn embedding_models_match_reference() {
+    if fixture().is_none() {
+        return;
+    }
+    // Longer than Gemma's tiny window (3), so the window both ways matters.
+    const TEXT: [u32; 9] = [1, 5, 9, 23, 42, 7, 3, 8, 11];
+    let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+    for (arch, layers, pooling) in [("qwen3", 4u32, Pooling::Last), ("gemma3", 8, Pooling::Mean)] {
+        let dir = std::env::temp_dir().join(format!("clamor-embed-{arch}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("m.gguf").display().to_string();
+        let py = |args: &[String]| assert!(std::process::Command::new("python3").args(args).status().unwrap().success());
+        py(&[format!("{tools}/gen_tiny_llama.py"), model.clone(), "--layers".into(), layers.to_string(), "--arch".into(), arch.into(), "--embed".into()]);
+        py(&[format!("{tools}/ref_forward.py"), model.clone(), dir.join("r.npz").display().to_string(), "--tokens".into(), TEXT.map(|t| t.to_string()).join(","), "--raw".into(), dir.display().to_string()]);
+        let ref_hidden = read_f32(dir.join("hidden.f32"));
+        let want = read_f32(dir.join("logits.f32"));
+        assert_eq!(want.len(), E);
+        let o = || StageOptions { device: cpu(), n_ctx: 32, ..Default::default() };
+        let mut full = LlamaStage::load(&model, 0..layers, o()).unwrap();
+        let hp = full.hparams().clone();
+        assert_eq!(hp.embed, Some(EmbedHparams { pooling, bidirectional: arch == "gemma3" }), "{arch}");
+        let vector = |o: LlamaOutput| match o {
+            LlamaOutput::Embedding(v) => v,
+            _ => panic!("{arch}: expected the text's vector"),
+        };
+        let rel = |got: &[f32], want: &[f32]| max_err(got, want) / want.iter().fold(1f32, |m, v| m.max(v.abs()));
+        let per = TEXT.len() * E;
+        let (out, traced) = full.forward_traced(1, 0, LlamaInput::Tokens(&TEXT)).unwrap();
+        for (l, h) in traced.iter().enumerate() {
+            let e = rel(h, &ref_hidden[l * per..(l + 1) * per]);
+            assert!(e < GELU_TOL, "{arch} layer {l}: relative err {e}");
+        }
+        let v = vector(out);
+        let len = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((len - 1.0).abs() < 1e-4, "{arch}: length {len}");
+        assert!(max_err(&v, &want) < GELU_TOL, "{arch}: vector err {}", max_err(&v, &want));
+        // The tail answers with the vector however it is asked; a text starts at position 0.
+        let v2 = vector(full.forward_logits(2, 0, LlamaInput::Tokens(&TEXT), Logits::Last).unwrap());
+        assert!(max_err(&v2, &want) < GELU_TOL, "{arch}: asked for logits");
+        assert!(full.forward(3, 4, LlamaInput::Tokens(&TEXT)).is_err(), "{arch}: a text in the middle");
+        // Split across two devices: the hidden states travel, the tail pools.
+        let cut = layers / 2 + 1;
+        let mut a = LlamaStage::load(&model, 0..cut, o()).unwrap();
+        let mut b = LlamaStage::load(&model, cut..layers, o()).unwrap();
+        let h = hidden(a.forward(1, 0, LlamaInput::Tokens(&TEXT)).unwrap());
+        let v3 = vector(b.forward(1, 0, LlamaInput::Hidden(&h)).unwrap());
+        assert!(max_err(&v3, &want) < GELU_TOL, "{arch}: split at {cut}: err {}", max_err(&v3, &want));
+        // Texts longer than a prefill chunk are still taken whole.
+        let mut small = LlamaStage::load(&model, 0..layers, StageOptions { prefill_chunk: 4, ..o() }).unwrap();
+        let v4 = vector(small.forward(1, 0, LlamaInput::Tokens(&TEXT)).unwrap());
+        assert!(max_err(&v4, &want) < GELU_TOL, "{arch}: with small chunks");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Regression: a traced pass after a plain one on the same stage (and the other way round) read
+/// the allocator's old plan: wrong hidden states, or a crash.
+#[test]
+fn traced_and_plain_passes_can_alternate() {
+    let Some(f) = fixture() else { return };
+    let mut s = stage(f, 0..N_LAYER, cpu());
+    for round in 0..2u64 {
+        let _ = s.forward(50 + round, 0, LlamaInput::Tokens(&TOKENS)).unwrap();
+        let (out, traced) = s.forward_traced(60 + round, 0, LlamaInput::Tokens(&TOKENS)).unwrap();
+        for (l, h) in traced.iter().enumerate() {
+            assert!(max_err(h, &f.hidden[l]) < 1e-4, "round {round} layer {l}: err {}", max_err(h, &f.hidden[l]));
+        }
+        assert!(max_err(&logits(out), &f.logits) < 1e-4, "round {round} logits");
+        let again = logits(s.forward(70 + round, 0, LlamaInput::Tokens(&TOKENS)).unwrap());
+        assert!(max_err(&again, &f.logits) < 1e-4, "round {round}: plain after traced");
+    }
 }

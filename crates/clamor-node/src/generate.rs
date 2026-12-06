@@ -89,6 +89,7 @@ pub async fn run_with(head: HeadHandle, prompt: Vec<u32>, max_new: u32, stop: Op
                     }
                 }
                 Ok(Some(Event::Done(r))) => break r,
+                Ok(Some(Event::Vector(_))) => break DoneReason::Failed("this is an embedding model: it makes vectors, not text".into()),
             }
         }
     };

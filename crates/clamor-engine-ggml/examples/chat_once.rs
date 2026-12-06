@@ -33,7 +33,7 @@ fn main() {
     for _ in 0..max {
         let logits = match s.forward_logits(1, pos, LlamaInput::Tokens(&input), Logits::Last).expect("forward") {
             LlamaOutput::Logits(l) => l,
-            LlamaOutput::Hidden(_) => unreachable!(),
+            LlamaOutput::Hidden(_) | LlamaOutput::Embedding(_) => unreachable!(),
         };
         pos += input.len() as u32;
         let next = logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap();

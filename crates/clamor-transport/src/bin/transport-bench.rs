@@ -66,6 +66,7 @@ async fn main() {
                 match ev {
                     Event::Token { id, .. } => got.push(id),
                     Event::Done(_) => break,
+                    Event::Vector(_) => {}
                 }
             }
             assert_eq!(got, reference_tokens(&[i + 1, 2, 3], a.tokens, a.layers, vocab), "pipeline output diverged from reference");

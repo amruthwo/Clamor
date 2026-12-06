@@ -68,6 +68,8 @@ pub enum StageInput<'a> {
 pub enum StageOutput {
     Acts(Acts),
     Token { id: u32, eos: bool },
+    /// An embedding model's tail: the text's vector (the request ends with it).
+    Vector(Vec<f32>),
 }
 
 /// The inference engine behind a stage. Called from a blocking-safe context, one call at a time.
@@ -195,9 +197,11 @@ pub enum DoneReason {
     Failed(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Token { id: u32, pos: u32 },
+    /// An embedding model's vector for the text; `Done(Eos)` follows.
+    Vector(Vec<f32>),
     Done(DoneReason),
 }
 
@@ -564,6 +568,7 @@ impl<E: StageExecutor> Head<E> {
                         self.solo_next.push_back((req, p, t));
                     }
                 }
+                StageOutput::Vector(v) => self.on_vector(req, v),
             }
         }
         Ok(())
@@ -600,6 +605,15 @@ impl<E: StageExecutor> Head<E> {
                 None
             }
             None => Some((pos, vec![id])),
+        }
+    }
+
+    /// An embedding model's answer: the vector, and the request is done.
+    fn on_vector(&mut self, req: u64, v: Vec<f32>) {
+        if let Some(st) = self.reqs.get(&req) {
+            let _ = st.out.send(Event::Vector(v));
+            let _ = st.out.send(Event::Done(DoneReason::Eos));
+            self.finish(req);
         }
     }
 
@@ -726,6 +740,9 @@ async fn head_loop<E: StageExecutor>(cfg: StageConfig, exec: E, mut up: Option<L
                             head.forward(f.header.request, pos, toks).await?;
                         }
                         head.drain_pending().await?;
+                    } else if f.header.kind == Kind::Vector {
+                        head.on_vector(f.header.request, f.floats());
+                        head.drain_pending().await?;
                     } else if f.header.kind == Kind::Tokens {
                         // A checked batch: several words (the last may be an end token).
                         let ids = f.ids();
@@ -805,6 +822,7 @@ async fn worker_loop<E: StageExecutor>(cfg: StageConfig, mut exec: E, role: Role
                         Frame::acts(cfg.epoch, req, pos, &a)
                     }
                     Ok(StageOutput::Token { id, eos }) => Frame::token(cfg.epoch, req, pos + n_tokens, id, eos),
+                    Ok(StageOutput::Vector(v)) => Frame::vector(cfg.epoch, req, &v),
                     // Fail this request only: free it here and tell the head, via the rest of the ring.
                     Err(e) => {
                         release(&mut exec, &mut released, req);

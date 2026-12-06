@@ -30,8 +30,11 @@ p.add_argument("--alignment", type=int, default=0, help="GGUF data alignment (de
 p.add_argument("--q8", action="store_true", help="store the 2-D weights as Q8_0 (as most real GGUFs are quantized)")
 p.add_argument("--bytes-vocab", action="store_true",
                help="add a byte-level BPE tokenizer: the 256 byte tokens + ChatML specials, no merges (vocab 259)")
+p.add_argument("--embed", action="store_true", help="an embedding model: qwen3 -> last-token pooling (as Qwen3-Embedding), gemma3 -> gemma-embedding (EmbeddingGemma: both ways, mean pooling, dense_2/dense_3); no output.weight")
 p.add_argument("--template", help="a file holding a chat template to store as tokenizer.chat_template")
 a = p.parse_args()
+assert not a.embed or a.arch in ("qwen3", "gemma3"), "--embed is for qwen3 or gemma3"
+ARCH = "gemma-embedding" if a.embed and a.arch == "gemma3" else a.arch
 
 def add_template(wr):
     if a.template:
@@ -345,7 +348,7 @@ if a.arch in ("lfm2", "lfm2moe"):
 if a.arch == "gemma4":
     gemma4(a)
     raise SystemExit
-wr = gguf.GGUFWriter(a.out, a.arch)
+wr = gguf.GGUFWriter(a.out, ARCH)
 if a.alignment:
     wr.add_custom_alignment(a.alignment)
 _add = wr.add_tensor
@@ -413,10 +416,14 @@ wr.add_rope_freq_base(1e6 if a.arch == "gemma3" else 10000.0)
 if a.arch == "gemma3":
     # Five of every six layers slide (window 3 here; 1024 in the 4B), with RoPE base 10000; the
     # others use the base above, scaled linearly by 1/8. Final logits soft-capped at 30.
-    wr.add_uint32("gemma3.attention.sliding_window", 3)
-    wr.add_string("gemma3.rope.scaling.type", "linear")
-    wr.add_float32("gemma3.rope.scaling.factor", 8.0)
-    wr.add_float32("gemma3.final_logit_softcapping", 30.0)
+    wr.add_uint32(f"{ARCH}.attention.sliding_window", 3)
+    if not a.embed:  # EmbeddingGemma has neither
+        wr.add_string("gemma3.rope.scaling.type", "linear")
+        wr.add_float32("gemma3.rope.scaling.factor", 8.0)
+        wr.add_float32("gemma3.final_logit_softcapping", 30.0)
+if a.embed:
+    # llama.cpp's pooling_type: 1 mean, 3 last token.
+    wr.add_uint32(f"{ARCH}.pooling_type", 1 if a.arch == "gemma3" else 3)
 if a.arch != "qwen35moe":  # the real Qwen3.6 files leave it out too
     wr.add_vocab_size(V)
 if a.bytes_vocab:
@@ -528,7 +535,11 @@ if a.rope_freqs:
     # Llama 3 style: low frequencies slowed down, high ones untouched.
     wr.add_tensor("rope_freqs.weight", np.linspace(1.0, 8.0, HD // 2).astype(np.float32))
 wr.add_tensor("output_norm.weight", (1 + 0.1 * rng.standard_normal(E)).astype(np.float32))
-if not a.tied:
+if a.embed and a.arch == "gemma3":
+    # EmbeddingGemma: after pooling, up to 4x the width and back.
+    wr.add_tensor("dense_2.weight", w(4 * E, E))
+    wr.add_tensor("dense_3.weight", w(E, 4 * E))
+elif not a.tied and not a.embed:
     wr.add_tensor("output.weight", w(V, E))
 
 add_template(wr)

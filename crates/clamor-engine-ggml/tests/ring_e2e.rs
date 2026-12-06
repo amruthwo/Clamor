@@ -341,7 +341,10 @@ async fn cancel_works_on_a_one_stage_ring() {
         assert!(matches!(e, Event::Token { .. }), "a finished before b started");
         a_so_far += 1;
     }
-    assert!(a_so_far < 50, "a wrote {a_so_far} tokens before b's first");
+    // The bug made b wait for all 400 of a's. How many come first otherwise depends on how fast
+    // the engine is next to this test's own turn on a busy machine (53 on Windows CI once its
+    // builds stopped running ggml's debug asserts), so the bound only needs to tell the two apart.
+    assert!(a_so_far < 200, "a wrote {a_so_far} tokens before b's first");
     let _ = (collect(a).await, collect(b).await);
     ring.assert_all_released().await;
 }

@@ -41,6 +41,19 @@ devices hold it, start it, or delete it (admins):
 A model that is running cannot be deleted: stop it first. Devices older than Clamor 0.7.0 cannot
 be asked to delete, and are listed when that happens.
 
+## Several models at once
+
+The swarm can run more than one model, memory permitting. While a model runs, **Start** (in
+**Find a model** or on a model file) asks what to do:
+
+- **Run alongside** keeps the running models and adds this one. If the swarm lacks the memory
+  for both, Clamor says so and nothing is stopped.
+- **Switch to this** stops the running models first.
+
+The models running alongside are listed under **Also running**, each with its own **Stop**. In
+a chat, the model picker in the header chooses between them (new chats start with the one you
+used last); through the [API](api.md), the `model` field picks one by name.
+
 ## Where models are kept
 
 **Model files** are in each device's models folder. In the desktop app, open it from the Models

@@ -963,7 +963,7 @@ function renderModels() {
   const list = Object.values(files).sort((a, b) => a.name.localeCompare(b.name));
   $('model-files').innerHTML = list.map(f => {
     const running = (o.models || []).some(x => x.name === f.name);
-    return `<div role="button" tabindex="0" class="item st" onclick='modelFileSheet(${js(f.id)})'>${ic('description', 'lead-icon')}<div class="text"><span class="h">${esc(modelName(f.name))}</span><span class="s">${gib(f.size)} GB · on ${esc(f.on.map(dn).join(', '))}</span></div><div class="trail">${running ? '<span class="badge pri">Running</span>' : admin ? `<button class="btn tonal sm st" onclick='event.stopPropagation();startModel(${js(f.name)})'>Start</button>` : ''}${ic('chevron_right')}</div></div>`;
+    return `<div role="button" tabindex="0" class="item st" onclick='modelFileSheet(${js(f.id)})'>${ic('description', 'lead-icon')}<div class="text"><span class="h">${esc(modelName(f.name))}</span><span class="s">${gib(f.size)} GB · on ${esc(f.on.map(dn).join(', '))}</span></div><div class="trail">${running ? '<span class="badge pri">Running</span>' : admin ? `<button class="btn tonal sm st" onclick='event.stopPropagation();${anyRunning() ? `modelFileSheet(${js(f.id)})` : `startModel(${js(f.name)})`}'>Start</button>` : ''}${ic('chevron_right')}</div></div>`;
   }).join('') || '<div class="empty">No model files yet.</div>';
 }
 // The person's own answer settings, next to the model they apply to.
@@ -1012,7 +1012,7 @@ window.modelFileSheet = id => {
       <div class="body-s muted">Other devices only keep the parts they ran, in their cache. ${f.on.length > 1 ? 'One copy is enough for the whole swarm.' : ''}</div>
       ${admin && !running ? `<div><div class="title-s" style="margin-bottom:8px">Context</div><div class="seg" id="mf-ctx"><button type="button" class="st" data-v="" aria-pressed="true">Standard</button><button type="button" class="st" data-v="8192" aria-pressed="false">8k</button><button type="button" class="st" data-v="16384" aria-pressed="false">16k</button><button type="button" class="st" data-v="32768" aria-pressed="false">32k</button></div><div class="body-s muted" style="margin-top:8px">How much text the model sees at once. Standard suits chat; coding tools and long documents need 16k or more, which takes more memory (the plan shows if it fits).</div></div>` : ''}
       ${blocked && admin ? `<div class="banner warn">${ic('info')}<div class="text">${blocked}</div></div>` : ''}
-      <div class="acts">${admin && !running ? `<button class="btn danger st" onclick='deleteModel(${js(id)}, null)'>${ic('delete')}Delete from all devices</button>` : ''}<button class="btn text st" onclick="closeOverlay()">Close</button>${admin && !running && o.model ? `<button class="btn tonal st" title="Keep the running models; the chat's model picker chooses between them" onclick='startModel(${js(f.name)}, segValue($("mf-ctx")), true);closeOverlay()'>Run alongside</button>` : ''}${admin && !running ? `<button class="btn filled st" title="${o.model ? 'Stops the running models' : ''}" onclick='startModel(${js(f.name)}, segValue($("mf-ctx")));closeOverlay()'>${o.model ? 'Switch to this' : 'Start'}</button>` : ''}</div>
+      <div class="acts">${admin && !running ? `<button class="btn danger st" onclick='deleteModel(${js(id)}, null)'>${ic('delete')}Delete from all devices</button>` : ''}<button class="btn text st" onclick="closeOverlay()">Close</button>${admin && !running ? startButtons(f.name, 'segValue($("mf-ctx"))') : ''}</div>
     </div>`);
   if ($('mf-ctx')) bindSegs($('overlays'));
 };
@@ -1054,12 +1054,23 @@ function modelLine(m) {
   if (!f.feasible) return `${gbs} · Too big for this swarm right now`;
   return `${gbs} · ~${f.decode_tok_s >= 10 ? f.decode_tok_s.toFixed(0) : f.decode_tok_s.toFixed(1)} tok/s on ${plural(f.devices, 'device')}`;
 }
+function anyRunning() { return (o.models || []).length > 0 || !!o.model; }
+// Whether a catalog model is running (as the main model or alongside another).
+function catRunning(m) { return (o.models || (o.model ? [o.model] : [])).some(x => m.have.some(h => h.file === x.name)); }
+// Start buttons for a model file. With a model running: "Run alongside" (keeps it; the chat's
+// model picker chooses between them) and "Switch to this" (stops it). ctx: JS for the context.
+function startButtons(file, ctx) {
+  const go = add => `onclick='startModel(${js(file)}${ctx ? ', ' + ctx : ', null'}${add ? ', true' : ''});closeOverlay()'`;
+  if (!anyRunning()) return `<button class="btn filled st" ${go(false)}>Start</button>`;
+  return `<button class="btn tonal st" title="Stops the running models" ${go(false)}>Switch to this</button><button class="btn filled st" title="Keeps the running models; the chat's model picker chooses between them" ${go(true)}>Run alongside</button>`;
+}
 function modelAction(m) {
-  const admin = me.role !== 'member', d = m.download, running = o.model && m.have.some(h => h.file === o.model.name);
+  const admin = me.role !== 'member', d = m.download, running = catRunning(m);
   if (running) return '<span class="badge pri">Running</span>';
   if (d && ['downloading', 'verifying'].includes(d.state)) return `<span class="body-s">${d.state === 'verifying' ? 'Checking…' : Math.floor(d.done / d.total * 100) + '%'}</span>`;
   const here = m.have.find(h => h.quant === m.file.quant) || m.have[0];
-  if (here && admin && m.runs) return `<button class="btn tonal sm st" onclick='event.stopPropagation();startModel(${js(here.file)})'>Start</button>`;
+  // With a model running, Start opens the model's sheet: run it alongside, or switch.
+  if (here && admin && m.runs) return `<button class="btn tonal sm st" onclick='event.stopPropagation();${anyRunning() ? `modelSheet(${js(m.id)})` : `startModel(${js(here.file)})`}'>Start</button>`;
   if (here) return '<span class="badge ok">On the swarm</span>';
   if (admin && m.runs) return `<button class="icon-btn tonal st" title="Download" onclick='event.stopPropagation();downloadModel(${js(m.id)})'>${ic('download')}</button>`;
   return '';
@@ -1094,7 +1105,7 @@ window.modelSheet = id => {
         <a class="item st" href="https://huggingface.co/${esc(m.repo)}" target="_blank" rel="noopener" style="text-decoration:none;color:inherit">${ic('open_in_new', 'lead-icon')}<div class="text"><span class="h">Source</span><span class="s">huggingface.co/${esc(m.repo)} · SHA-256 ${esc(m.file.sha256.slice(0, 12))}…</span></div></a>
       </div>
       ${busy ? `<div><div class="body-s muted">${d.state === 'verifying' ? 'Checking the file…' : `Downloading: ${(d.done / 1e9).toFixed(2)} of ${(d.total / 1e9).toFixed(2)} GB`}</div><div class="pbar"><i style="width:${(d.done / d.total * 100).toFixed(1)}%"></i></div></div>` : ''}
-      <div class="acts">${!busy && admin && m.have.length ? `<button class="btn danger st" onclick='closeOverlay();modelFileSheet(${js(Object.values(modelFiles).find(x => m.have.some(h => h.file === x.name))?.id || '')})'>${ic('delete')}Manage files</button>` : ''}${busy && admin ? `<button class="btn text st" onclick='cancelDownload(${js(d.file)})'>Cancel download</button>` : ''}<button class="btn text st" onclick="closeOverlay()">Close</button>${!busy && admin && m.runs ? (m.have.length ? `<button class="btn filled st" onclick='closeOverlay();startModel(${js((m.have.find(h => h.quant === m.file.quant) || m.have[0]).file)})'>Start</button>` : `<button class="btn filled st" onclick='closeOverlay();downloadModel(${js(m.id)})'>${ic('download')}Download ${(m.file.size / 1e9).toFixed(1)} GB</button>`) : ''}</div>
+      <div class="acts">${!busy && admin && m.have.length ? `<button class="btn danger st" onclick='closeOverlay();modelFileSheet(${js(Object.values(modelFiles).find(x => m.have.some(h => h.file === x.name))?.id || '')})'>${ic('delete')}Manage files</button>` : ''}${busy && admin ? `<button class="btn text st" onclick='cancelDownload(${js(d.file)})'>Cancel download</button>` : ''}<button class="btn text st" onclick="closeOverlay()">Close</button>${!busy && admin && m.runs ? (m.have.length ? (catRunning(m) ? '<span class="badge pri">Running</span>' : startButtons((m.have.find(h => h.quant === m.file.quant) || m.have[0]).file)) : `<button class="btn filled st" onclick='closeOverlay();downloadModel(${js(m.id)})'>${ic('download')}Download ${(m.file.size / 1e9).toFixed(1)} GB</button>`) : ''}</div>
     </div>`);
 };
 window.downloadModel = id => act(async () => { const r = await api('/api/models/download', 'POST', { id, quant: catQuant }); loadCatalog(true); return r; }, 'Downloading… it continues if you close this page');

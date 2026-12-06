@@ -129,37 +129,114 @@ fn hash(s: &str) -> u64 {
     h.finish()
 }
 
-/// Vectors for `texts`, made by the running embedding model where not cached.
-async fn vectors(shared: &Shared, texts: &[String]) -> Result<(String, Vec<Vec<f32>>), String> {
+/// What reading the documents came to.
+pub enum Fitted {
+    /// Use the conversation as it is (it fits, or nothing can be done).
+    Same,
+    /// The conversation with only the parts of its documents that match the question, and what
+    /// was read.
+    Shorter(Conversation, String),
+    /// Stop was pressed while the documents were being read.
+    Stopped,
+}
+
+/// Pieces turned into vectors per call: small enough to show progress and notice Stop.
+const BATCH: usize = 8;
+
+/// Vectors for `texts`, made by the running embedding model where not cached (or being made by
+/// another reader: then it waits for those). `progress(done, total)` as it goes; `None` when
+/// `stop` fired.
+async fn vectors(shared: &Shared, texts: &[String], progress: &(dyn Fn(usize, usize) + Send + Sync), stop: &tokio::sync::Notify) -> Result<Option<Vec<Vec<f32>>>, String> {
     let model = {
         let sw = shared.lock().unwrap();
         sw.models().into_iter().find(|p| p.embedding).map(|p| p.model.trim_end_matches(".gguf").to_string()).ok_or("no embedding model")?
     };
-    let missing: Vec<String> = {
-        let c = cache().lock().unwrap();
-        let mut seen = std::collections::HashSet::new();
-        texts.iter().filter(|t| !c.contains_key(&(model.clone(), hash(t))) && seen.insert(hash(t))).cloned().collect()
-    };
-    for batch in missing.chunks(256) {
-        let got = crate::embeddings::embed(shared, Some(&model), batch).await.map_err(|(_, m)| m)?;
-        let mut c = cache().lock().unwrap();
-        if c.len() + batch.len() > CACHE_MAX {
-            c.clear();
+    let key = |t: &String| (model.clone(), hash(t));
+    loop {
+        // What is there, what another reader is making, and what is left for this one (marked
+        // as being made until this pass ends, however it ends).
+        let (todo, waiting, have) = {
+            let c = cache().lock().unwrap();
+            let mut busy = in_flight().lock().unwrap();
+            let (mut todo, mut waiting, mut have) = (Vec::new(), 0, 0);
+            let mut seen = std::collections::HashSet::new();
+            for t in texts {
+                if !seen.insert(hash(t)) {
+                    continue;
+                }
+                if c.contains_key(&key(t)) {
+                    have += 1;
+                } else if busy.contains(&key(t)) {
+                    waiting += 1;
+                } else {
+                    busy.insert(key(t));
+                    todo.push(t.clone());
+                }
+            }
+            (todo, waiting, have)
+        };
+        let _mine = InFlight(todo.iter().map(key).collect());
+        let unique = have + waiting + todo.len();
+        progress(have, unique);
+        if todo.is_empty() && waiting == 0 {
+            break;
         }
-        for (t, v) in batch.iter().zip(got.vectors) {
-            c.insert((model.clone(), hash(t)), v);
+        if todo.is_empty() {
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => continue,
+                _ = stop.notified() => return Ok(None),
+            }
+        }
+        for (n, batch) in todo.chunks(BATCH).enumerate() {
+            let got = tokio::select! {
+                r = crate::embeddings::embed(shared, Some(&model), batch) => r.map_err(|(_, m)| m)?,
+                _ = stop.notified() => return Ok(None),
+            };
+            let mut c = cache().lock().unwrap();
+            if c.len() + batch.len() > CACHE_MAX {
+                c.clear();
+            }
+            for (t, v) in batch.iter().zip(got.vectors) {
+                c.insert(key(t), v);
+            }
+            drop(c);
+            progress(have + (n + 1) * BATCH, unique);
         }
     }
     let c = cache().lock().unwrap();
-    let out = texts.iter().map(|t| c.get(&(model.clone(), hash(t))).cloned().ok_or("a vector went missing")).collect::<Result<Vec<_>, _>>()?;
-    Ok((model, out))
+    let out = texts.iter().map(|t| c.get(&key(t)).cloned().ok_or("a vector went missing")).collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(out))
+}
+
+/// Texts some reader is turning into vectors right now.
+fn in_flight() -> &'static Mutex<std::collections::HashSet<(String, u64)>> {
+    static F: OnceLock<Mutex<std::collections::HashSet<(String, u64)>>> = OnceLock::new();
+    F.get_or_init(Default::default)
+}
+
+/// Marks texts as being read until dropped.
+struct InFlight(Vec<(String, u64)>);
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut busy = in_flight().lock().unwrap();
+        for k in &self.0 {
+            busy.remove(k);
+        }
+    }
 }
 
 /// When `conv` with its documents is too long for a prompt of `budget` tokens and an embedding
 /// model is running: the conversation with only the parts of the documents that match the last
 /// question, and a note saying what was read. `None`: it fits (or nothing can be done; the
 /// usual rules then apply, which drop the oldest messages).
-pub async fn fit_documents(shared: &Shared, tok: &Tokenizer, conv: &Conversation, opts: &ChatOptions, budget: usize) -> Option<(Conversation, String)> {
+pub async fn fit_documents(shared: &Shared, tok: &Tokenizer, conv: &Conversation, opts: &ChatOptions, budget: usize, status: &(dyn Fn(String) + Send + Sync), stop: &tokio::sync::Notify) -> Fitted {
+    match fit(shared, tok, conv, opts, budget, status, stop).await {
+        Some(f) => f,
+        None => Fitted::Same,
+    }
+}
+
+async fn fit(shared: &Shared, tok: &Tokenizer, conv: &Conversation, opts: &ChatOptions, budget: usize, status: &(dyn Fn(String) + Send + Sync), stop: &tokio::sync::Notify) -> Option<Fitted> {
     let msgs = crate::chats::model_messages(conv);
     let full = encode_chat_opts(tok, &msgs, opts).ok()?.len();
     if full <= budget || !conv.messages.iter().any(|m| m.role == "user" && !blocks(&m.content).is_empty()) {
@@ -204,8 +281,12 @@ pub async fn fit_documents(shared: &Shared, tok: &Tokenizer, conv: &Conversation
         let (q, passage) = framing(&model);
         let mut texts: Vec<String> = all.iter().map(|(_, _, p)| format!("{passage}{p}")).collect();
         texts.push(format!("{q}{ask}"));
-        let (_, v) = match vectors(shared, &texts).await {
-            Ok(v) => v,
+        let what = if docs.len() == 1 { docs[0].1.name.clone() } else { format!("{} documents", docs.len()) };
+        let n_pieces = all.len();
+        let progress = move |done: usize, _: usize| status(format!("Reading {what}: {} of {n_pieces} parts\u{2026}", done.min(n_pieces)));
+        let v = match vectors(shared, &texts, &progress, stop).await {
+            Ok(Some(v)) => v,
+            Ok(None) => return Some(Fitted::Stopped),
             Err(e) => {
                 eprintln!("document search: {e}");
                 return None;
@@ -235,7 +316,29 @@ pub async fn fit_documents(shared: &Shared, tok: &Tokenizer, conv: &Conversation
         m.content = with_bodies(&m.content, |n, old| if n == name { body.clone() } else { old.to_string() });
     }
     let note = if notes.is_empty() { return None } else { format!("Read {}", notes.join(", ")) };
-    Some((out, note))
+    Some(Fitted::Shorter(out, note))
+}
+
+/// Documents shorter than this are not read ahead (they usually fit whole).
+const READ_AHEAD_MIN: usize = 4000;
+
+/// Start turning a just-attached document into vectors (before the question is sent), so a
+/// question about it is answered sooner. `text` is the document as the message will hold it.
+/// Returns how many pieces will be read (0: nothing to do).
+pub fn read_ahead(shared: &Shared, text: String) -> usize {
+    let model = shared.lock().unwrap().models().into_iter().find(|p| p.embedding && p.ready()).map(|p| p.model.clone());
+    let Some(model) = model.filter(|_| text.len() >= READ_AHEAD_MIN) else { return 0 };
+    let (_, passage) = framing(&model);
+    let texts: Vec<String> = pieces(&text).into_iter().map(|p| format!("{passage}{p}")).collect();
+    let n = texts.len();
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        let never = tokio::sync::Notify::new();
+        if let Err(e) = vectors(&shared, &texts, &|_, _| {}, &never).await {
+            eprintln!("reading a document ahead: {e}");
+        }
+    });
+    n
 }
 
 /// `content` with each document's text replaced by `f(name, text)`.

@@ -88,6 +88,7 @@ pub async fn serve(bind: String, tls_bind: String, shared: Shared) -> anyhow::Re
         .route("/api/chats/{id}/stop", post(stop_chat))
         .route("/api/chats/{id}/topic", post(new_topic))
         .route("/api/chats/{id}/model", post(set_chat_model))
+        .route("/api/docsearch/read", post(read_document))
         .route("/api/chats/group/clear", post(clear_group))
         .route("/api/me/prefs", post(set_prefs))
         .route("/api/update/check", post(update_check))
@@ -1512,11 +1513,14 @@ struct SendReq {
 /// object per line (see `generate::progress_body`). The reply is written (and saved) even if
 /// the asker goes away; POST .../stop ends it early.
 async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Caller>, Path(id): Path<String>, Json(req): Json<SendReq>) -> Result<axum::response::Response, (StatusCode, String)> {
-    use crate::generate::{chat_prompt_opts, chat_sampling, failed, progress_body, spawn_reply, spawn_reply_online, Generation, Progress};
+    use crate::generate::{progress_body, Generation, Progress};
     let content = req.content.trim().to_string();
     if content.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "say something".into()));
     }
+    let (tx, rx) = tokio::sync::watch::channel(Progress::default());
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let approval: crate::generate::Approval = Default::default();
     let conv = {
         let mut sw = shared.lock().unwrap();
         open_chat(&sw, &id, &caller)?;
@@ -1524,10 +1528,19 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
             return Err((StatusCode::CONFLICT, "the model is still answering the last message".into()));
         }
         sw.chats.append(&id, crate::chats::ChatMsg { role: "user".into(), content, by: Some(caller.name.clone()), at: unix_now(), tok_s: None, error: None, stopped: false, ..Default::default() });
+        // Answering from now on (reading long documents first can take a while): Stop works,
+        // and a second message waits.
+        sw.generating.insert(id.clone(), Generation { asker: caller.person.clone(), stop: stop.clone(), progress: rx.clone(), approval: approval.clone() });
         sw.chats.get(&id).cloned().expect("exists")
     };
-    let (tx, rx) = tokio::sync::watch::channel(Progress::default());
-    let stop = Arc::new(tokio::sync::Notify::new());
+    // The reply is prepared and written in its own task: the progress stream starts at once.
+    tokio::spawn(answer(shared, id, caller, conv, tx, stop, approval));
+    Ok(progress_body(rx))
+}
+
+/// Prepare and write the reply to the last message of `conv` (send_chat).
+async fn answer(shared: Shared, id: String, caller: Caller, conv: crate::chats::Conversation, tx: tokio::sync::watch::Sender<crate::generate::Progress>, stop: Arc<tokio::sync::Notify>, approval: crate::generate::Approval) {
+    use crate::generate::{chat_prompt_opts, chat_sampling, failed, spawn_reply, spawn_reply_online, Progress};
     // The conversation's model, else the one this person used last, else the first running.
     // Auto: the one that suits this question (router.rs).
     let mut want = conv.model.clone().or_else(|| shared.lock().unwrap().auth.profile.person(&caller.person).and_then(|p| p.last_model.clone()));
@@ -1541,12 +1554,24 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
     let conv = match ready_pipeline_for(&shared, want.as_deref()) {
         Ok((_, _, n_ctx, Some(tok))) => {
             let opts = think_for(&shared, &caller.person, &tok).opts(None);
-            match crate::docsearch::fit_documents(&shared, &tok, &conv, &opts, crate::generate::prompt_budget(n_ctx)).await {
-                Some((shorter, note)) => {
+            let tx2 = tx.clone();
+            let progress = move |s: String| {
+                tx2.send_replace(Progress { status: Some(s), ..Default::default() });
+            };
+            match crate::docsearch::fit_documents(&shared, &tok, &conv, &opts, crate::generate::prompt_budget(n_ctx), &progress, &stop).await {
+                crate::docsearch::Fitted::Shorter(shorter, note) => {
                     read = Some(note);
                     shorter
                 }
-                None => conv,
+                crate::docsearch::Fitted::Same => conv,
+                crate::docsearch::Fitted::Stopped => {
+                    let msg = crate::chats::ChatMsg { role: "assistant".into(), at: unix_now(), stopped: true, ..Default::default() };
+                    let mut sw = shared.lock().unwrap();
+                    sw.chats.append(&id, msg.clone());
+                    sw.generating.remove(&id);
+                    let _ = tx.send(Progress { done: Some(msg), ..Default::default() });
+                    return;
+                }
             }
         }
         _ => conv,
@@ -1561,7 +1586,9 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
     match setup {
         Err(e) => {
             let msg = failed(e);
-            shared.lock().unwrap().chats.append(&id, msg.clone());
+            let mut sw = shared.lock().unwrap();
+            sw.chats.append(&id, msg.clone());
+            sw.generating.remove(&id);
             let _ = tx.send(Progress { done: Some(msg), ..Default::default() });
         }
         Ok((head, tok, n_ctx, prompt)) => {
@@ -1573,10 +1600,8 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
                 let style = sw.auth.profile.person(&caller.person).and_then(|p| p.answer_style.clone()).unwrap_or_else(|| "balanced".into());
                 sw.pipeline_at(chosen_epoch).filter(|p| p.request_settings).map(|p| chat_sampling(&p.model, &style, think.on != Some(false)))
             };
-            let approval: crate::generate::Approval = Default::default();
             let (online, servers, manager) = {
-                let mut sw = shared.lock().unwrap();
-                sw.generating.insert(id.clone(), Generation { asker: caller.person.clone(), stop: stop.clone(), progress: rx.clone(), approval: approval.clone() });
+                let sw = shared.lock().unwrap();
                 // Tools (web search, the asker's MCP servers): their choice, with a model that can
                 // call tools.
                 let can = clamor_engine_ggml::template_supports_tools(&tok);
@@ -1615,7 +1640,13 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
             }
         }
     }
-    Ok(progress_body(rx))
+}
+
+/// A document was just attached (`{"text": ...}`, as the message will hold it): start reading it
+/// with the embedding model, so a question about it is answered sooner (docsearch.rs).
+async fn read_document(State(shared): State<Shared>, Json(req): Json<Value>) -> ApiResult {
+    let text = req["text"].as_str().unwrap_or_default().to_string();
+    Ok(Json(json!({ "pieces": crate::docsearch::read_ahead(&shared, text) })))
 }
 
 /// Choose the model a conversation talks to (`{"model": "Qwen3-4B..."}`, or null for the default):

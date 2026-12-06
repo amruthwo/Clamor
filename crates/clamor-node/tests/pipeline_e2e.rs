@@ -2212,6 +2212,19 @@ fn long_documents_are_searched_with_an_embedding_model() {
     assert!(done["error"].is_null(), "{done}");
     let read = done["read"].as_str().unwrap_or_else(|| panic!("no note of what was read: {done}"));
     assert!(read.starts_with("Read ") && read.ends_with(" parts of notes.txt"), "{read}");
+    // While reading, the reply says so (the stream starts before the document is read).
+    assert!(lines.iter().any(|l| l["status"].as_str().is_some_and(|s| s.starts_with("Reading notes.txt: "))), "{lines:?}");
+    // Read ahead when attached: a second document starts being read before any question.
+    let other: String = (0..120).map(|i| format!("Entry {i}: a different text about birds and boats.\n")).collect();
+    let (st, r) = http(portal, "POST", "/api/docsearch/read", Some(json!({ "text": other.trim_end() })));
+    assert_eq!(st, 200, "{r}");
+    assert!(r["pieces"].as_u64().is_some_and(|n| n > 1), "{r}");
+    let (_, r) = http(portal, "POST", "/api/docsearch/read", Some(json!({ "text": "short" })));
+    assert_eq!(r["pieces"], 0, "short documents fit whole: {r}");
+    let (_, c) = http(portal, "POST", "/api/chats", None);
+    let chat2 = c["id"].as_str().unwrap().to_string();
+    let (_, _, done2) = chat_send(portal, &chat2, &format!("Boats?\n\n--- file: birds.txt ---\n{}\n--- end of birds.txt ---", other.trim_end()));
+    assert!(done2["error"].is_null() && done2["read"].as_str().is_some_and(|r| r.ends_with("parts of birds.txt")), "{done2}");
     // The conversation keeps the whole document (only the model's prompt was shortened).
     let (_, g) = http(portal, "GET", &format!("/api/chats/{chat}"), None);
     assert_eq!(g["messages"][0]["content"].as_str(), Some(message.as_str()));

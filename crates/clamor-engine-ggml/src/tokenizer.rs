@@ -485,8 +485,16 @@ impl Tokenizer {
         if self.ids.contains_key("<|channel|>") {
             crate::chat::harmony_to_think(&self.decode(ids, false))
         } else if self.ids.contains_key("<|channel>") {
-            // Gemma 4 (its channel markers are not control tokens, so they survive decoding).
-            crate::chat::gemma4_to_think(&self.decode(ids, true))
+            // Gemma 4 (its channel and tool-call markers are not control tokens, so they survive
+            // decoding); its calls become canonical `<tool_call>` blocks.
+            crate::chat::gemma4_reply(&self.decode(ids, true))
+        } else if CALL_MARKERS.iter().any(|m| self.ids.contains_key(*m)) {
+            // LFM2, Mistral, Phi-4-mini: their call markers are control tokens; keep them to find
+            // the calls, which become canonical `<tool_call>` blocks.
+            let keep: Vec<u32> = CALL_MARKERS.iter().filter_map(|m| self.ids.get(*m).copied()).collect();
+            let bytes: Vec<u8> = ids.iter().filter(|&&id| keep.contains(&id) || !self.is_control(id)).flat_map(|&id| self.token_bytes(id)).collect();
+            let text = String::from_utf8_lossy(&bytes);
+            crate::tools::phi_calls(&crate::tools::mistral_calls(&crate::tools::lfm2_calls(&text)))
         } else if self.ids.contains_key("<answer>") {
             // Hunyuan wraps its answer in <answer> tags: show just the answer.
             crate::chat::strip_answer_tags(&self.decode(ids, true))
@@ -500,6 +508,9 @@ impl Tokenizer {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 }
+
+/// Control tokens that mark tool calls in replies (LFM2, Mistral, Phi-4-mini): kept when decoding.
+const CALL_MARKERS: [&str; 7] = ["<|tool_call_start|>", "<|tool_call_end|>", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]", "<|tool_call|>", "<|/tool_call|>"];
 
 /// Turns a stream of token ids into text, holding back bytes until they form whole UTF-8
 /// characters (one emoji is often several tokens).

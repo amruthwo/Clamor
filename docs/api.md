@@ -52,6 +52,11 @@ between apps and versions; their documentation names them.
   recommended values; a request that sets none uses the swarm's (most likely word each time).
   Needs every device in the swarm on Clamor 0.9.0 or later (older ones ignore them safely).
 - **Thinking on or off** for models that can (Qwen3): `"chat_template_kwargs": {"enable_thinking": false}`.
+- **How hard it thinks**, for models that take a reasoning effort (gpt-oss, Qwen3.8, Qwen4):
+  `"reasoning_effort": "low" | "medium" | "high"`, as in the Answers card's Less / Normal / More.
+  Each model's own words work too (Qwen's `"xhigh"`); `"minimal"` means low, and `"none"` switches
+  thinking off where the model can. Models without efforts ignore it; a value the model doesn't
+  take gets `400` naming the ones it does.
 - `POST /v1/completions`: a raw prompt, no chat template; `suffix` fills in the middle with
   models that support it (Qwen2.5-Coder, Qwen3), for code completion as you type. See
   [Clamor Code](clamor-code.md) for coding tools.
@@ -59,8 +64,11 @@ between apps and versions; their documentation names them.
   and `finish_reason: "tool_calls"` (streamed too: the call arrives whole, near the end). Send the
   results back as `role: "tool"` messages with the call's `tool_call_id`, and the model carries
   on. `tool_choice: "none"` offers no tools. The model's own chat template describes the tools to
-  it, so this works with models trained for tools: Qwen3, Qwen2.5 (and Coder), Llama 3.1/3.2/3.3.
-  Others answer `400 tools_unsupported`. Small models call well but may not finish the job:
+  it, so this works with models trained for tools: Qwen2.5 (and Coder), Qwen3, Qwen3.5/3.6/3.8,
+  Qwen3-Coder, Qwen3-VL, Qwen4, Llama 3.1/3.2/3.3, gpt-oss, Gemma 4, Mistral Small 3.2, Devstral,
+  Granite, Phi-4-mini, SmolLM3, LFM2 and Hunyuan. Each family writes calls its own way; Clamor
+  reads them all and answers in OpenAI's shape. Others (Gemma 3, Phi-4, SmolLM2, the R1
+  distills) answer `400 tools_unsupported`. Small models call well but may not finish the job:
   Llama 3.2 1B, for example, tends to call the tool again instead of using its result; 3B and up
   do better.
 

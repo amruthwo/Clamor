@@ -27,6 +27,10 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// The tools offered, as JSON text on the system message, for templates that read them there
+    /// (Phi-4-mini); set by `encode_chat_opts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<String>,
 }
 
 impl ChatMessage {
@@ -172,7 +176,7 @@ pub fn render(template: Option<&str>, messages: &[ChatMessage], bos: &str, eos: 
 /// `render`, offering the model `tools` (OpenAI's shape: `[{"type": "function", "function":
 /// {"name", "description", "parameters"}}]`) the way its own template describes them.
 pub fn render_with_tools(template: Option<&str>, messages: &[ChatMessage], tools: Option<&serde_json::Value>, bos: &str, eos: &str) -> Result<String> {
-    render_opts(template, messages, &ChatOptions { tools: tools.cloned(), enable_thinking: None }, bos, eos)
+    render_opts(template, messages, &ChatOptions { tools: tools.cloned(), ..Default::default() }, bos, eos)
 }
 
 /// What a prompt offers besides its messages.
@@ -183,6 +187,43 @@ pub struct ChatOptions {
     /// `enable_thinking` for templates that switch thinking on and off (Qwen3: false skips it).
     /// None leaves it to the template (thinking, for those that can).
     pub enable_thinking: Option<bool>,
+    /// `reasoning_effort` (gpt-oss, Qwen3.8, Qwen4): one of the template's own values (see
+    /// `effort_value`). None leaves it to the template.
+    pub reasoning_effort: Option<String>,
+}
+
+/// How hard the model thinks, as people choose it.
+pub const EFFORTS: [&str; 3] = ["low", "medium", "high"];
+
+/// The reasoning efforts the model's template takes (its own words), if it takes any: those it
+/// checks for (`reasoning_effort not in ('xhigh', 'medium', 'low')`), else gpt-oss's three.
+pub fn template_efforts(tok: &Tokenizer) -> Option<Vec<String>> {
+    efforts_in(tok.chat_template.as_deref()?)
+}
+
+fn efforts_in(t: &str) -> Option<Vec<String>> {
+    let t = Some(t).filter(|t| t.contains("reasoning_effort"))?;
+    let listed = t.find("reasoning_effort not in (").map(|i| {
+        let rest = &t[i + "reasoning_effort not in (".len()..];
+        let list = &rest[..rest.find(')').unwrap_or(0)];
+        list.split(',').map(|v| v.trim().trim_matches(|c| c == '\'' || c == '"').to_string()).filter(|v| !v.is_empty() && v != "off").collect::<Vec<_>>()
+    });
+    Some(listed.filter(|l| !l.is_empty()).unwrap_or_else(|| EFFORTS.iter().map(|e| e.to_string()).collect()))
+}
+
+/// A person's choice (low, medium or high) in the template's words: Qwen calls its most
+/// "xhigh", and Qwen4 has no "medium" (its "high", the default, is the middle one there).
+pub fn effort_value(levels: &[String], want: &str) -> Option<String> {
+    let has = |v: &str| levels.iter().any(|l| l == v);
+    let v = match want {
+        "low" => "low",
+        "medium" if has("medium") => "medium",
+        "medium" => "high",
+        "high" if has("xhigh") => "xhigh",
+        "high" => "high",
+        _ => return None,
+    };
+    has(v).then(|| v.to_string())
 }
 
 /// Whether the model's template can switch thinking off (Qwen3 can; R1 distills always think).
@@ -206,6 +247,13 @@ fn without_generation_tags(template: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub fn render_opts(template: Option<&str>, messages: &[ChatMessage], opts: &ChatOptions, bos: &str, eos: &str) -> Result<String> {
+    render_for_model(template, messages, opts, bos, eos, false)
+}
+
+/// `render_opts`; `for_model`: also what some templates need beyond Hugging Face's arguments
+/// (SmolLM3 reads its tools from `xml_tools`, which apps pass by hand; given only `tools`, it
+/// never saw them).
+fn render_for_model(template: Option<&str>, messages: &[ChatMessage], opts: &ChatOptions, bos: &str, eos: &str, for_model: bool) -> Result<String> {
     let env = environment();
     let template = template.map(without_generation_tags);
     let template = template.as_deref();
@@ -220,6 +268,15 @@ pub fn render_opts(template: Option<&str>, messages: &[ChatMessage], opts: &Chat
     let ctx = match opts.enable_thinking {
         Some(on) => minijinja::context! { enable_thinking => on, ..base },
         None => base,
+    };
+    let ctx = match opts.tools.as_ref().filter(|_| for_model && template.is_some_and(|t| t.contains("xml_tools"))) {
+        Some(t) => minijinja::context! { xml_tools => Value::from(minijinja::value::Serde(t)), ..ctx },
+        None => ctx,
+    };
+    // Templates refuse an effort with thinking off (Qwen4: "conflicting thinking settings").
+    let ctx = match opts.reasoning_effort.as_deref().filter(|_| opts.enable_thinking != Some(false)) {
+        Some(e) => minijinja::context! { reasoning_effort => e, ..ctx },
+        None => ctx,
     };
     env.render_str(template.unwrap_or(CHATML), ctx).map_err(|e| Error::Ggml(format!("chat template: {e:#}")))
 }
@@ -237,7 +294,7 @@ pub fn template_supports_tools(tok: &Tokenizer) -> bool {
 
 /// `encode_chat`, offering the model `tools`.
 pub fn encode_chat_with_tools(tok: &Tokenizer, messages: &[ChatMessage], tools: Option<&serde_json::Value>) -> Result<Vec<u32>> {
-    encode_chat_opts(tok, messages, &ChatOptions { tools: tools.cloned(), enable_thinking: None })
+    encode_chat_opts(tok, messages, &ChatOptions { tools: tools.cloned(), enable_thinking: None, ..Default::default() })
 }
 
 /// `encode_chat` with options (tools, thinking on or off).
@@ -265,7 +322,18 @@ pub fn taking_turns(messages: &[ChatMessage]) -> Vec<ChatMessage> {
 }
 
 pub fn encode_chat_opts(tok: &Tokenizer, messages: &[ChatMessage], opts: &ChatOptions) -> Result<Vec<u32>> {
-    let messages = &taking_turns(messages)[..];
+    let mut messages = taking_turns(messages);
+    // Templates that read the tools from the system message (Phi-4-mini: `'tools' in message`).
+    if let Some(list) = opts.tools.as_ref().and_then(|t| t.as_array()).filter(|_| tok.chat_template.as_deref().is_some_and(|t| t.contains("'tools' in message"))) {
+        let functions: Vec<&serde_json::Value> = list.iter().map(|t| t.get("function").unwrap_or(t)).collect();
+        let text = serde_json::to_string(&functions).unwrap_or_default();
+        match messages.iter_mut().find(|m| m.role == "system") {
+            Some(m) => m.tools = Some(text),
+            // Microsoft's own words: without a system line, Phi-4-mini described calls instead of making them.
+            None => messages.insert(0, ChatMessage { role: "system".into(), content: "You are a helpful assistant with some tools.".into(), tools: Some(text), ..Default::default() }),
+        }
+    }
+    let messages = &messages[..];
     let tools = opts.tools.as_ref();
     let name = |id: Option<u32>| id.map(|i| tok.decode(&[i], false)).unwrap_or_default();
     let (bos, eos) = (name(tok.bos), name(tok.eos));
@@ -276,15 +344,31 @@ pub fn encode_chat_opts(tok: &Tokenizer, messages: &[ChatMessage], opts: &ChatOp
     if tools.is_some_and(|t| forged_text(&t.to_string())) || messages.iter().any(|m| m.tool_calls.as_ref().is_some_and(|c| forged_text(&serde_json::Value::from(c.clone()).to_string()))) {
         return Err(Error::Ggml("a tool definition or tool call contains a control token".into()));
     }
+    // Calls the template leaves out (LFM2's, Phi-4-mini's and SmolLM3's render no `tool_calls`):
+    // written after the message's text in the model's own form, as template text (its markers
+    // are real control tokens). Left out, the model sees results of calls it never made.
+    let calls_text = |m: &ChatMessage| -> String {
+        let Some(c) = m.tool_calls.as_ref().filter(|c| !c.is_empty() && !template.is_some_and(|t| t.contains("tool_calls"))) else { return String::new() };
+        let calls = crate::tools::calls_of(c);
+        let json = |c: &crate::tools::ToolCall| serde_json::json!({ "name": c.name, "arguments": c.arguments });
+        if tok.token_id("<|tool_call_start|>").is_some() {
+            crate::tools::lfm2_call_text(c)
+        } else if tok.token_id("<|tool_call|>").is_some() {
+            format!("<|tool_call|>{}<|/tool_call|>", serde_json::Value::from(calls.iter().map(json).collect::<Vec<_>>()))
+        } else {
+            calls.iter().map(|c| format!("<tool_call>\n{}\n</tool_call>", json(c))).collect::<Vec<_>>().join("\n")
+        }
+    };
     let forged = |m: &ChatMessage| forged_text(&m.content);
     if !messages.iter().any(forged) {
-        return Ok(tok.encode(&render_opts(template, messages, opts, &bos, &eos)?, true));
+        let with_calls: Vec<ChatMessage> = messages.iter().map(|m| ChatMessage { content: format!("{}{}", m.content, calls_text(m)), ..m.clone() }).collect();
+        return Ok(tok.encode(&render_for_model(template, &with_calls, opts, &bos, &eos, true)?, true));
     }
     // Render with sentinels in place of the message texts, then tokenize the template parts
     // with control tokens and the message texts without.
     let sentinel = |i: usize| format!("\u{E000}clamor-message-{i}\u{E001}");
-    let masked: Vec<ChatMessage> = messages.iter().enumerate().map(|(i, m)| ChatMessage { content: sentinel(i), ..m.clone() }).collect();
-    let mut rest = render_opts(template, &masked, opts, &bos, &eos)?;
+    let masked: Vec<ChatMessage> = messages.iter().enumerate().map(|(i, m)| ChatMessage { content: format!("{}{}", sentinel(i), calls_text(m)), ..m.clone() }).collect();
+    let mut rest = render_for_model(template, &masked, opts, &bos, &eos, true)?;
     let mut out = Vec::new();
     for (i, m) in messages.iter().enumerate() {
         let s = sentinel(i);
@@ -303,6 +387,24 @@ pub fn encode_chat_opts(tok: &Tokenizer, messages: &[ChatMessage], opts: &ChatOp
 mod tests {
     use super::*;
 
+    #[test]
+    fn reasoning_effort_in_each_templates_words() {
+        let qwen38 = "{%- set r = reasoning_effort|default('xhigh') %}{%- if r not in ('xhigh', 'medium', 'low') %}{%- endif %}{%- if reasoning_effort not in ('xhigh', 'medium', 'low') %}x{% endif %}";
+        let qwen4 = "{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}{%- endif -%}";
+        let gpt_oss = "{%- if reasoning_effort is not defined %}{%- set reasoning_effort = \"medium\" %}{%- endif %}Reasoning: {{ reasoning_effort }}";
+        let pick = |t: &str| EFFORTS.map(|e| effort_value(&efforts_in(t).unwrap(), e).unwrap());
+        assert_eq!(pick(qwen38), ["low", "medium", "xhigh"]);
+        assert_eq!(pick(qwen4), ["low", "high", "xhigh"]);
+        assert_eq!(pick(gpt_oss), ["low", "medium", "high"]);
+        assert!(efforts_in("{{ messages }}").is_none());
+        let m = [ChatMessage { role: "user".into(), content: "hi".into(), ..Default::default() }];
+        let t = "{{ reasoning_effort | default('unset') }}";
+        let with = |on, e: Option<&str>| render_opts(Some(t), &m, &ChatOptions { enable_thinking: on, reasoning_effort: e.map(Into::into), ..Default::default() }, "", "").unwrap();
+        assert_eq!(with(None, Some("low")), "low");
+        assert_eq!(with(Some(false), Some("low")), "unset", "no effort when thinking is off");
+        assert_eq!(with(None, None), "unset");
+    }
+
     /// enable_thinking reaches templates only when set (Qwen3's switch); unset, it is undefined
     /// as in Hugging Face's rendering.
     #[test]
@@ -317,6 +419,40 @@ mod tests {
     fn chatml_fallback() {
         let s = render(None, &[ChatMessage::new("user", "Hi")], "", "").unwrap();
         assert_eq!(s, "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n");
+    }
+
+    /// What templates leave out reaches the model in its own form: calls in the conversation
+    /// (LFM2, Phi-4-mini and SmolLM3 render no `tool_calls`, so the model saw results of calls it
+    /// never made), Phi-4-mini's tools on the system message, SmolLM3's as `xml_tools`.
+    #[test]
+    fn what_templates_leave_out_is_written_for_the_model() {
+        let tok_with = |extra: &[&str], template: &str| {
+            // GPT-2's byte alphabet (printable bytes as themselves, the rest from U+0100 on).
+            let mut n = 0;
+            let mut tokens: Vec<String> = (0u32..=255).map(|b| if (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b) { char::from_u32(b).unwrap().to_string() } else { n += 1; char::from_u32(255 + n).unwrap().to_string() }).collect();
+            tokens.extend(extra.iter().map(|t| t.to_string()));
+            let types = [vec![1; 256], vec![3; extra.len()]].concat();
+            let mut tok = Tokenizer::from_parts(tokens, &[], types, "gpt2").unwrap();
+            tok.chat_template = Some(template.into());
+            tok
+        };
+        let tools = serde_json::json!([{ "type": "function", "function": { "name": "get_weather", "parameters": { "type": "object", "properties": { "city": { "type": "string" } } } } }]);
+        let call = ChatMessage { tool_calls: Some(vec![serde_json::json!({ "type": "function", "id": "call00001", "function": { "name": "get_weather", "arguments": "{\"city\": \"Paris\"}" } })]), ..ChatMessage::new("assistant", "") };
+        let msgs = [ChatMessage::new("user", "Weather?"), call, ChatMessage { tool_call_id: Some("call00001".into()), ..ChatMessage::new("tool", "18 C") }];
+        let prompt = |tok: &Tokenizer| tok.decode(&encode_chat_opts(tok, &msgs, &ChatOptions { tools: Some(tools.clone()), ..Default::default() }).unwrap(), false);
+        // SmolLM3-like: Hermes blocks, and the tools as xml_tools.
+        let smol = tok_with(&[], "{% if xml_tools %}[{{ xml_tools | length }} tools]{% endif %}{% for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor %}");
+        assert_eq!(prompt(&smol), "[1 tools]<user>Weather?<assistant><tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}\n</tool_call><tool>18 C");
+        assert!(!render_opts(smol.chat_template.as_deref(), &msgs, &ChatOptions { tools: Some(tools.clone()), ..Default::default() }, "", "").unwrap().contains("tools]"), "render_opts stays as Hugging Face renders");
+        // Phi-4-mini (its template): tools on a system message, calls between its markers.
+        let phi = tok_with(&["<|tool_call|>", "<|/tool_call|>"], "{% for message in messages %}{% if message['role'] == 'system' and 'tools' in message and message['tools'] is not none %}{{ '<|' + message['role'] + '|>' + message['content'] + '<|tool|>' + message['tools'] + '<|/tool|>' + '<|end|>' }}{% else %}{{ '<|' + message['role'] + '|>' + message['content'] + '<|end|>' }}{% endif %}{% endfor %}{% if add_generation_prompt %}{{ '<|assistant|>' }}{% endif %}");
+        assert_eq!(prompt(&phi), "<|system|>You are a helpful assistant with some tools.<|tool|>[{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}}]<|/tool|><|end|><|user|>Weather?<|end|><|assistant|><|tool_call|>[{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}]<|/tool_call|><|end|><|tool|>18 C<|end|><|assistant|>");
+        // LFM2: Python calls.
+        let lfm = tok_with(&["<|tool_call_start|>", "<|tool_call_end|>"], "{% for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor %}{{ tools | length }}");
+        assert_eq!(prompt(&lfm), "<user>Weather?<assistant><|tool_call_start|>[get_weather(city=\"Paris\")]<|tool_call_end|><tool>18 C1");
+        // A template that renders calls itself gets nothing extra.
+        let own = tok_with(&[], "{% for m in messages %}<{{ m.role }}>{{ m.content }}{% if m.tool_calls %}(calls){% endif %}{% endfor %}");
+        assert_eq!(prompt(&own), "<user>Weather?<assistant>(calls)<tool>18 C");
     }
 
     /// Gemma 3's check (its template, lines 1-19, trimmed to what matters here).
@@ -377,13 +513,35 @@ pub fn harmony_to_think(raw: &str) -> String {
         return raw.to_string();
     }
     let (mut think, mut answer, mut thinking_open) = (String::new(), String::new(), false);
-    for part in raw.split("<|channel|>").skip(1) {
-        let (channel, rest) = part.split_once("<|message|>").unwrap_or((part, ""));
-        let channel = channel.split_whitespace().next().unwrap_or("");
+    let pieces: Vec<&str> = raw.split("<|channel|>").collect();
+    for (k, part) in pieces.iter().enumerate().skip(1) {
+        let (header, rest) = part.split_once("<|message|>").unwrap_or((part, ""));
+        let channel = header.split_whitespace().next().unwrap_or("");
         let (content, closed) = match rest.find("<|end|>").or_else(|| rest.find("<|return|>")).or_else(|| rest.find("<|call|>")) {
             Some(i) => (&rest[..i], true),
             None => (rest.split("<|start|>").next().unwrap_or(rest), false),
         };
+        // A tool call: a message to `functions.NAME`, named in the channel header
+        // ("commentary to=functions.get_weather <|constrain|>json") or before it
+        // ("<|start|>assistant to=functions.get_weather<|channel|>commentary json").
+        let before = pieces[k - 1].rsplit("<|start|>").next().unwrap_or("");
+        let before = if k == 1 || pieces[k - 1].contains("<|start|>") { before } else { "" };
+        let recipient = [header, before].into_iter().find_map(|h| {
+            let r = &h[h.find("to=functions.")? + "to=functions.".len()..];
+            let n = r.find(|c: char| c.is_whitespace() || c == '<').unwrap_or(r.len());
+            (n > 0).then(|| &r[..n])
+        });
+        if let Some(name) = recipient {
+            thinking_open = false;
+            match serde_json::from_str::<serde_json::Value>(content.trim()) {
+                Ok(args) if closed => answer.push_str(&crate::tools::call_block(name, &args)),
+                // Still being written: held back while streaming (and read if it ends here).
+                Ok(args) => answer.push_str(&format!("<tool_call>{}", serde_json::json!({ "name": name, "arguments": args }))),
+                Err(_) if !closed => answer.push_str("<tool_call>"),
+                Err(_) => answer.push_str(content),
+            }
+            continue;
+        }
         if channel == "analysis" {
             think.push_str(content);
             thinking_open = !closed;
@@ -410,6 +568,14 @@ pub fn gemma4_to_think(raw: &str) -> String {
     }
 }
 
+/// A Gemma 4 reply as Clamor shows it: thinking as a `<think>` block, calls as `<tool_call>`
+/// blocks. After a call it starts the tool's response itself (generation stops there): that
+/// marker is not its text (left in, it went back into the chat and the next answer came out empty).
+pub fn gemma4_reply(raw: &str) -> String {
+    let raw = raw.split("<|tool_response>").next().unwrap_or("");
+    crate::tools::gemma4_calls(&gemma4_to_think(raw))
+}
+
 /// Hunyuan writes `<answer>\n...\n</answer>` (after its thinking, if any): keep what is inside.
 pub fn strip_answer_tags(raw: &str) -> String {
     raw.replace("<answer>\n", "").replace("\n</answer>", "").replace("<answer>", "").replace("</answer>", "")
@@ -418,6 +584,35 @@ pub fn strip_answer_tags(raw: &str) -> String {
 #[cfg(test)]
 mod harmony_tests {
     use super::{gemma4_to_think, harmony_to_think, strip_answer_tags};
+
+    /// gpt-oss calls a tool with a message to `functions.NAME` (recipient before or in the
+    /// channel header); it becomes a canonical call block after its thinking.
+    #[test]
+    fn harmony_tool_calls_become_blocks() {
+        use crate::tools::{parse, text_len_before_calls};
+        for raw in [
+            "<|channel|>analysis<|message|>Need weather.<|end|><|start|>assistant<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>{\"city\":\"Paris\"}<|call|>",
+            "<|channel|>analysis<|message|>Need weather.<|end|><|start|>assistant to=functions.get_weather<|channel|>commentary json<|message|>{\"city\":\"Paris\"}<|call|>",
+            "<|channel|>analysis<|message|>Need weather.<|end|><|start|>assistant to=functions.get_weather<|channel|>commentary json<|message|>{\"city\":\"Paris\"}",
+        ] {
+            let r = parse(&harmony_to_think(raw));
+            assert_eq!(r.calls.len(), 1, "{raw}");
+            assert_eq!((r.calls[0].name.as_str(), &r.calls[0].arguments), ("get_weather", &serde_json::json!({ "city": "Paris" })));
+            assert_eq!(r.content, "<think>\nNeed weather.\n</think>");
+        }
+        // Being written: the thinking shows, the call is held back.
+        let t = harmony_to_think("<|channel|>analysis<|message|>Need weather.<|end|><|start|>assistant<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>{\"ci");
+        assert_eq!(&t[..text_len_before_calls(&t)], "<think>\nNeed weather.\n</think>\n\n");
+        // A final answer is not a call.
+        assert!(parse(&harmony_to_think("<|channel|>final<|message|>It is 18 C.<|return|>")).calls.is_empty());
+    }
+
+    #[test]
+    fn gemma4_call_ends_before_the_tool_response() {
+        let r = crate::tools::parse(&super::gemma4_reply("<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>"));
+        assert_eq!(r.calls.len(), 1);
+        assert_eq!(r.content, "", "the response marker is not text");
+    }
 
     #[test]
     fn hunyuan_answer_tags_are_hidden() {

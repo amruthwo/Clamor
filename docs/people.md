@@ -54,6 +54,8 @@ files. The model reads their text with your message; the chat shows each as a ch
   better for hard questions but slower. Turn it off for quick answers. DeepSeek R1 models always
   think. Thinking models no longer pick only the single most likely word, which made them go round
   in circles.
+- **How much it thinks: Less, Normal or More**, for models that let you choose (gpt-oss, Qwen3.8,
+  Qwen4). More is better for hard questions, but slower. Until you choose, the model decides.
 - The chat box has a shortcut for thinking (the head button next to **+**) when the running model
   can switch it: lit means the model thinks first. The card on the Models tab says when a model
   can't switch (Llama doesn't think; DeepSeek R1 always does).

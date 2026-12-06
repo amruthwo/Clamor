@@ -1053,6 +1053,7 @@ async fn me(State(shared): State<Shared>, Extension(caller): Extension<Caller>) 
         "last_model": sw.auth.profile.person(&caller.person).and_then(|p| p.last_model.clone()),
         "answer_style": sw.auth.profile.person(&caller.person).and_then(|p| p.answer_style.clone()).unwrap_or_else(|| "balanced".into()),
         "thinking": sw.auth.profile.person(&caller.person).and_then(|p| p.thinking).unwrap_or(true),
+        "effort": sw.auth.profile.person(&caller.person).and_then(|p| p.effort.clone()),
         // Where tools on the network reach the OpenAI-compatible API (with an API key).
         "api_url": format!("http://{}:{}/v1", sw.join_hint.split(':').next().filter(|h| !h.is_empty()).unwrap_or("<coordinator>"), PORTAL_PORT.get().copied().unwrap_or(7421)) }))
 }
@@ -1448,7 +1449,7 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
     let setup = ready_pipeline_for(&shared, want.as_deref()).map_err(|(_, e)| e).and_then(|(head, epoch, n_ctx, tok)| {
         chosen_epoch = epoch;
         let tok = tok.ok_or_else(|| "this model's tokenizer is not supported yet".to_string())?;
-        let prompt = chat_prompt_opts(&tok, &conv, n_ctx, thinking_for(&shared, &caller.person, &tok))?;
+        let prompt = chat_prompt_opts(&tok, &conv, n_ctx, &think_for(&shared, &caller.person, &tok))?;
         Ok((head, tok, n_ctx, prompt))
     });
     match setup {
@@ -1460,11 +1461,11 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
         Ok((head, tok, n_ctx, prompt)) => {
             // This person's settings: thinking on or off, and how words are picked (only when every
             // device in the ring takes a request's own settings).
-            let thinking = thinking_for(&shared, &caller.person, &tok);
+            let think = think_for(&shared, &caller.person, &tok);
             let sampling = {
                 let mut sw = shared.lock().unwrap();
                 let style = sw.auth.profile.person(&caller.person).and_then(|p| p.answer_style.clone()).unwrap_or_else(|| "balanced".into());
-                sw.pipeline_at(chosen_epoch).filter(|p| p.request_settings).map(|p| chat_sampling(&p.model, &style, thinking != Some(false)))
+                sw.pipeline_at(chosen_epoch).filter(|p| p.request_settings).map(|p| chat_sampling(&p.model, &style, think.on != Some(false)))
             };
             let approval: crate::generate::Approval = Default::default();
             let (online, servers, manager) = {
@@ -1501,7 +1502,7 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
                 sw.generating.remove(&id2);
             };
             if online {
-                spawn_reply_online(head, tok, n_ctx, conv, stop, rt, sampling, thinking, tx, finish);
+                spawn_reply_online(head, tok, n_ctx, conv, stop, rt, sampling, think, tx, finish);
             } else {
                 spawn_reply(head, tok, n_ctx, prompt, conv, stop, sampling, tx, finish);
             }
@@ -1560,10 +1561,12 @@ async fn clear_group(State(shared): State<Shared>, Extension(caller): Extension<
 
 /// A person's thinking switch, for models whose template can switch thinking: Some(on), said
 /// explicitly (templates differ in their default: Qwen3 thinks unless told not to, Qwen3.5 only
-/// when told to). None for templates without the switch.
-fn thinking_for(shared: &Shared, person: &str, tok: &Tokenizer) -> Option<bool> {
-    let on = shared.lock().unwrap().auth.profile.person(person).and_then(|p| p.thinking) != Some(false);
-    clamor_engine_ggml::template_can_skip_thinking(tok).then_some(on)
+/// when told to). None for templates without the switch. With their reasoning effort, for
+/// models that take one.
+fn think_for(shared: &Shared, person: &str, tok: &Tokenizer) -> crate::generate::Think {
+    let sw = shared.lock().unwrap();
+    let p = sw.auth.profile.person(person);
+    crate::generate::Think::for_model(tok, p.and_then(|p| p.thinking) != Some(false), p.and_then(|p| p.effort.as_deref()))
 }
 
 /// Stop the reply being written in a conversation (what is written so far is kept).
@@ -1592,6 +1595,9 @@ struct PrefsReq {
     answer_style: Option<String>,
     #[serde(default)]
     thinking: Option<bool>,
+    /// "low", "medium" or "high"; "" goes back to the model's default.
+    #[serde(default)]
+    effort: Option<String>,
 }
 
 /// The caller's own preferences (each one only when given).
@@ -1601,6 +1607,9 @@ async fn set_prefs(State(shared): State<Shared>, Extension(caller): Extension<Ca
     }
     if req.answer_style.as_deref().is_some_and(|s| !matches!(s, "precise" | "balanced" | "creative")) {
         return Err((StatusCode::BAD_REQUEST, "answer_style is precise, balanced or creative".into()));
+    }
+    if req.effort.as_deref().is_some_and(|e| !e.is_empty() && !clamor_engine_ggml::EFFORTS.contains(&e)) {
+        return Err((StatusCode::BAD_REQUEST, "effort is low, medium or high".into()));
     }
     let mut sw = shared.lock().unwrap();
     if let Some(ids) = &req.mcp {
@@ -1625,6 +1634,9 @@ async fn set_prefs(State(shared): State<Shared>, Extension(caller): Extension<Ca
     }
     if let Some(t) = req.thinking {
         p.thinking = Some(t);
+    }
+    if let Some(e) = req.effort {
+        p.effort = (!e.is_empty()).then_some(e);
     }
     auth.save();
     Ok(Json(json!({ "ok": true })))
@@ -1834,7 +1846,8 @@ async fn overview(State(shared): State<Shared>, Extension(caller): Extension<Cal
         let tok = p.tokenizer.as_deref();
         json!({ "name": p.model, "display": crate::models::display_name(&p.model), "state": state, "failure": p.failure(), "devices": p.stages.iter().map(|s| s.node.0.clone()).collect::<Vec<_>>(), "need_bytes": p.stages.iter().map(|s| s.need_bytes).sum::<u64>(),
             "can_skip_thinking": tok.is_some_and(clamor_engine_ggml::template_can_skip_thinking),
-            "thinks": tok.is_some_and(|t| t.chat_template.as_deref().is_some_and(|c| c.contains("<think>"))),
+            "thinks": tok.is_some_and(|t| t.chat_template.as_deref().is_some_and(|c| c.contains("<think>") || c.contains("reasoning_effort"))),
+            "has_effort": tok.is_some_and(|t| clamor_engine_ggml::template_efforts(t).is_some()),
             "uses_tools": tok.is_some_and(clamor_engine_ggml::template_supports_tools),
             "request_settings": p.request_settings,
             // Devices running a copy of it (each answers its own requests), and how many requests
@@ -1878,7 +1891,8 @@ async fn overview(State(shared): State<Shared>, Extension(caller): Extension<Cal
             "failure": p.failure(),
             // What a person's answer settings can do with it (the chat's model, not only the first).
             "can_skip_thinking": p.tokenizer.as_deref().is_some_and(clamor_engine_ggml::template_can_skip_thinking),
-            "thinks": p.tokenizer.as_deref().is_some_and(|t| t.chat_template.as_deref().is_some_and(|c| c.contains("<think>"))),
+            "thinks": p.tokenizer.as_deref().is_some_and(|t| t.chat_template.as_deref().is_some_and(|c| c.contains("<think>") || c.contains("reasoning_effort"))),
+            "has_effort": p.tokenizer.as_deref().is_some_and(|t| clamor_engine_ggml::template_efforts(t).is_some()),
             "uses_tools": p.tokenizer.as_deref().is_some_and(clamor_engine_ggml::template_supports_tools),
             "request_settings": p.request_settings,
             "devices": p.stages.iter().filter(|s| s.layer_end > s.layer_start).map(|s| s.node.0.clone()).collect::<Vec<_>>(),

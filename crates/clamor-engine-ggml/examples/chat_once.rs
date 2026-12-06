@@ -13,7 +13,7 @@ fn main() {
     let g = GgufFile::open(path).expect("open");
     let tok = Tokenizer::from_gguf(&g).expect("tokenizer");
     let hp = LlamaHparams::from_gguf(&g).expect("hyperparameters");
-    let opts = ChatOptions { tools: None, enable_thinking: template_can_skip_thinking(&tok).then_some(think) };
+    let opts = ChatOptions { tools: None, enable_thinking: template_can_skip_thinking(&tok).then_some(think), ..Default::default() };
     let prompt = encode_chat_opts(&tok, &[ChatMessage::new("user", question)], &opts).expect("chat template");
     let n_ctx = (prompt.len() + max + 8) as u32;
     let so = StageOptions { device: CPU_DEVICE, n_ctx, kv_type: KvType::F16, ..Default::default() };

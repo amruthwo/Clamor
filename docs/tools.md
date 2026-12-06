@@ -41,8 +41,10 @@ choice, like online mode: nobody else's chats change.
 
 ## Which models
 
-Tools need a model that can call them: Qwen3, Qwen2.5 (and Coder) and Llama 3.1/3.2/3.3. With
-other models, the switches do nothing. Small models (under 4B) call simple tools well but can get
+Tools need a model that can call them: Qwen2.5, Qwen3 and newer Qwen models (3.5, 3.6, 3.8,
+Coder, VL, Qwen4), Llama 3.1/3.2/3.3, gpt-oss, Gemma 4, Mistral Small 3.2, Devstral, Granite,
+Phi-4-mini, SmolLM3, LFM2 and Hunyuan. With other models (Gemma 3, Phi-4, SmolLM2, the R1
+distills), the switches do nothing. Small models (under 4B) call simple tools well but can get
 muddled with many tools or long results; bigger models use them much better.
 
 ## Privacy and safety

@@ -76,6 +76,29 @@ pub struct ChatRequest {
     /// Template switches, as other OpenAI-compatible servers take them: {"enable_thinking": false}.
     #[serde(default)]
     chat_template_kwargs: Option<Value>,
+    /// OpenAI's reasoning effort, for models that take one (gpt-oss, Qwen3.8, Qwen4).
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+}
+
+/// A request's reasoning effort in the template's words: OpenAI's low/medium/high mapped as in
+/// the Answers card (Qwen4's "high" is its middle one), other values of its own as they are ("xhigh"), "minimal" as low; "none" or "off" switch thinking off (for
+/// templates that can). Models without efforts ignore it. Err: a value the model can't take.
+fn effort_of(tok: &clamor_engine_ggml::Tokenizer, want: Option<&str>) -> Result<(Option<String>, Option<bool>), String> {
+    let Some(want) = want.map(str::trim).filter(|w| !w.is_empty()) else { return Ok((None, None)) };
+    if matches!(want, "none" | "off") {
+        return Ok((None, clamor_engine_ggml::template_can_skip_thinking(tok).then_some(false)));
+    }
+    let Some(levels) = clamor_engine_ggml::template_efforts(tok) else { return Ok((None, None)) };
+    // OpenAI's words mean what Clamor's Less/Normal/More mean; others are the model's own.
+    if !clamor_engine_ggml::EFFORTS.contains(&want) && levels.iter().any(|l| l == want) {
+        return Ok((Some(want.to_string()), None));
+    }
+    let want = if want == "minimal" { "low" } else { want };
+    match clamor_engine_ggml::effort_value(&levels, want) {
+        Some(v) => Ok((Some(v), None)),
+        None => Err(format!("reasoning_effort {want:?}: this model takes {}", levels.join(", "))),
+    }
 }
 
 /// OpenAI's word-picking fields (and `top_k`, which many servers also take).
@@ -176,7 +199,7 @@ fn chat_message(m: &Message, names: &std::collections::HashMap<String, String>) 
     });
     // A tool result's name: given, or the name of the call it answers.
     let name = m.name.clone().or_else(|| m.tool_call_id.as_ref().and_then(|id| names.get(id).cloned()));
-    ChatMessage { role: role_of(&m.role).into(), content: text_of(&m.content), tool_calls, tool_call_id: m.tool_call_id.clone(), name: if m.role == "tool" { name } else { None } }
+    ChatMessage { role: role_of(&m.role).into(), content: text_of(&m.content), tool_calls, tool_call_id: m.tool_call_id.clone(), name: if m.role == "tool" { name } else { None }, tools: None }
 }
 
 /// Calls as OpenAI returns them: ids, and arguments as a JSON string.
@@ -274,8 +297,15 @@ pub async fn chat_completions(State(shared): State<Shared>, body: axum::body::By
     let msgs: Vec<ChatMessage> = req.messages.iter().map(|m| chat_message(m, &call_names)).collect();
     // Thinking on or off, for templates that can (chat_template_kwargs.enable_thinking).
     let enable_thinking = req.chat_template_kwargs.as_ref().and_then(|k| k.get("enable_thinking")).and_then(Value::as_bool).filter(|_| clamor_engine_ggml::template_can_skip_thinking(&tok));
+    // How hard it thinks (reasoning_effort, or chat_template_kwargs.reasoning_effort).
+    let want = req.reasoning_effort.as_deref().or_else(|| req.chat_template_kwargs.as_ref().and_then(|k| k.get("reasoning_effort")).and_then(Value::as_str));
+    let (reasoning_effort, off) = match effort_of(&tok, want) {
+        Ok(e) => e,
+        Err(e) => return error(StatusCode::BAD_REQUEST, &e, "invalid_request"),
+    };
+    let enable_thinking = off.or(enable_thinking);
     let sampling = sampling_of(&shared, req.model.as_deref(), &req.sampling, enable_thinking != Some(false));
-    let prompt = match clamor_engine_ggml::encode_chat_opts(&tok, &msgs, &clamor_engine_ggml::ChatOptions { tools: tools.clone(), enable_thinking }) {
+    let prompt = match clamor_engine_ggml::encode_chat_opts(&tok, &msgs, &clamor_engine_ggml::ChatOptions { tools: tools.clone(), enable_thinking, reasoning_effort }) {
         Ok(p) => p,
         Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string(), "invalid_request"),
     };
@@ -313,7 +343,7 @@ pub async fn chat_completions(State(shared): State<Shared>, body: axum::body::By
         let mut finish = if r.done == "max_tokens" && hit.is_none() { "length" } else { "stop" };
         let mut message = json!({ "role": "assistant", "content": text });
         if tools.is_some() {
-            let parsed = tool_parse::parse(&text);
+            let parsed = tool_parse::parse_with(&text, tools.as_ref());
             if !parsed.calls.is_empty() {
                 let content = if parsed.content.is_empty() { Value::Null } else { Value::String(parsed.content) };
                 message = json!({ "role": "assistant", "content": content, "tool_calls": openai_calls(&parsed.calls) });
@@ -370,7 +400,7 @@ pub async fn chat_completions(State(shared): State<Shared>, body: axum::body::By
                 text.truncate(at);
             }
             let s = *sent.lock().unwrap();
-            let parsed = if tools.is_some() { tool_parse::parse(&text) } else { Default::default() };
+            let parsed = if tools.is_some() { tool_parse::parse_with(&text, tools.as_ref()) } else { Default::default() };
             // With calls, the text is the reply minus the calls (what was sent is its start).
             let rest = if parsed.calls.is_empty() { &text[s.min(text.len())..] } else { parsed.content.get(s..).unwrap_or("") };
             if !rest.is_empty() {

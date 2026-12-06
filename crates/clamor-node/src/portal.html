@@ -474,18 +474,24 @@ pre.log { margin:0; padding:12px 14px; border-radius:12px; background:var(--surf
         <div>
           <div class="section-title">Find a model</div>
           <div style="display:grid;gap:12px">
+            <div class="seg" id="cat-src" style="max-width:420px" hidden><button type="button" class="st" data-v="rec" aria-pressed="true">Recommended</button><button type="button" class="st" data-v="hub" aria-pressed="false">Hugging Face</button></div>
+            <form id="hub-form" class="row" style="gap:8px;flex-wrap:nowrap" hidden onsubmit="event.preventDefault();hubSearch()">
+              <div class="field" style="flex:1;min-width:0"><input id="hub-q" type="search" placeholder=" " autocomplete="off"><label>Search, or paste a Hugging Face link</label></div>
+              <button class="btn tonal st" type="submit">Search</button>
+            </form>
             <div class="seg" id="cat-quant" style="max-width:420px"><button type="button" class="st" data-v="q8" aria-pressed="true">Best quality</button><button type="button" class="st" data-v="q4" aria-pressed="false">Smaller</button></div>
             <div class="chips" id="cat-chips">
               <button type="button" class="chip st" data-f="fits" aria-pressed="true">Fits this swarm</button>
               <button type="button" class="chip st" data-f="runs" aria-pressed="true">Runs in Clamor</button>
               <button type="button" class="chip st" data-f="tools" aria-pressed="false">Tools</button>
               <button type="button" class="chip st" data-f="thinking" aria-pressed="false">Thinking</button>
-              <button type="button" class="chip st" data-f="vision" aria-pressed="false">Vision</button>
+              <button type="button" class="chip st" data-f="vision" aria-pressed="false" title="Models that can read pictures (Clamor can't send them any yet)">Vision</button>
               <button type="button" class="chip st" data-f="embedding" aria-pressed="false">Embedding</button>
               <button type="button" class="chip st" data-f="code" aria-pressed="false">Code</button>
+              <button type="button" class="chip st" data-f="known" aria-pressed="true" hidden>Well-known uploaders</button>
             </div>
             <div class="list" id="catalog"><div class="empty">Loading the catalog…</div></div>
-            <p class="body-s muted" style="margin:0;padding:0 16px">Speeds are predicted from this swarm's measurements, at 8k context. A download goes to the coordinator and is checked against Clamor's catalog; the other devices fetch only the parts they run.</p>
+            <p class="body-s muted" style="margin:0;padding:0 16px" id="cat-note">Speeds are predicted from this swarm's measurements, at 8k context. A download goes to the coordinator and is checked against Clamor's catalog; the other devices fetch only the parts they run.</p>
           </div>
         </div>
         <details class="card" style="display:block">
@@ -1080,13 +1086,51 @@ function renderPlan() {
 }
 // ---- Find a model (the catalog)
 const CAP = { tools: ['build', 'Tools'], thinking: ['psychology', 'Thinking'], vision: ['visibility', 'Vision'], embedding: ['data_array', 'Embedding'], code: ['terminal', 'Code'] };
-let cat = null, catQuant = 'q8', catAt = 0;
+// An ability badge. Pictures and search vectors are the model's abilities, not Clamor's yet: shown
+// dimmed, saying so, so nobody downloads a model for something it can't do here.
+const LATER = { vision: 'The model can read pictures, but Clamor can\'t send it any yet', embedding: 'Clamor can\'t use search vectors yet' };
+const capBadge = c => CAP[c] ? `<span class="badge neutral"${LATER[c] ? ` style="opacity:.6" title="${LATER[c]}"` : ''}>${ic(CAP[c][0], 's16')}${CAP[c][1]}${LATER[c] ? ' (later)' : ''}</span>` : '';
+let cat = null, catQuant = 'q8', catAt = 0, catSrc = 'rec', hubQ = '', hubTimer = 0;
+// Recommended: Clamor's built-in list. Hugging Face (admins): trending GGUF models, a search, or a
+// pasted link, asked by the coordinator; models Clamor runs are checked in the background
+// (`checking` until their header is read), so the list is asked for again until all are known.
 async function loadCatalog(force) {
   if (!force && cat && Date.now() - catAt < 10000 && !(cat.models || []).some(m => m.download && ['downloading', 'verifying'].includes(m.download.state))) return;
-  try { cat = await api('/api/catalog?quant=' + catQuant); catAt = Date.now(); renderCatalog(); } catch (e) { $('catalog').innerHTML = `<div class="empty err">${esc(e.message || e)}</div>`; }
+  clearTimeout(hubTimer);
+  // Browsing Hugging Face is for admins (the coordinator asks it).
+  $('cat-src').hidden = !me || me.role === 'member';
+  const src = catSrc;
+  try {
+    const known = document.querySelector('#cat-chips [data-f="known"]').getAttribute('aria-pressed') === 'true';
+    const c = src === 'hub' ? await api(`/api/hub?quant=${catQuant}&q=${encodeURIComponent(hubQ)}${known ? '' : '&all=true'}`) : await api('/api/catalog?quant=' + catQuant);
+    if (src !== catSrc) return;
+    cat = c; catAt = Date.now(); renderCatalog();
+    if (src === 'hub' && c.checking) hubTimer = setTimeout(() => { if (screen === 'models' && catSrc === 'hub') loadCatalog(true); }, 2000);
+  } catch (e) { $('catalog').innerHTML = `<div class="empty err">${esc(e.message || e)}</div>`; }
+}
+window.hubSearch = () => { hubQ = $('hub-q').value.trim(); $('catalog').innerHTML = '<div class="empty">Asking Hugging Face…</div>'; loadCatalog(true); };
+function setCatSrc(v) {
+  catSrc = v; cat = null;
+  const hub = v === 'hub';
+  $('hub-form').hidden = !hub;
+  document.querySelector('#cat-chips [data-f="known"]').hidden = !hub;
+  // Most of what is new on Hugging Face does not run in Clamor yet: show it all, marked.
+  for (const f of ['fits', 'runs']) document.querySelector(`#cat-chips [data-f="${f}"]`).setAttribute('aria-pressed', String(!hub));
+  $('cat-note').textContent = hub
+    ? 'The coordinator asks Hugging Face for this list (your searches go to Hugging Face). Anyone can upload there: "Well-known uploaders" keeps to model makers and the usual converters. Downloads are checked against the size and SHA-256 Hugging Face lists.'
+    : "Speeds are predicted from this swarm's measurements, at 8k context. A download goes to the coordinator and is checked against Clamor's catalog; the other devices fetch only the parts they run.";
+  $('catalog').innerHTML = `<div class="empty">${hub ? 'Asking Hugging Face…' : 'Loading the catalog…'}</div>`;
+  loadCatalog(true);
 }
 const catFilters = () => [...document.querySelectorAll('#cat-chips .chip[aria-pressed="true"]')].map(c => c.dataset.f);
+const count = n => n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(n || 0);
 function modelLine(m) {
+  const from = m.repo && m.downloads !== undefined ? ` · ${m.author} · ${count(m.downloads)} downloads` : '';
+  if (m.state === 'checking') return `${m.params_b ? m.params_b.toFixed(1) + 'B' : ''}${from} · Checking…`;
+  if (!m.file) return `${m.params_b ? m.params_b.toFixed(1) + 'B · ' : ''}Not in Clamor yet: ${m.why}${from}`;
+  return modelLineOf(m) + from;
+}
+function modelLineOf(m) {
   const f = m.fit, gbs = (m.file.size / 1e9).toFixed(1) + ' GB';
   if (!m.runs) return `${gbs} · Not in Clamor yet: ${m.why}`;
   if (!f.feasible) return `${gbs} · Too big for this swarm right now`;
@@ -1103,6 +1147,7 @@ function startButtons(file, ctx) {
   return `<button class="btn tonal st" title="Stops the running models" ${go(false)}>Switch to this</button><button class="btn filled st" title="Keeps the running models; the chat's model picker chooses between them" ${go(true)}>Run alongside</button>`;
 }
 function modelAction(m) {
+  if (!m.file) return '';
   const admin = me.role !== 'member', d = m.download, running = catRunning(m);
   if (running) return '<span class="badge pri">Running</span>';
   if (d && ['downloading', 'verifying'].includes(d.state)) return `<span class="body-s">${d.state === 'verifying' ? 'Checking…' : Math.floor(d.done / d.total * 100) + '%'}</span>`;
@@ -1116,30 +1161,39 @@ function modelAction(m) {
 function renderCatalog() {
   if (!cat) return;
   const on = catFilters();
-  const list = cat.models.filter(m => on.every(f => f === 'fits' ? m.fit.feasible : f === 'runs' ? m.runs : m.caps.includes(f)));
-  // Best first: runs, fits, then the biggest (usually the smartest) that is still quick enough.
-  list.sort((a, b) => (b.runs - a.runs) || (b.fit.feasible - a.fit.feasible) || ((b.fit.decode_tok_s >= 2) - (a.fit.decode_tok_s >= 2)) || (b.params_b - a.params_b));
-  const best = list.find(m => m.runs && m.fit.feasible && m.fit.decode_tok_s >= 2 && !m.caps.includes('embedding'));
+  const fit = m => m.fit || { feasible: false, decode_tok_s: 0 }, caps = m => m.caps || [];
+  const list = cat.models.filter(m => on.every(f => f === 'known' ? true : f === 'fits' ? fit(m).feasible : f === 'runs' ? m.runs : caps(m).includes(f)));
+  // Recommended: best first (runs, fits, then the biggest that is still quick enough). Hugging
+  // Face: its own order (trending), the ones Clamor runs first.
+  if (catSrc === 'hub') list.sort((a, b) => (b.runs - a.runs));
+  else list.sort((a, b) => (b.runs - a.runs) || (fit(b).feasible - fit(a).feasible) || ((fit(b).decode_tok_s >= 2) - (fit(a).decode_tok_s >= 2)) || (b.params_b - a.params_b));
+  const best = list.find(m => m.runs && fit(m).feasible && fit(m).decode_tok_s >= 2 && !caps(m).includes('embedding'));
   $('catalog').innerHTML = list.map(m => {
     const d = m.download, busy = d && ['downloading', 'verifying'].includes(d.state);
-    return `<div role="button" tabindex="0" class="item st ${m.runs && m.fit.feasible ? '' : 'dim'}" onclick='modelSheet(${js(m.id)})' onkeydown='if(event.key==="Enter")modelSheet(${js(m.id)})'><div class="tile-icon ${m === best ? 'pri' : ''}">${ic('neurology')}</div>
+    return `<div role="button" tabindex="0" class="item st ${m.runs && fit(m).feasible ? '' : 'dim'}" onclick='modelSheet(${js(m.id)})' onkeydown='if(event.key==="Enter")modelSheet(${js(m.id)})'><div class="tile-icon ${m === best ? 'pri' : ''}">${ic('neurology')}</div>
       <div class="text"><span class="h">${esc(m.name)}</span><span class="s">${esc(modelLine(m))}</span>
-      ${m.caps.length || m === best ? `<span class="row" style="gap:4px;margin-top:4px">${m === best ? '<span class="badge pri">Best fit</span>' : ''}${m.caps.map(c => CAP[c] ? `<span class="badge neutral">${ic(CAP[c][0], 's16')}${CAP[c][1]}</span>` : '').join('')}</span>` : ''}
+      ${caps(m).length || m === best ? `<span class="row" style="gap:4px;margin-top:4px">${m === best ? '<span class="badge pri">Best fit</span>' : ''}${caps(m).map(capBadge).join('')}</span>` : ''}
       ${busy ? `<div class="pbar"><i style="width:${(d.done / d.total * 100).toFixed(1)}%"></i></div>` : ''}${d && d.state === 'failed' ? `<span class="s err">Download failed: ${esc(d.error)}</span>` : ''}</div>
       <div class="trail">${modelAction(m)}</div></div>`;
-  }).join('') || `<div class="empty">No model matches all of these filters. ${on.includes('fits') ? 'Try without <b>Fits this swarm</b>, or add a device.' : 'Try fewer filters.'}</div>`;
+  }).join('') || `<div class="empty">${catSrc === 'hub' && !cat.models.length ? 'Nothing found on Hugging Face.' : `No model matches all of these filters. ${on.includes('fits') ? 'Try without <b>Fits this swarm</b>, or add a device.' : 'Try fewer filters.'}`}${catSrc === 'hub' ? ' Search by name (for example <b>Qwen3 4B</b>), or paste a link to a model on Hugging Face.' : ''}</div>`;
 }
 window.modelSheet = id => {
   const m = cat.models.find(m => m.id === id); if (!m) return;
+  if (!m.file) return overlay(`<div class="row" style="padding:0 24px 12px;gap:16px;flex-wrap:nowrap"><div class="tile-icon big">${ic('neurology', 's32')}</div><div style="flex:1;min-width:0"><div class="title-l">${esc(m.name)}</div><div class="body-s muted">${esc(m.maker)}${m.params_b ? ` · ${m.params_b.toFixed(1)}B parameters` : ''}${m.arch ? ' · ' + esc(m.arch) : ''}</div></div></div>
+    <div class="body">
+      <div class="banner warn">${ic('info')}<div class="text">${m.state === 'checking' ? 'Checking what it needs…' : `Clamor cannot run it yet: ${esc(m.why)}.`}${m.state === 'unsupported' ? ' Once a Clamor update supports it, it shows up here ready to download.' : ''}</div></div>
+      <div class="list"><a class="item st" href="https://huggingface.co/${esc(m.repo)}" target="_blank" rel="noopener" style="text-decoration:none;color:inherit">${ic('open_in_new', 'lead-icon')}<div class="text"><span class="h">Source</span><span class="s">huggingface.co/${esc(m.repo)} · ${count(m.downloads)} downloads</span></div></a></div>
+      <div class="acts"><button class="btn text st" onclick="closeOverlay()">Close</button></div>
+    </div>`);
   const f = m.fit, d = m.download, admin = me.role !== 'member', busy = d && ['downloading', 'verifying'].includes(d.state);
   const fitText = !m.runs ? `Clamor cannot run it yet: ${m.why}.` : f.feasible ? `Runs here at about ${f.decode_tok_s.toFixed(1)} tokens/s, split over ${plural(f.devices, 'device')} (needs ${gib(f.need_bytes)} GB with an 8k context).` : `Too big for this swarm right now: ${(f.notes || []).join('; ').replace(/GiB/g, 'GB') || 'not enough memory'}.`;
   overlay(`<div class="row" style="padding:0 24px 12px;gap:16px;flex-wrap:nowrap"><div class="tile-icon big pri">${ic('neurology', 's32')}</div><div style="flex:1;min-width:0"><div class="title-l">${esc(m.name)}</div><div class="body-s muted">${esc(m.maker)} · ${m.params_b.toFixed(1)}B parameters · ${esc(m.license)}</div></div></div>
     <div class="body">
-      <div class="body-l">${esc(m.about)}</div>
-      ${m.caps.length ? `<div class="row" style="gap:6px">${m.caps.map(c => CAP[c] ? `<span class="badge neutral">${ic(CAP[c][0], 's16')}${CAP[c][1]}</span>` : '').join('')}</div>` : ''}
+      <div class="body-l">${esc(m.about || (m.repo && m.downloads !== undefined ? `From ${m.author} on Hugging Face · ${count(m.downloads)} downloads.${m.well_known ? '' : ' Not one of the well-known uploaders: check it is what it says.'}` : ''))}</div>
+      ${m.caps.length ? `<div class="row" style="gap:6px">${m.caps.map(capBadge).join('')}</div>` : ''}
       <div class="banner ${m.runs && f.feasible ? '' : 'warn'}">${ic(m.runs && f.feasible ? 'check_circle' : 'info')}<div class="text">${esc(fitText)}</div></div>
       <div class="list">
-        <div class="item">${ic('description', 'lead-icon')}<div class="text"><span class="h">${esc(m.file.file)}</span><span class="s">${(m.file.size / 1e9).toFixed(2)} GB · ${esc(m.file.quant)}${m.file.quant === 'Q8_0' ? ' (tested with Clamor)' : ' (smaller; should work, less tested)'} · up to ${Math.round(m.context / 1024)}k context</span></div></div>
+        <div class="item">${ic('description', 'lead-icon')}<div class="text"><span class="h">${esc(m.file.file)}</span><span class="s">${(m.file.size / 1e9).toFixed(2)} GB · ${esc(m.file.quant)}${m.file.quant === 'Q8_0' ? ' (tested with Clamor)' : ' (smaller; should work, less tested)'}${m.context ? ` · up to ${Math.round(m.context / 1024)}k context` : ''}</span></div></div>
         <a class="item st" href="https://huggingface.co/${esc(m.repo)}" target="_blank" rel="noopener" style="text-decoration:none;color:inherit">${ic('open_in_new', 'lead-icon')}<div class="text"><span class="h">Source</span><span class="s">huggingface.co/${esc(m.repo)} · SHA-256 ${esc(m.file.sha256.slice(0, 12))}…</span></div></a>
       </div>
       ${busy ? `<div><div class="body-s muted">${d.state === 'verifying' ? 'Checking the file…' : `Downloading: ${(d.done / 1e9).toFixed(2)} of ${(d.total / 1e9).toFixed(2)} GB`}</div><div class="pbar"><i style="width:${(d.done / d.total * 100).toFixed(1)}%"></i></div></div>` : ''}
@@ -1148,8 +1202,9 @@ window.modelSheet = id => {
 };
 window.downloadModel = id => act(async () => { const r = await api('/api/models/download', 'POST', { id, quant: catQuant }); loadCatalog(true); return r; }, 'Downloading… it continues if you close this page');
 window.cancelDownload = file => { closeOverlay(); act(() => api('/api/models/cancel', 'POST', { file }).then(r => { loadCatalog(true); return r; }), 'Cancelled: starting again later picks up where it stopped'); };
-document.querySelectorAll('#cat-chips .chip').forEach(c => c.onclick = () => { c.setAttribute('aria-pressed', c.getAttribute('aria-pressed') !== 'true'); renderCatalog(); });
+document.querySelectorAll('#cat-chips .chip').forEach(c => c.onclick = () => { c.setAttribute('aria-pressed', c.getAttribute('aria-pressed') !== 'true'); if (c.dataset.f === 'known') loadCatalog(true); else renderCatalog(); });
 bindSegs($('cat-quant').parentElement);
+$('cat-src').addEventListener('change', () => setCatSrc(segValue($('cat-src'))));
 $('cat-quant').addEventListener('change', () => { catQuant = segValue($('cat-quant')); loadCatalog(true); });
 
 window.startModel = (name, ctx, add) => act(() => api('/api/pipeline', 'POST', Object.assign({ model: name }, ctx ? { ctx: Number(ctx) } : {}, add ? { add: true } : {})), 'Starting ' + niceName(name) + (ctx ? ` with ${Number(ctx) / 1024}k context` : '') + (add ? ' alongside' : '') + '…');
@@ -1989,7 +2044,8 @@ $('muster').onclick = () => act(() => api('/api/muster', 'POST'), 'Measuring eve
 addEventListener('resize', () => plan && renderPlan());
 
 // Deep links: #settings=<device> opens that device, #add-device, #prefs, #chat=<id>,
-// #swarm=<model> shows that running model on the swarm map.
+// #swarm=<model> shows that running model on the swarm map, #models=hub[:<search>] browses
+// Hugging Face.
 refresh().then(() => {
   const h = decodeURIComponent(location.hash);
   const d = h.match(/^#settings=(.+)$/); if (d) { go('swarm'); deviceSheet(d[1]); }
@@ -1997,6 +2053,13 @@ refresh().then(() => {
   if (h === '#prefs') { go('settings'); prefsSheet(); }
   const c = h.match(/^#chat=(.+)$/); if (c) { go('chat'); openChat(c[1]); }
   const sm = h.match(/^#swarm=(.+)$/); if (sm) pickMapModel(sm[1]);
+  // #models=hub (or #models=hub:<search>) opens Hugging Face browsing (admins).
+  const mh = h.match(/^#models=hub(?::(.*))?$/);
+  if (mh && me && me.role !== 'member') {
+    go('models'); hubQ = mh[1] || ''; $('hub-q').value = hubQ;
+    $('cat-src').querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.v === 'hub')));
+    setCatSrc('hub');
+  }
 });
 setInterval(refresh, 3000);
 </script>

@@ -21,35 +21,57 @@ from pathlib import Path
 
 HF = "https://huggingface.co"
 QUANTS = ["Q8_0", "Q4_K_M"]
+# Not the model: vision projectors, draft and multi-token-prediction heads, importance matrices
+# (repositories hold them next to the model, often with the same quantization in the name).
+HELPERS = ("mmproj", "mtp-", "dflash", "dspark", "imatrix", "draft")
 
 # id, name, maker, licence, about, repo, extra capabilities (not visible in the chat template)
 MODELS = [
+    # Small: one laptop or phone.
     ("smollm2-360m", "SmolLM2 360M Instruct", "Hugging Face", "Apache-2.0", "Tiny and very fast; good for trying Clamor out.", "HuggingFaceTB/SmolLM2-360M-Instruct-GGUF", []),
-    ("smollm2-1.7b", "SmolLM2 1.7B Instruct", "Hugging Face", "Apache-2.0", "Small and quick, for simple questions and short texts.", "bartowski/SmolLM2-1.7B-Instruct-GGUF", []),
+    ("qwen3.5-0.8b", "Qwen3.5 0.8B", "Alibaba Qwen", "Apache-2.0", "Tiny and quick, with tools and switchable thinking.", "unsloth/Qwen3.5-0.8B-GGUF", []),
+    ("lfm2.5-1.2b", "LFM2.5 1.2B Instruct", "Liquid AI", "LFM Open License v1.0", "Small and very fast, even on a phone; uses tools.", "LiquidAI/LFM2.5-1.2B-Instruct-GGUF", []),
     ("llama-3.2-1b", "Llama 3.2 1B Instruct", "Meta", "Llama 3.2 Community License", "Small and quick all-rounder.", "bartowski/Llama-3.2-1B-Instruct-GGUF", []),
+    ("hunyuan-1.8b", "Hunyuan 1.8B Instruct", "Tencent", "Tencent Hunyuan Community License (not valid in the EU, UK or South Korea)", "Small model that thinks before answering; uses tools.", "bartowski/tencent_Hunyuan-1.8B-Instruct-GGUF", []),
+    ("qwen3.5-2b", "Qwen3.5 2B", "Alibaba Qwen", "Apache-2.0", "Small and quick, with tools and switchable thinking.", "unsloth/Qwen3.5-2B-GGUF", []),
+    ("gemma-4-e2b", "Gemma 4 E2B", "Google", "Apache-2.0", "Made for phones and laptops; thinks when asked, uses tools.", "unsloth/gemma-4-E2B-it-GGUF", []),
     ("llama-3.2-3b", "Llama 3.2 3B Instruct", "Meta", "Llama 3.2 Community License", "A good everyday model for one laptop.", "bartowski/Llama-3.2-3B-Instruct-GGUF", []),
-    ("llama-3.1-8b", "Llama 3.1 8B Instruct", "Meta", "Llama 3.1 Community License", "Capable all-rounder; split over two devices it is comfortable.", "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF", []),
-    ("llama-3.3-70b", "Llama 3.3 70B Instruct", "Meta", "Llama 3.3 Community License", "Large and strong; needs a swarm with lots of memory.", "bartowski/Llama-3.3-70B-Instruct-GGUF", []),
-    ("qwen2.5-0.5b", "Qwen2.5 0.5B Instruct", "Alibaba Qwen", "Apache-2.0", "Tiny and fast, many languages.", "bartowski/Qwen2.5-0.5B-Instruct-GGUF", []),
-    ("qwen2.5-1.5b", "Qwen2.5 1.5B Instruct", "Alibaba Qwen", "Apache-2.0", "Small, quick, many languages.", "bartowski/Qwen2.5-1.5B-Instruct-GGUF", []),
-    ("qwen2.5-3b", "Qwen2.5 3B Instruct", "Alibaba Qwen", "Qwen Research License", "Small everyday model, many languages.", "bartowski/Qwen2.5-3B-Instruct-GGUF", []),
-    ("qwen2.5-7b", "Qwen2.5 7B Instruct", "Alibaba Qwen", "Apache-2.0", "Strong for its size: writing, reasoning, many languages.", "bartowski/Qwen2.5-7B-Instruct-GGUF", []),
-    ("qwen2.5-14b", "Qwen2.5 14B Instruct", "Alibaba Qwen", "Apache-2.0", "Noticeably smarter; wants two or three devices.", "bartowski/Qwen2.5-14B-Instruct-GGUF", []),
-    ("qwen2.5-32b", "Qwen2.5 32B Instruct", "Alibaba Qwen", "Apache-2.0", "Very capable; needs a well-stocked swarm.", "bartowski/Qwen2.5-32B-Instruct-GGUF", []),
-    ("qwen2.5-coder-7b", "Qwen2.5 Coder 7B Instruct", "Alibaba Qwen", "Apache-2.0", "Writes and explains code.", "bartowski/Qwen2.5-Coder-7B-Instruct-GGUF", ["code"]),
-    ("qwen2.5-coder-14b", "Qwen2.5 Coder 14B Instruct", "Alibaba Qwen", "Apache-2.0", "Writes and explains code; stronger.", "bartowski/Qwen2.5-Coder-14B-Instruct-GGUF", ["code"]),
-    ("qwen2.5-coder-32b", "Qwen2.5 Coder 32B Instruct", "Alibaba Qwen", "Apache-2.0", "One of the best open coding models.", "bartowski/Qwen2.5-Coder-32B-Instruct-GGUF", ["code"]),
-    ("deepseek-r1-distill-llama-8b", "DeepSeek R1 Distill Llama 8B", "DeepSeek", "MIT (Llama 3.1 base)", "Thinks step by step before answering.", "bartowski/DeepSeek-R1-Distill-Llama-8B-GGUF", ["thinking"]),
-    ("deepseek-r1-distill-qwen-1.5b", "DeepSeek R1 Distill Qwen 1.5B", "DeepSeek", "MIT", "Small model that thinks step by step before answering.", "bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF", ["thinking"]),
+    ("smollm3-3b", "SmolLM3 3B", "Hugging Face", "Apache-2.0", "Small, fully open model with switchable thinking and tools.", "ggml-org/SmolLM3-3B-GGUF", []),
+    ("phi-4-mini", "Phi-4 mini Instruct", "Microsoft", "MIT", "Small and good at reasoning and maths; uses tools.", "unsloth/Phi-4-mini-instruct-GGUF", []),
+    ("qwen3.5-4b", "Qwen3.5 4B", "Alibaba Qwen", "Apache-2.0", "Strong small model with tools and switchable thinking.", "unsloth/Qwen3.5-4B-GGUF", []),
+    ("qwen3-4b-2507", "Qwen3 4B Instruct 2507", "Alibaba Qwen", "Apache-2.0", "Strong small model that answers straight away; uses tools.", "lmstudio-community/Qwen3-4B-Instruct-2507-GGUF", []),
+    ("gemma-4-e4b", "Gemma 4 E4B", "Google", "Apache-2.0", "Capable for its size; thinks when asked, uses tools.", "unsloth/gemma-4-E4B-it-GGUF", []),
+    ("qwen2.5-coder-7b", "Qwen2.5 Coder 7B Instruct", "Alibaba Qwen", "Apache-2.0", "Writes and explains code; good for completion as you type.", "bartowski/Qwen2.5-Coder-7B-Instruct-GGUF", ["code"]),
+    # Medium: one strong device, or two.
+    ("hunyuan-7b", "Hunyuan 7B Instruct", "Tencent", "Tencent Hunyuan Community License (not valid in the EU, UK or South Korea)", "Thinks before answering; long context, uses tools.", "bartowski/tencent_Hunyuan-7B-Instruct-GGUF", []),
+    ("llama-3.1-8b", "Llama 3.1 8B Instruct", "Meta", "Llama 3.1 Community License", "Capable all-rounder; uses tools.", "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF", []),
+    ("granite-4.2-8b", "Granite 4.2 8B", "IBM", "Apache-2.0", "Business-minded all-rounder with tools and thinking.", "lmstudio-community/granite-4.2-8b-GGUF", []),
+    ("lfm2.5-8b-a1b", "LFM2.5 8B-A1B", "Liquid AI", "LFM Open License v1.0", "Mixture of experts: an 8B model as quick as a 1B one.", "LiquidAI/LFM2.5-8B-A1B-GGUF", []),
+    ("qwen3.5-9b", "Qwen3.5 9B", "Alibaba Qwen", "Apache-2.0", "Tools and switchable thinking; noticeably smarter.", "unsloth/Qwen3.5-9B-GGUF", []),
     ("deepseek-r1-distill-qwen-7b", "DeepSeek R1 Distill Qwen 7B", "DeepSeek", "MIT", "Thinks step by step before answering.", "bartowski/DeepSeek-R1-Distill-Qwen-7B-GGUF", ["thinking"]),
-    ("deepseek-r1-distill-qwen-14b", "DeepSeek R1 Distill Qwen 14B", "DeepSeek", "MIT", "Thinks step by step; stronger reasoning.", "bartowski/DeepSeek-R1-Distill-Qwen-14B-GGUF", ["thinking"]),
-    ("qwen3-0.6b", "Qwen3 0.6B", "Alibaba Qwen", "Apache-2.0", "Tiny and quick; thinks step by step when asked to.", "Qwen/Qwen3-0.6B-GGUF", ["thinking"]),
-    ("qwen3-4b", "Qwen3 4B", "Alibaba Qwen", "Apache-2.0", "Strong small model with tools and switchable thinking.", "Qwen/Qwen3-4B-GGUF", ["thinking"]),
+    ("gemma-4-12b", "Gemma 4 12B", "Google", "Apache-2.0", "Strong all-rounder; thinks when asked, uses tools.", "unsloth/gemma-4-12B-it-GGUF", []),
+    ("phi-4", "Phi-4", "Microsoft", "MIT", "Good at reasoning, maths and code.", "unsloth/phi-4-GGUF", []),
+    ("gpt-oss-20b", "gpt-oss 20B", "OpenAI", "Apache-2.0", "OpenAI's open model: thinks (Less, Normal or More), uses tools; quick for its size.", "unsloth/gpt-oss-20b-GGUF", []),
+    ("qwen2.5-coder-14b", "Qwen2.5 Coder 14B Instruct", "Alibaba Qwen", "Apache-2.0", "Writes and explains code; stronger.", "bartowski/Qwen2.5-Coder-14B-Instruct-GGUF", ["code"]),
+    # Large: needs the swarm.
+    ("mistral-small-3.2", "Mistral Small 3.2 24B Instruct", "Mistral AI", "Apache-2.0", "Fast, capable mid-size model; uses tools.", "unsloth/Mistral-Small-3.2-24B-Instruct-2506-GGUF", []),
+    ("devstral-small", "Devstral Small 2507", "Mistral AI", "Apache-2.0", "Made for coding agents: reads code, uses tools.", "unsloth/Devstral-Small-2507-GGUF", ["code"]),
+    ("lfm2.5-24b-a2b", "LFM2.5 24B-A2B", "Liquid AI", "LFM Open License v1.0", "Mixture of experts: big knowledge, small-model speed.", "LiquidAI/LFM2.5-24B-A2B-GGUF", []),
+    ("gemma-4-26b-a4b", "Gemma 4 26B-A4B", "Google", "Apache-2.0", "Mixture of experts: strong and quick; thinks when asked, uses tools.", "unsloth/gemma-4-26B-A4B-it-GGUF", []),
+    ("qwen3.6-27b", "Qwen3.6 27B", "Alibaba Qwen", "Apache-2.0", "Very capable; tools and switchable thinking.", "unsloth/Qwen3.6-27B-GGUF", []),
+    ("qwen3.8-27b", "Qwen3.8 27B", "Alibaba Qwen", "Apache-2.0", "Very capable; thinks (Less, Normal or More), uses tools.", "unsloth/Qwen3.8-27B-GGUF", []),
+    ("qwen3-30b-a3b-2507", "Qwen3 30B-A3B Instruct 2507", "Alibaba Qwen", "Apache-2.0", "Mixture of experts: strong, and quick once split.", "unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF", []),
+    ("qwen3-coder-30b-a3b", "Qwen3 Coder 30B-A3B Instruct", "Alibaba Qwen", "Apache-2.0", "One of the best open coding models; uses tools.", "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF", ["code"]),
+    ("gemma-4-31b", "Gemma 4 31B", "Google", "Apache-2.0", "Google's strongest open model; needs a well-stocked swarm.", "unsloth/gemma-4-31B-it-GGUF", []),
+    ("qwen3.6-35b-a3b", "Qwen3.6 35B-A3B", "Alibaba Qwen", "Apache-2.0", "Mixture of experts: very capable and quick for its size.", "ggml-org/Qwen3.6-35B-A3B-GGUF", []),
+    ("qwen4-35b-a3b", "Qwen4 35B-A3B", "Alibaba Qwen", "Apache-2.0", "Newest Qwen: thinks (Less, Normal or More), uses tools. 36 GB.", "lmstudio-community/Qwen4-35B-A3B-GGUF", []),
+    ("llama-3.3-70b", "Llama 3.3 70B Instruct", "Meta", "Llama 3.3 Community License", "Large and strong; needs a swarm with lots of memory.", "bartowski/Llama-3.3-70B-Instruct-GGUF", []),
+    # Older picks still worth having.
+    ("qwen3-0.6b", "Qwen3 0.6B", "Alibaba Qwen", "Apache-2.0", "Tiny; also speeds up bigger Qwen3 models as their draft (see Speculative decoding).", "Qwen/Qwen3-0.6B-GGUF", ["thinking"]),
     ("qwen3-8b", "Qwen3 8B", "Alibaba Qwen", "Apache-2.0", "Tools and switchable thinking.", "Qwen/Qwen3-8B-GGUF", ["thinking"]),
-    ("qwen3-14b", "Qwen3 14B", "Alibaba Qwen", "Apache-2.0", "Tools and switchable thinking; stronger.", "Qwen/Qwen3-14B-GGUF", ["thinking"]),
-    ("gemma-3-4b", "Gemma 3 4B", "Google", "Gemma Terms of Use", "Small model that also understands pictures.", "bartowski/google_gemma-3-4b-it-GGUF", ["vision"]),
-    ("gemma-3-12b", "Gemma 3 12B", "Google", "Gemma Terms of Use", "Understands pictures; strong all-rounder.", "bartowski/google_gemma-3-12b-it-GGUF", ["vision"]),
-    ("mistral-small-24b", "Mistral Small 24B Instruct 2501", "Mistral AI", "Apache-2.0", "Fast, capable mid-size model.", "bartowski/Mistral-Small-24B-Instruct-2501-GGUF", []),
+    ("qwen2.5-7b", "Qwen2.5 7B Instruct", "Alibaba Qwen", "Apache-2.0", "Strong for its size: writing, reasoning, many languages.", "bartowski/Qwen2.5-7B-Instruct-GGUF", []),
+    ("gemma-3-4b", "Gemma 3 4B", "Google", "Gemma Terms of Use", "Small all-rounder (it can read pictures, but Clamor can't show it any yet).", "bartowski/google_gemma-3-4b-it-GGUF", ["vision"]),
+    ("gemma-3-12b", "Gemma 3 12B", "Google", "Gemma Terms of Use", "Strong all-rounder (it can read pictures, but Clamor can't show it any yet).", "bartowski/google_gemma-3-12b-it-GGUF", ["vision"]),
     ("nomic-embed-text-1.5", "Nomic Embed Text v1.5", "Nomic AI", "Apache-2.0", "Turns text into vectors for search (not a chat model).", "nomic-ai/nomic-embed-text-v1.5-GGUF", ["embedding"]),
 ]
 
@@ -144,7 +166,8 @@ def main():
             continue
         files = []
         for q in QUANTS:
-            cand = [f for f in tree if f["type"] == "file" and f["path"].lower().endswith(f"{q.lower()}.gguf") and "/" not in f["path"] and "-of-" not in f["path"] and "lfs" in f]
+            cand = [f for f in tree if f["type"] == "file" and f["path"].lower().endswith(f"{q.lower()}.gguf") and "/" not in f["path"] and "-of-" not in f["path"] and "lfs" in f
+                    and not any(h in f["path"].lower() for h in HELPERS)]
             if cand:
                 f = min(cand, key=lambda f: len(f["path"]))
                 files.append({"quant": q, "file": f["path"], "size": f["lfs"]["size"], "sha256": f["lfs"]["oid"]})
@@ -163,7 +186,7 @@ def main():
         caps = set(extra)
         if "tools" in tmpl:
             caps.add("tools")
-        if "<think>" in tmpl or "enable_thinking" in tmpl:
+        if "<think>" in tmpl or "enable_thinking" in tmpl or "reasoning_effort" in tmpl:
             caps.add("thinking")
         if a("pooling_type") is not None or arch in ("bert", "nomic-bert"):
             caps.add("embedding")

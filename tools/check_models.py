@@ -7,7 +7,7 @@ Range requests), and runs `examples/check_model.rs` on it, which does what Clamo
 loading weights: architecture and tokenizer supported, hyperparameters, every tensor a stage needs,
 tokenizing, and the chat template (plain, tools, thinking on and off).
 
-Usage: tools/check_models.py [REPO ...]      (default: the list below; needs network)
+Usage: tools/check_models.py [REPO ...]      (default: the list below and the picker's catalog; needs network)
        tools/check_models.py --header REPO   (fetch only; print the header file's path, for tests)
 Headers are kept in ~/.cache/clamor-check-models. Exit status 1 if any model fails.
 """
@@ -163,9 +163,12 @@ def main():
     if sys.argv[1:2] == ["--header"]:
         print(header(sys.argv[2], cache)[0])
         return
-    repos = sys.argv[1:] or MODELS
+    # And every chat model the picker recommends (several come from other uploaders).
+    catalog = json.loads((root / "crates/clamor-node/src/catalog.json").read_text())["models"]
+    listed = [m["repo"] for m in catalog if "embedding" not in m["caps"]]
+    repos = sys.argv[1:] or MODELS + [r for r in listed if r not in MODELS]
     subprocess.run(["cargo", "build", "-q", "--release", "-p", "clamor-engine-ggml", "--example", "check_model"], cwd=root, check=True)
-    exe = root / "target/release/examples/check_model"
+    exe = root / os.environ.get("CARGO_TARGET_DIR", "target") / "release/examples/check_model"
     failed = 0
     for repo in repos:
         try:

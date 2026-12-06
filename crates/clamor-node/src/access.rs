@@ -106,6 +106,7 @@ pub fn required(method: &Method, path: &str) -> Option<Role> {
         | ("POST", ["api", "joins", _, _])
         | ("POST", ["api", "pipeline"])
         | ("POST", ["api", "models", "download"])
+        | ("GET", ["api", "hub"])
         | ("POST", ["api", "models", "cancel"])
         | ("POST", ["api", "models", "delete"])
         | ("POST", ["api", "pipeline", "draft"])
@@ -159,6 +160,7 @@ mod tests {
         assert_eq!(required(&get, "/"), None);
         assert_eq!(required(&post, "/api/login/start"), None);
         assert_eq!(required(&get, "/api/roster"), Some(Role::Member));
+        assert_eq!(required(&get, "/api/hub"), Some(Role::Admin), "browsing Hugging Face: the coordinator asks it");
         assert_eq!(required(&post, "/api/chat"), Some(Role::Member));
         assert_eq!(required(&post, "/api/nodes/x/policy"), Some(Role::Member), "own device: checked in the handler");
         assert_eq!(required(&post, "/api/nodes/x/remove"), Some(Role::Admin));

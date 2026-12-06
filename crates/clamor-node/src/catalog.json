@@ -26,32 +26,67 @@
    ]
   },
   {
-   "id": "smollm2-1.7b",
-   "name": "SmolLM2 1.7B Instruct",
-   "maker": "Hugging Face",
+   "id": "qwen3.5-0.8b",
+   "name": "Qwen3.5 0.8B",
+   "maker": "Alibaba Qwen",
    "license": "Apache-2.0",
-   "about": "Small and quick, for simple questions and short texts.",
-   "repo": "bartowski/SmolLM2-1.7B-Instruct-GGUF",
-   "arch": "llama",
-   "tokenizer_pre": "smollm",
-   "params_b": 1.71,
+   "about": "Tiny and quick, with tools and switchable thinking.",
+   "repo": "unsloth/Qwen3.5-0.8B-GGUF",
+   "arch": "qwen35",
+   "tokenizer_pre": "qwen35",
+   "params_b": 0.75,
    "n_layers": 24,
-   "hidden_dim": 2048,
-   "kv_ratio": 1.0,
-   "context": 8192,
-   "caps": [],
+   "hidden_dim": 1024,
+   "kv_ratio": 0.25,
+   "context": 262144,
+   "caps": [
+    "thinking",
+    "tools"
+   ],
    "files": [
     {
      "quant": "Q8_0",
-     "file": "SmolLM2-1.7B-Instruct-Q8_0.gguf",
-     "size": 1820414944,
-     "sha256": "0c6e8955788b1253f418c354a4bdc4cf507b8cfe49c48bb10c7c58ae713cfa2a"
+     "file": "Qwen3.5-0.8B-Q8_0.gguf",
+     "size": 811843840,
+     "sha256": "0ad885ffd4bb022fc4f0d33a3308fa108ef8613159d3b3a67e23abca056b7a6c"
     },
     {
      "quant": "Q4_K_M",
-     "file": "SmolLM2-1.7B-Instruct-Q4_K_M.gguf",
-     "size": 1055609824,
-     "sha256": "77665ea4815999596525c636fbeb56ba8b080b46ae85efef4f0d986a139834d7"
+     "file": "Qwen3.5-0.8B-Q4_K_M.gguf",
+     "size": 532517120,
+     "sha256": "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517"
+    }
+   ]
+  },
+  {
+   "id": "lfm2.5-1.2b",
+   "name": "LFM2.5 1.2B Instruct",
+   "maker": "Liquid AI",
+   "license": "LFM Open License v1.0",
+   "about": "Small and very fast, even on a phone; uses tools.",
+   "repo": "LiquidAI/LFM2.5-1.2B-Instruct-GGUF",
+   "arch": "lfm2",
+   "tokenizer_pre": "lfm2",
+   "params_b": 1.17,
+   "n_layers": 16,
+   "hidden_dim": 2048,
+   "kv_ratio": 1.0,
+   "context": 128000,
+   "caps": [
+    "tools"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "LFM2.5-1.2B-Instruct-Q8_0.gguf",
+     "size": 1246253888,
+     "sha256": "f6b981dcb86917fa463f78a362320bd5e2dc45445df147287eedb85e5a30d26a"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
+     "size": 730895168,
+     "sha256": "b1b3de114215d9507409a662a501a631095a479a419584e8a2ded6304b19b4f5"
     }
    ]
   },
@@ -88,6 +123,105 @@
    ]
   },
   {
+   "id": "hunyuan-1.8b",
+   "name": "Hunyuan 1.8B Instruct",
+   "maker": "Tencent",
+   "license": "Tencent Hunyuan Community License (not valid in the EU, UK or South Korea)",
+   "about": "Small model that thinks before answering; uses tools.",
+   "repo": "bartowski/tencent_Hunyuan-1.8B-Instruct-GGUF",
+   "arch": "hunyuan-dense",
+   "tokenizer_pre": "hunyuan-dense",
+   "params_b": 1.79,
+   "n_layers": 32,
+   "hidden_dim": 2048,
+   "kv_ratio": 0.25,
+   "context": 262144,
+   "caps": [
+    "thinking",
+    "tools"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "tencent_Hunyuan-1.8B-Instruct-Q8_0.gguf",
+     "size": 1908532640,
+     "sha256": "93192de46d27cf2af1640313474589b9ff6434f26f59cb0a1d2ad336bf5a4124"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "tencent_Hunyuan-1.8B-Instruct-Q4_K_M.gguf",
+     "size": 1133084864,
+     "sha256": "558ae86fc4251fd73cd54685319a83e7550997537e3ad41043ad5c0b5a2a26d4"
+    }
+   ]
+  },
+  {
+   "id": "qwen3.5-2b",
+   "name": "Qwen3.5 2B",
+   "maker": "Alibaba Qwen",
+   "license": "Apache-2.0",
+   "about": "Small and quick, with tools and switchable thinking.",
+   "repo": "unsloth/Qwen3.5-2B-GGUF",
+   "arch": "qwen35",
+   "tokenizer_pre": "qwen35",
+   "params_b": 1.88,
+   "n_layers": 24,
+   "hidden_dim": 2048,
+   "kv_ratio": 0.25,
+   "context": 262144,
+   "caps": [
+    "thinking",
+    "tools"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "Qwen3.5-2B-Q8_0.gguf",
+     "size": 2012012800,
+     "sha256": "1b04acba824817554f4ce23639bc8495ff70453b8fcb047900c731521021f2c1"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "Qwen3.5-2B-Q4_K_M.gguf",
+     "size": 1280835840,
+     "sha256": "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223"
+    }
+   ]
+  },
+  {
+   "id": "gemma-4-e2b",
+   "name": "Gemma 4 E2B",
+   "maker": "Google",
+   "license": "Apache-2.0",
+   "about": "Made for phones and laptops; thinks when asked, uses tools.",
+   "repo": "unsloth/gemma-4-E2B-it-GGUF",
+   "arch": "gemma4",
+   "tokenizer_pre": "gpt2",
+   "params_b": 4.65,
+   "n_layers": 35,
+   "hidden_dim": 1536,
+   "kv_ratio": 0.125,
+   "context": 131072,
+   "caps": [
+    "thinking",
+    "tools"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "gemma-4-E2B-it-Q8_0.gguf",
+     "size": 5048352864,
+     "sha256": "605d3c2647d7c58c1e4b5375ccb5702acf94c2611b4c8d4877812f8fdd32d053"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "gemma-4-E2B-it-Q4_K_M.gguf",
+     "size": 3106738272,
+     "sha256": "740185b21d22ceb83a11c3aa62ad5842ef32c70f6096d756bbee85a1e4ec34b8"
+    }
+   ]
+  },
+  {
    "id": "llama-3.2-3b",
    "name": "Llama 3.2 3B Instruct",
    "maker": "Meta",
@@ -120,11 +254,241 @@
    ]
   },
   {
+   "id": "smollm3-3b",
+   "name": "SmolLM3 3B",
+   "maker": "Hugging Face",
+   "license": "Apache-2.0",
+   "about": "Small, fully open model with switchable thinking and tools.",
+   "repo": "ggml-org/SmolLM3-3B-GGUF",
+   "arch": "smollm3",
+   "tokenizer_pre": "smaug-bpe",
+   "params_b": 3.08,
+   "n_layers": 36,
+   "hidden_dim": 2048,
+   "kv_ratio": 0.25,
+   "context": 65536,
+   "caps": [
+    "thinking",
+    "tools"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "SmolLM3-Q8_0.gguf",
+     "size": 3275574624,
+     "sha256": "8aa8cc74656137174a1988d993b00828e65a86fd68773412b632a75aa1373248"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "SmolLM3-Q4_K_M.gguf",
+     "size": 1915305312,
+     "sha256": "8334b850b7bd46238c16b0c550df2138f0889bf433809008cc17a8b05761863e"
+    }
+   ]
+  },
+  {
+   "id": "phi-4-mini",
+   "name": "Phi-4 mini Instruct",
+   "maker": "Microsoft",
+   "license": "MIT",
+   "about": "Small and good at reasoning and maths; uses tools.",
+   "repo": "unsloth/Phi-4-mini-instruct-GGUF",
+   "arch": "phi3",
+   "tokenizer_pre": "gpt-4o",
+   "params_b": 3.84,
+   "n_layers": 32,
+   "hidden_dim": 3072,
+   "kv_ratio": 0.3333,
+   "context": 131072,
+   "caps": [
+    "tools"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "Phi-4-mini-instruct.Q8_0.gguf",
+     "size": 4084611040,
+     "sha256": "26188c6050d525376a88b04514c236c5e28a36730f1e936f2a00314212b7ba42"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "Phi-4-mini-instruct-Q4_K_M.gguf",
+     "size": 2491874272,
+     "sha256": "88c00229914083cd112853aab84ed51b87bdf6b9ce42f532d8c85c7c63b1730a"
+    }
+   ]
+  },
+  {
+   "id": "qwen3.5-4b",
+   "name": "Qwen3.5 4B",
+   "maker": "Alibaba Qwen",
+   "license": "Apache-2.0",
+   "about": "Strong small model with tools and switchable thinking.",
+   "repo": "unsloth/Qwen3.5-4B-GGUF",
+   "arch": "qwen35",
+   "tokenizer_pre": "qwen35",
+   "params_b": 4.21,
+   "n_layers": 32,
+   "hidden_dim": 2560,
+   "kv_ratio": 0.25,
+   "context": 262144,
+   "caps": [
+    "thinking",
+    "tools"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "Qwen3.5-4B-Q8_0.gguf",
+     "size": 4482403488,
+     "sha256": "10cc391b403021dd11c614679d2fd92f611c3681d29e29651b717316965d61e1"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "Qwen3.5-4B-Q4_K_M.gguf",
+     "size": 2740937888,
+     "sha256": "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4"
+    }
+   ]
+  },
+  {
+   "id": "qwen3-4b-2507",
+   "name": "Qwen3 4B Instruct 2507",
+   "maker": "Alibaba Qwen",
+   "license": "Apache-2.0",
+   "about": "Strong small model that answers straight away; uses tools.",
+   "repo": "lmstudio-community/Qwen3-4B-Instruct-2507-GGUF",
+   "arch": "qwen3",
+   "tokenizer_pre": "qwen2",
+   "params_b": 4.02,
+   "n_layers": 36,
+   "hidden_dim": 2560,
+   "kv_ratio": 0.25,
+   "context": 262144,
+   "caps": [
+    "thinking",
+    "tools"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "Qwen3-4B-Instruct-2507-Q8_0.gguf",
+     "size": 4280404928,
+     "sha256": "575aa0743bc47b42f49908e9cf95f59094ff8f738db5faea252979a42ad30ee9"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+     "size": 2497280448,
+     "sha256": "8cdb57cbb880d313736a9bc4e3d3d2485f145b5e19cf33783746e753e82641fc"
+    }
+   ]
+  },
+  {
+   "id": "gemma-4-e4b",
+   "name": "Gemma 4 E4B",
+   "maker": "Google",
+   "license": "Apache-2.0",
+   "about": "Capable for its size; thinks when asked, uses tools.",
+   "repo": "unsloth/gemma-4-E4B-it-GGUF",
+   "arch": "gemma4",
+   "tokenizer_pre": "gpt2",
+   "params_b": 7.52,
+   "n_layers": 42,
+   "hidden_dim": 2560,
+   "kv_ratio": 0.25,
+   "context": 131072,
+   "caps": [
+    "thinking",
+    "tools"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "gemma-4-E4B-it-Q8_0.gguf",
+     "size": 8192953472,
+     "sha256": "f8854aa4480df62585a279e7ca0a881554fc18a41c59c4f62642d16a2ae47012"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "gemma-4-E4B-it-Q4_K_M.gguf",
+     "size": 4977171584,
+     "sha256": "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87"
+    }
+   ]
+  },
+  {
+   "id": "qwen2.5-coder-7b",
+   "name": "Qwen2.5 Coder 7B Instruct",
+   "maker": "Alibaba Qwen",
+   "license": "Apache-2.0",
+   "about": "Writes and explains code; good for completion as you type.",
+   "repo": "bartowski/Qwen2.5-Coder-7B-Instruct-GGUF",
+   "arch": "qwen2",
+   "tokenizer_pre": "qwen2",
+   "params_b": 7.62,
+   "n_layers": 28,
+   "hidden_dim": 3584,
+   "kv_ratio": 0.1429,
+   "context": 32768,
+   "caps": [
+    "code",
+    "tools"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "Qwen2.5-Coder-7B-Instruct-Q8_0.gguf",
+     "size": 8098525984,
+     "sha256": "ddabea51a3751a6412f06a8beaf9818a3e3e6931596337458407726220097071"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf",
+     "size": 4683074336,
+     "sha256": "1664fccab734674a50763490a8c6931b70e3f2f8ec10031b54806d30e5f956b6"
+    }
+   ]
+  },
+  {
+   "id": "hunyuan-7b",
+   "name": "Hunyuan 7B Instruct",
+   "maker": "Tencent",
+   "license": "Tencent Hunyuan Community License (not valid in the EU, UK or South Korea)",
+   "about": "Thinks before answering; long context, uses tools.",
+   "repo": "bartowski/tencent_Hunyuan-7B-Instruct-GGUF",
+   "arch": "hunyuan-dense",
+   "tokenizer_pre": "hunyuan",
+   "params_b": 7.5,
+   "n_layers": 32,
+   "hidden_dim": 4096,
+   "kv_ratio": 0.25,
+   "context": 262144,
+   "caps": [
+    "thinking",
+    "tools"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "tencent_Hunyuan-7B-Instruct-Q8_0.gguf",
+     "size": 7979272992,
+     "sha256": "815b1d7a7528d5857c427bcfda08e4919458b7d29787243d58d2eb9dc90d51b7"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "tencent_Hunyuan-7B-Instruct-Q4_K_M.gguf",
+     "size": 4621992960,
+     "sha256": "37361ed44b126de00a551260fd7c3de3c3a7a58d6060bce99b6b8fe0c0665d63"
+    }
+   ]
+  },
+  {
    "id": "llama-3.1-8b",
    "name": "Llama 3.1 8B Instruct",
    "maker": "Meta",
    "license": "Llama 3.1 Community License",
-   "about": "Capable all-rounder; split over two devices it is comfortable.",
+   "about": "Capable all-rounder; uses tools.",
    "repo": "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
    "arch": "llama",
    "tokenizer_pre": "llama-bpe",
@@ -152,253 +516,229 @@
    ]
   },
   {
-   "id": "llama-3.3-70b",
-   "name": "Llama 3.3 70B Instruct",
-   "maker": "Meta",
-   "license": "Llama 3.3 Community License",
-   "about": "Large and strong; needs a swarm with lots of memory.",
-   "repo": "bartowski/Llama-3.3-70B-Instruct-GGUF",
+   "id": "granite-4.2-8b",
+   "name": "Granite 4.2 8B",
+   "maker": "IBM",
+   "license": "Apache-2.0",
+   "about": "Business-minded all-rounder with tools and thinking.",
+   "repo": "lmstudio-community/granite-4.2-8b-GGUF",
+   "arch": "granite",
+   "tokenizer_pre": "granite-docling",
+   "params_b": 8.79,
+   "n_layers": 40,
+   "hidden_dim": 4096,
+   "kv_ratio": 0.25,
+   "context": 131072,
+   "caps": [
+    "thinking",
+    "tools"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "granite-4.2-8b-Q8_0.gguf",
+     "size": 9345613344,
+     "sha256": "61eebd6f1178ba0c8808588479a0acf1b82abae7e969be113c38278b889b136d"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "granite-4.2-8b-Q4_K_M.gguf",
+     "size": 5347917344,
+     "sha256": "ef86ef6dcd2d052fda752485c53247255759f175a59a19bdaeec46231f85806d"
+    }
+   ]
+  },
+  {
+   "id": "lfm2.5-8b-a1b",
+   "name": "LFM2.5 8B-A1B",
+   "maker": "Liquid AI",
+   "license": "LFM Open License v1.0",
+   "about": "Mixture of experts: an 8B model as quick as a 1B one.",
+   "repo": "LiquidAI/LFM2.5-8B-A1B-GGUF",
+   "arch": "lfm2moe",
+   "tokenizer_pre": "lfm2",
+   "params_b": 8.47,
+   "n_layers": 24,
+   "hidden_dim": 2048,
+   "kv_ratio": 1.0,
+   "context": 128000,
+   "caps": [
+    "thinking",
+    "tools"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "LFM2.5-8B-A1B-Q8_0.gguf",
+     "size": 9010195680,
+     "sha256": "33ab3b8ce6a964fb8ebac89360c9b3cf72c4fa418d5e4c0a94d46883124d5c02"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "LFM2.5-8B-A1B-Q4_K_M.gguf",
+     "size": 5155564768,
+     "sha256": "4923ec14f06b968b74d663e5949867d2d9c3bf13a20b8be1a9f9af39989b2bb0"
+    }
+   ]
+  },
+  {
+   "id": "qwen3.5-9b",
+   "name": "Qwen3.5 9B",
+   "maker": "Alibaba Qwen",
+   "license": "Apache-2.0",
+   "about": "Tools and switchable thinking; noticeably smarter.",
+   "repo": "unsloth/Qwen3.5-9B-GGUF",
+   "arch": "qwen35",
+   "tokenizer_pre": "qwen35",
+   "params_b": 8.95,
+   "n_layers": 32,
+   "hidden_dim": 4096,
+   "kv_ratio": 0.25,
+   "context": 262144,
+   "caps": [
+    "thinking",
+    "tools"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "Qwen3.5-9B-Q8_0.gguf",
+     "size": 9527502048,
+     "sha256": "809626574d0cb43d4becfa56169980da2bb448f2299270f7be443cb89d0a6ae4"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "Qwen3.5-9B-Q4_K_M.gguf",
+     "size": 5680522464,
+     "sha256": "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8"
+    }
+   ]
+  },
+  {
+   "id": "deepseek-r1-distill-qwen-7b",
+   "name": "DeepSeek R1 Distill Qwen 7B",
+   "maker": "DeepSeek",
+   "license": "MIT",
+   "about": "Thinks step by step before answering.",
+   "repo": "bartowski/DeepSeek-R1-Distill-Qwen-7B-GGUF",
+   "arch": "qwen2",
+   "tokenizer_pre": "deepseek-r1-qwen",
+   "params_b": 7.62,
+   "n_layers": 28,
+   "hidden_dim": 3584,
+   "kv_ratio": 0.1429,
+   "context": 131072,
+   "caps": [
+    "thinking"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "DeepSeek-R1-Distill-Qwen-7B-Q8_0.gguf",
+     "size": 8098525152,
+     "sha256": "cae89f90c4c2f1894c95393903d2a9776aea7083023ae6cd285b1cc7adafc323"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "DeepSeek-R1-Distill-Qwen-7B-Q4_K_M.gguf",
+     "size": 4683073504,
+     "sha256": "731ece8d06dc7eda6f6572997feb9ee1258db0784827e642909d9b565641937b"
+    }
+   ]
+  },
+  {
+   "id": "gemma-4-12b",
+   "name": "Gemma 4 12B",
+   "maker": "Google",
+   "license": "Apache-2.0",
+   "about": "Strong all-rounder; thinks when asked, uses tools.",
+   "repo": "unsloth/gemma-4-12B-it-GGUF",
+   "arch": "gemma4",
+   "tokenizer_pre": "gpt2",
+   "params_b": 11.91,
+   "n_layers": 48,
+   "hidden_dim": 3840,
+   "kv_ratio": 1.0,
+   "context": 262144,
+   "caps": [
+    "thinking",
+    "tools"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "gemma-4-12b-it-Q8_0.gguf",
+     "size": 12669647680,
+     "sha256": "f20e7ff1be28c283eeeb18fc895733791c56a5851d5cd3fe9691b7f7d12afa72"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "gemma-4-12b-it-Q4_K_M.gguf",
+     "size": 7121861440,
+     "sha256": "0a270ec9fe6b34f4a0d33992b6135117b484ebc4766ab76b51d4ae8c457e4c42"
+    }
+   ]
+  },
+  {
+   "id": "phi-4",
+   "name": "Phi-4",
+   "maker": "Microsoft",
+   "license": "MIT",
+   "about": "Good at reasoning, maths and code.",
+   "repo": "unsloth/phi-4-GGUF",
    "arch": "llama",
-   "tokenizer_pre": "llama-bpe",
-   "params_b": 70.55,
-   "n_layers": 80,
-   "hidden_dim": 8192,
+   "tokenizer_pre": "dbrx",
+   "params_b": 14.66,
+   "n_layers": 40,
+   "hidden_dim": 5120,
+   "kv_ratio": 0.25,
+   "context": 16384,
+   "caps": [],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "phi-4-Q8_0.gguf",
+     "size": 15580507712,
+     "sha256": "f7c4d1a18c24db12b981c6956581e3daac9bee064a373a46bd5e6ecbc2471b6d"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "phi-4-Q4_K_M.gguf",
+     "size": 8890306112,
+     "sha256": "01e1f25b3e6931054c6c2227b06f4969828434eebc299e8e171f55dab6814485"
+    }
+   ]
+  },
+  {
+   "id": "gpt-oss-20b",
+   "name": "gpt-oss 20B",
+   "maker": "OpenAI",
+   "license": "Apache-2.0",
+   "about": "OpenAI's open model: thinks (Less, Normal or More), uses tools; quick for its size.",
+   "repo": "unsloth/gpt-oss-20b-GGUF",
+   "arch": "gpt-oss",
+   "tokenizer_pre": "gpt-4o",
+   "params_b": 20.91,
+   "n_layers": 24,
+   "hidden_dim": 2880,
    "kv_ratio": 0.125,
    "context": 131072,
    "caps": [
-    "tools"
-   ],
-   "files": [
-    {
-     "quant": "Q4_K_M",
-     "file": "Llama-3.3-70B-Instruct-Q4_K_M.gguf",
-     "size": 42520398816,
-     "sha256": "32df3baccb556f9840059b2528b2dee4d3d516b24afdfb9d0c56ff5f63e3a664"
-    }
-   ]
-  },
-  {
-   "id": "qwen2.5-0.5b",
-   "name": "Qwen2.5 0.5B Instruct",
-   "maker": "Alibaba Qwen",
-   "license": "Apache-2.0",
-   "about": "Tiny and fast, many languages.",
-   "repo": "bartowski/Qwen2.5-0.5B-Instruct-GGUF",
-   "arch": "qwen2",
-   "tokenizer_pre": "qwen2",
-   "params_b": 0.49,
-   "n_layers": 24,
-   "hidden_dim": 896,
-   "kv_ratio": 0.1429,
-   "context": 32768,
-   "caps": [
+    "thinking",
     "tools"
    ],
    "files": [
     {
      "quant": "Q8_0",
-     "file": "Qwen2.5-0.5B-Instruct-Q8_0.gguf",
-     "size": 531068480,
-     "sha256": "25130a98aa782284a7dabea0c23245b2fd371ed47244e79d78b8ec23245fdf96"
+     "file": "gpt-oss-20b-Q8_0.gguf",
+     "size": 12109567168,
+     "sha256": "bcd455d4034ec02f71a875b46cb17df44a97911d7258291973be4d21f98329f3"
     },
     {
      "quant": "Q4_K_M",
-     "file": "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
-     "size": 397808192,
-     "sha256": "6eb923e7d26e9cea28811e1a8e852009b21242fb157b26149d3b188f3a8c8653"
-    }
-   ]
-  },
-  {
-   "id": "qwen2.5-1.5b",
-   "name": "Qwen2.5 1.5B Instruct",
-   "maker": "Alibaba Qwen",
-   "license": "Apache-2.0",
-   "about": "Small, quick, many languages.",
-   "repo": "bartowski/Qwen2.5-1.5B-Instruct-GGUF",
-   "arch": "qwen2",
-   "tokenizer_pre": "qwen2",
-   "params_b": 1.54,
-   "n_layers": 28,
-   "hidden_dim": 1536,
-   "kv_ratio": 0.1667,
-   "context": 32768,
-   "caps": [
-    "tools"
-   ],
-   "files": [
-    {
-     "quant": "Q8_0",
-     "file": "Qwen2.5-1.5B-Instruct-Q8_0.gguf",
-     "size": 1646573312,
-     "sha256": "7185d306cf45956c8c017cd0d3b05ecc6bc18b3ea8eb5c240dce40e87563db7f"
-    },
-    {
-     "quant": "Q4_K_M",
-     "file": "Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",
-     "size": 986048768,
-     "sha256": "1adf0b11065d8ad2e8123ea110d1ec956dab4ab038eab665614adba04b6c3370"
-    }
-   ]
-  },
-  {
-   "id": "qwen2.5-3b",
-   "name": "Qwen2.5 3B Instruct",
-   "maker": "Alibaba Qwen",
-   "license": "Qwen Research License",
-   "about": "Small everyday model, many languages.",
-   "repo": "bartowski/Qwen2.5-3B-Instruct-GGUF",
-   "arch": "qwen2",
-   "tokenizer_pre": "qwen2",
-   "params_b": 3.09,
-   "n_layers": 36,
-   "hidden_dim": 2048,
-   "kv_ratio": 0.125,
-   "context": 32768,
-   "caps": [
-    "tools"
-   ],
-   "files": [
-    {
-     "quant": "Q8_0",
-     "file": "Qwen2.5-3B-Instruct-Q8_0.gguf",
-     "size": 3285476512,
-     "sha256": "12491ec9f03aab7f0b96cdb7742695e6583d17ee129de48332d04b9cf6acd960"
-    },
-    {
-     "quant": "Q4_K_M",
-     "file": "Qwen2.5-3B-Instruct-Q4_K_M.gguf",
-     "size": 1929903264,
-     "sha256": "9c9f56a391a3abbd5b89d0245bf6106081bcc3173119d4229235dd9d23253f94"
-    }
-   ]
-  },
-  {
-   "id": "qwen2.5-7b",
-   "name": "Qwen2.5 7B Instruct",
-   "maker": "Alibaba Qwen",
-   "license": "Apache-2.0",
-   "about": "Strong for its size: writing, reasoning, many languages.",
-   "repo": "bartowski/Qwen2.5-7B-Instruct-GGUF",
-   "arch": "qwen2",
-   "tokenizer_pre": "qwen2",
-   "params_b": 7.62,
-   "n_layers": 28,
-   "hidden_dim": 3584,
-   "kv_ratio": 0.1429,
-   "context": 32768,
-   "caps": [
-    "tools"
-   ],
-   "files": [
-    {
-     "quant": "Q8_0",
-     "file": "Qwen2.5-7B-Instruct-Q8_0.gguf",
-     "size": 8098525888,
-     "sha256": "9c6a6e61664446321d9c0dd7ee28a0d03914277609e21bc0e1fce4abe780ce1b"
-    },
-    {
-     "quant": "Q4_K_M",
-     "file": "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
-     "size": 4683074240,
-     "sha256": "65b8fcd92af6b4fefa935c625d1ac27ea29dcb6ee14589c55a8f115ceaaa1423"
-    }
-   ]
-  },
-  {
-   "id": "qwen2.5-14b",
-   "name": "Qwen2.5 14B Instruct",
-   "maker": "Alibaba Qwen",
-   "license": "Apache-2.0",
-   "about": "Noticeably smarter; wants two or three devices.",
-   "repo": "bartowski/Qwen2.5-14B-Instruct-GGUF",
-   "arch": "qwen2",
-   "tokenizer_pre": "qwen2",
-   "params_b": 14.77,
-   "n_layers": 48,
-   "hidden_dim": 5120,
-   "kv_ratio": 0.2,
-   "context": 32768,
-   "caps": [
-    "tools"
-   ],
-   "files": [
-    {
-     "quant": "Q8_0",
-     "file": "Qwen2.5-14B-Instruct-Q8_0.gguf",
-     "size": 15701598336,
-     "sha256": "23ca481b8226b2492ba8f3eb7af41e0f99d8605c16fb6dec7bc5cf6716b673cf"
-    },
-    {
-     "quant": "Q4_K_M",
-     "file": "Qwen2.5-14B-Instruct-Q4_K_M.gguf",
-     "size": 8988110976,
-     "sha256": "e47ad95dad6ff848b431053b375adb5d39321290ea2c638682577dafca87c008"
-    }
-   ]
-  },
-  {
-   "id": "qwen2.5-32b",
-   "name": "Qwen2.5 32B Instruct",
-   "maker": "Alibaba Qwen",
-   "license": "Apache-2.0",
-   "about": "Very capable; needs a well-stocked swarm.",
-   "repo": "bartowski/Qwen2.5-32B-Instruct-GGUF",
-   "arch": "qwen2",
-   "tokenizer_pre": "qwen2",
-   "params_b": 32.76,
-   "n_layers": 64,
-   "hidden_dim": 5120,
-   "kv_ratio": 0.2,
-   "context": 32768,
-   "caps": [
-    "tools"
-   ],
-   "files": [
-    {
-     "quant": "Q8_0",
-     "file": "Qwen2.5-32B-Instruct-Q8_0.gguf",
-     "size": 34820885376,
-     "sha256": "fc5103335689b33d576ebe8bf50b35a5e04ca6f7cf0753c2f2df1079dabbb78f"
-    },
-    {
-     "quant": "Q4_K_M",
-     "file": "Qwen2.5-32B-Instruct-Q4_K_M.gguf",
-     "size": 19851336576,
-     "sha256": "2e5f6daea180dbc59f65a40641e94d3973b5dbaa32b3c0acf54647fa874e519e"
-    }
-   ]
-  },
-  {
-   "id": "qwen2.5-coder-7b",
-   "name": "Qwen2.5 Coder 7B Instruct",
-   "maker": "Alibaba Qwen",
-   "license": "Apache-2.0",
-   "about": "Writes and explains code.",
-   "repo": "bartowski/Qwen2.5-Coder-7B-Instruct-GGUF",
-   "arch": "qwen2",
-   "tokenizer_pre": "qwen2",
-   "params_b": 7.62,
-   "n_layers": 28,
-   "hidden_dim": 3584,
-   "kv_ratio": 0.1429,
-   "context": 32768,
-   "caps": [
-    "code",
-    "tools"
-   ],
-   "files": [
-    {
-     "quant": "Q8_0",
-     "file": "Qwen2.5-Coder-7B-Instruct-Q8_0.gguf",
-     "size": 8098525984,
-     "sha256": "ddabea51a3751a6412f06a8beaf9818a3e3e6931596337458407726220097071"
-    },
-    {
-     "quant": "Q4_K_M",
-     "file": "Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf",
-     "size": 4683074336,
-     "sha256": "1664fccab734674a50763490a8c6931b70e3f2f8ec10031b54806d30e5f956b6"
+     "file": "gpt-oss-20b-Q4_K_M.gguf",
+     "size": 11624759488,
+     "sha256": "c27536640e410032865dc68781d80a08b98f8db5e93575919af8ccc0568aeb4f"
     }
    ]
   },
@@ -436,19 +776,51 @@
    ]
   },
   {
-   "id": "qwen2.5-coder-32b",
-   "name": "Qwen2.5 Coder 32B Instruct",
-   "maker": "Alibaba Qwen",
+   "id": "mistral-small-3.2",
+   "name": "Mistral Small 3.2 24B Instruct",
+   "maker": "Mistral AI",
    "license": "Apache-2.0",
-   "about": "One of the best open coding models.",
-   "repo": "bartowski/Qwen2.5-Coder-32B-Instruct-GGUF",
-   "arch": "qwen2",
-   "tokenizer_pre": "qwen2",
-   "params_b": 32.76,
-   "n_layers": 64,
+   "about": "Fast, capable mid-size model; uses tools.",
+   "repo": "unsloth/Mistral-Small-3.2-24B-Instruct-2506-GGUF",
+   "arch": "llama",
+   "tokenizer_pre": "tekken",
+   "params_b": 23.57,
+   "n_layers": 40,
    "hidden_dim": 5120,
-   "kv_ratio": 0.2,
-   "context": 32768,
+   "kv_ratio": 0.25,
+   "context": 131072,
+   "caps": [
+    "tools"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "Mistral-Small-3.2-24B-Instruct-2506-Q8_0.gguf",
+     "size": 25054793248,
+     "sha256": "b2a40e5ef4eab8837d0462c303e8147ec754e2963e41916b551107d2b0ca6527"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "Mistral-Small-3.2-24B-Instruct-2506-Q4_K_M.gguf",
+     "size": 14333922848,
+     "sha256": "a3cc56310807ed0d145eaf9f018ccda9ae7ad8edb41ec870aa2454b0d4700b3c"
+    }
+   ]
+  },
+  {
+   "id": "devstral-small",
+   "name": "Devstral Small 2507",
+   "maker": "Mistral AI",
+   "license": "Apache-2.0",
+   "about": "Made for coding agents: reads code, uses tools.",
+   "repo": "unsloth/Devstral-Small-2507-GGUF",
+   "arch": "llama",
+   "tokenizer_pre": "tekken",
+   "params_b": 23.57,
+   "n_layers": 40,
+   "hidden_dim": 5120,
+   "kv_ratio": 0.25,
+   "context": 131072,
    "caps": [
     "code",
     "tools"
@@ -456,143 +828,332 @@
    "files": [
     {
      "quant": "Q8_0",
-     "file": "Qwen2.5-Coder-32B-Instruct-Q8_0.gguf",
-     "size": 34820885184,
-     "sha256": "5e9f8a595c3be1678e3c9a2df19f17e1f5fdd9f2e7b47fcda7b21799c047f575"
+     "file": "Devstral-Small-2507-Q8_0.gguf",
+     "size": 25054788576,
+     "sha256": "bd43fa34f9a5fa379143972b3e83b9a4bac74b8e78c08d77234d8e940085aa5e"
     },
     {
      "quant": "Q4_K_M",
-     "file": "Qwen2.5-Coder-32B-Instruct-Q4_K_M.gguf",
-     "size": 19851336672,
-     "sha256": "8e2fd78ff55e7cdf577fda257bac2776feb7d73d922613caf35468073807e815"
+     "file": "Devstral-Small-2507-Q4_K_M.gguf",
+     "size": 14333918432,
+     "sha256": "5578b1cd0733b496cdb2d309d9a275de2ea31681793c8f05f70f3adfa65a26c4"
     }
    ]
   },
   {
-   "id": "deepseek-r1-distill-llama-8b",
-   "name": "DeepSeek R1 Distill Llama 8B",
-   "maker": "DeepSeek",
-   "license": "MIT (Llama 3.1 base)",
-   "about": "Thinks step by step before answering.",
-   "repo": "bartowski/DeepSeek-R1-Distill-Llama-8B-GGUF",
+   "id": "lfm2.5-24b-a2b",
+   "name": "LFM2.5 24B-A2B",
+   "maker": "Liquid AI",
+   "license": "LFM Open License v1.0",
+   "about": "Mixture of experts: big knowledge, small-model speed.",
+   "repo": "LiquidAI/LFM2.5-24B-A2B-GGUF",
+   "arch": "lfm2moe",
+   "tokenizer_pre": "lfm2",
+   "params_b": 23.97,
+   "n_layers": 40,
+   "hidden_dim": 2048,
+   "kv_ratio": 1.0,
+   "context": 131072,
+   "caps": [
+    "thinking",
+    "tools"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "LFM2.5-24B-A2B-Q8_0.gguf",
+     "size": 25493732640,
+     "sha256": "f09bf094a8a138c5b645598ca1abb6696a0fde26662d7af649b0713fdef330b6"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "LFM2.5-24B-A2B-Q4_K_M.gguf",
+     "size": 14526258464,
+     "sha256": "d3334405b96228eb9908cdebb5c6194908f2da64282bda852afc3a3910c64e7d"
+    }
+   ]
+  },
+  {
+   "id": "gemma-4-26b-a4b",
+   "name": "Gemma 4 26B-A4B",
+   "maker": "Google",
+   "license": "Apache-2.0",
+   "about": "Mixture of experts: strong and quick; thinks when asked, uses tools.",
+   "repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+   "arch": "gemma4",
+   "tokenizer_pre": "gpt2",
+   "params_b": 25.23,
+   "n_layers": 30,
+   "hidden_dim": 2816,
+   "kv_ratio": 1.0,
+   "context": 262144,
+   "caps": [
+    "thinking",
+    "tools"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "gemma-4-26B-A4B-it-Q8_0.gguf",
+     "size": 26859861728,
+     "sha256": "5f7cbd0f4564e84342fc34321a09acb54b1a3da9215124e5bf444baa6dda152c"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "gemma-4-26B-A4B-it-UD-Q4_K_M.gguf",
+     "size": 16947541728,
+     "sha256": "f2c28b3dc4776931ac6f879e11f203dec637ea0f14267a86ec8f6165f63f293f"
+    }
+   ]
+  },
+  {
+   "id": "qwen3.6-27b",
+   "name": "Qwen3.6 27B",
+   "maker": "Alibaba Qwen",
+   "license": "Apache-2.0",
+   "about": "Very capable; tools and switchable thinking.",
+   "repo": "unsloth/Qwen3.6-27B-GGUF",
+   "arch": "qwen35",
+   "tokenizer_pre": "qwen35",
+   "params_b": 26.9,
+   "n_layers": 64,
+   "hidden_dim": 5120,
+   "kv_ratio": 0.1667,
+   "context": 262144,
+   "caps": [
+    "thinking",
+    "tools"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "Qwen3.6-27B-Q8_0.gguf",
+     "size": 28595763424,
+     "sha256": "f93f517f38e696d35a1a7df2c0e3155a64f4c4dcd662107a146ae263f7fb14ce"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "Qwen3.6-27B-Q4_K_M.gguf",
+     "size": 16817244384,
+     "sha256": "5ed60d0af4650a854b1755bd392f9aef4872643dc25a254bc68043fa638392a0"
+    }
+   ]
+  },
+  {
+   "id": "qwen3.8-27b",
+   "name": "Qwen3.8 27B",
+   "maker": "Alibaba Qwen",
+   "license": "Apache-2.0",
+   "about": "Very capable; thinks (Less, Normal or More), uses tools.",
+   "repo": "unsloth/Qwen3.8-27B-GGUF",
+   "arch": "qwen35",
+   "tokenizer_pre": "qwen35",
+   "params_b": 27.32,
+   "n_layers": 65,
+   "hidden_dim": 5120,
+   "kv_ratio": 0.1667,
+   "context": 262144,
+   "caps": [
+    "thinking",
+    "tools"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "Qwen3.8-27B-Q8_0.gguf",
+     "size": 29047086048,
+     "sha256": "a680f44a06920e5d689774823782006aa3acc8db95750323373b24139b67e348"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "Qwen3.8-27B-UD-Q4_K_M.gguf",
+     "size": 16564259744,
+     "sha256": "1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529"
+    }
+   ]
+  },
+  {
+   "id": "qwen3-30b-a3b-2507",
+   "name": "Qwen3 30B-A3B Instruct 2507",
+   "maker": "Alibaba Qwen",
+   "license": "Apache-2.0",
+   "about": "Mixture of experts: strong, and quick once split.",
+   "repo": "unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF",
+   "arch": "qwen3moe",
+   "tokenizer_pre": "qwen2",
+   "params_b": 30.53,
+   "n_layers": 48,
+   "hidden_dim": 2048,
+   "kv_ratio": 0.125,
+   "context": 262144,
+   "caps": [
+    "thinking",
+    "tools"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "Qwen3-30B-A3B-Instruct-2507-Q8_0.gguf",
+     "size": 32483932576,
+     "sha256": "47514861adaa7ae7f32818fe54595c7cbed2753417ba78df53054fcf7b9dcd88"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf",
+     "size": 18556686752,
+     "sha256": "6c997b8af17debdfb01d890214400ccbab00db6acc0ba8da5de1cc906c4774d0"
+    }
+   ]
+  },
+  {
+   "id": "qwen3-coder-30b-a3b",
+   "name": "Qwen3 Coder 30B-A3B Instruct",
+   "maker": "Alibaba Qwen",
+   "license": "Apache-2.0",
+   "about": "One of the best open coding models; uses tools.",
+   "repo": "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF",
+   "arch": "qwen3moe",
+   "tokenizer_pre": "qwen2",
+   "params_b": 30.53,
+   "n_layers": 48,
+   "hidden_dim": 2048,
+   "kv_ratio": 0.125,
+   "context": 262144,
+   "caps": [
+    "code",
+    "tools"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "Qwen3-Coder-30B-A3B-Instruct-Q8_0.gguf",
+     "size": 32483935392,
+     "sha256": "4ff1cff607804037bf6d2168249c570baa4e1621292b159c0e06591e0d7c3066"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf",
+     "size": 18556689568,
+     "sha256": "fadc3e5f8d42bf7e894a785b05082e47daee4df26680389817e2093056f088ad"
+    }
+   ]
+  },
+  {
+   "id": "gemma-4-31b",
+   "name": "Gemma 4 31B",
+   "maker": "Google",
+   "license": "Apache-2.0",
+   "about": "Google's strongest open model; needs a well-stocked swarm.",
+   "repo": "unsloth/gemma-4-31B-it-GGUF",
+   "arch": "gemma4",
+   "tokenizer_pre": "gpt2",
+   "params_b": 30.7,
+   "n_layers": 60,
+   "hidden_dim": 5376,
+   "kv_ratio": 1.0,
+   "context": 262144,
+   "caps": [
+    "thinking",
+    "tools"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "gemma-4-31B-it-Q8_0.gguf",
+     "size": 32635677632,
+     "sha256": "d5808e5874e660a85ab45b2da00c9e3b4a003621249a333772232d1a703e4d67"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "gemma-4-31B-it-Q4_K_M.gguf",
+     "size": 18323733440,
+     "sha256": "38bd64c852c4b460434cc7162fa9bdcf242faf86502581a754cb72956bb17f84"
+    }
+   ]
+  },
+  {
+   "id": "qwen3.6-35b-a3b",
+   "name": "Qwen3.6 35B-A3B",
+   "maker": "Alibaba Qwen",
+   "license": "Apache-2.0",
+   "about": "Mixture of experts: very capable and quick for its size.",
+   "repo": "ggml-org/Qwen3.6-35B-A3B-GGUF",
+   "arch": "qwen35moe",
+   "tokenizer_pre": "qwen35",
+   "params_b": 34.66,
+   "n_layers": 40,
+   "hidden_dim": 2048,
+   "kv_ratio": 0.125,
+   "context": 262144,
+   "caps": [
+    "thinking",
+    "tools"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "Qwen3.6-35B-A3B-Q8_0.gguf",
+     "size": 36903139616,
+     "sha256": "f189cedbe18dc524dd74014b23431081262bc9fcc57c18fec7a7a25149246570"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "Qwen3.6-35B-A3B-Q4_K_M.gguf",
+     "size": 20542732576,
+     "sha256": "f4ffe03c9139e6a905a5d346f77d9fabdd179367c3280dfd005d1e75ca5ed8c8"
+    }
+   ]
+  },
+  {
+   "id": "qwen4-35b-a3b",
+   "name": "Qwen4 35B-A3B",
+   "maker": "Alibaba Qwen",
+   "license": "Apache-2.0",
+   "about": "Newest Qwen: thinks (Less, Normal or More), uses tools. 36 GB.",
+   "repo": "lmstudio-community/Qwen4-35B-A3B-GGUF",
+   "arch": "qwen4exp",
+   "tokenizer_pre": "qwen4",
+   "params_b": 56.38,
+   "n_layers": 41,
+   "hidden_dim": 2048,
+   "kv_ratio": 0.125,
+   "context": 1048576,
+   "caps": [
+    "thinking",
+    "tools"
+   ],
+   "files": [
+    {
+     "quant": "Q4_K_M",
+     "file": "Qwen4-35B-A3B-Q4_K_M.gguf",
+     "size": 36078191840,
+     "sha256": "f471cd0986419792f35f7f8459f710490375c91eec7960a3a72bbde8fd50b88b"
+    }
+   ]
+  },
+  {
+   "id": "llama-3.3-70b",
+   "name": "Llama 3.3 70B Instruct",
+   "maker": "Meta",
+   "license": "Llama 3.3 Community License",
+   "about": "Large and strong; needs a swarm with lots of memory.",
+   "repo": "bartowski/Llama-3.3-70B-Instruct-GGUF",
    "arch": "llama",
    "tokenizer_pre": "llama-bpe",
-   "params_b": 8.03,
-   "n_layers": 32,
-   "hidden_dim": 4096,
-   "kv_ratio": 0.25,
+   "params_b": 70.55,
+   "n_layers": 80,
+   "hidden_dim": 8192,
+   "kv_ratio": 0.125,
    "context": 131072,
    "caps": [
-    "thinking"
+    "tools"
    ],
    "files": [
     {
-     "quant": "Q8_0",
-     "file": "DeepSeek-R1-Distill-Llama-8B-Q8_0.gguf",
-     "size": 8540773216,
-     "sha256": "f22cd382e5829e82ad034887aa58fbadb929546191828a6a16a444a83089080e"
-    },
-    {
      "quant": "Q4_K_M",
-     "file": "DeepSeek-R1-Distill-Llama-8B-Q4_K_M.gguf",
-     "size": 4920736608,
-     "sha256": "87bcba20b4846d8dadf753d3ff48f9285d131fc95e3e0e7e934d4f20bc896f5d"
-    }
-   ]
-  },
-  {
-   "id": "deepseek-r1-distill-qwen-1.5b",
-   "name": "DeepSeek R1 Distill Qwen 1.5B",
-   "maker": "DeepSeek",
-   "license": "MIT",
-   "about": "Small model that thinks step by step before answering.",
-   "repo": "bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF",
-   "arch": "qwen2",
-   "tokenizer_pre": "deepseek-r1-qwen",
-   "params_b": 1.78,
-   "n_layers": 28,
-   "hidden_dim": 1536,
-   "kv_ratio": 0.1667,
-   "context": 131072,
-   "caps": [
-    "thinking"
-   ],
-   "files": [
-    {
-     "quant": "Q8_0",
-     "file": "DeepSeek-R1-Distill-Qwen-1.5B-Q8_0.gguf",
-     "size": 1894532192,
-     "sha256": "166baa90e6a963de31a7713ff034f82317ff1fa41602f7c3ce583d3f6b551829"
-    },
-    {
-     "quant": "Q4_K_M",
-     "file": "DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf",
-     "size": 1117320800,
-     "sha256": "1741e5b2d062b07acf048bf0d2c514dadf2a48f94e2b4aa0cfe069af3838ee2f"
-    }
-   ]
-  },
-  {
-   "id": "deepseek-r1-distill-qwen-7b",
-   "name": "DeepSeek R1 Distill Qwen 7B",
-   "maker": "DeepSeek",
-   "license": "MIT",
-   "about": "Thinks step by step before answering.",
-   "repo": "bartowski/DeepSeek-R1-Distill-Qwen-7B-GGUF",
-   "arch": "qwen2",
-   "tokenizer_pre": "deepseek-r1-qwen",
-   "params_b": 7.62,
-   "n_layers": 28,
-   "hidden_dim": 3584,
-   "kv_ratio": 0.1429,
-   "context": 131072,
-   "caps": [
-    "thinking"
-   ],
-   "files": [
-    {
-     "quant": "Q8_0",
-     "file": "DeepSeek-R1-Distill-Qwen-7B-Q8_0.gguf",
-     "size": 8098525152,
-     "sha256": "cae89f90c4c2f1894c95393903d2a9776aea7083023ae6cd285b1cc7adafc323"
-    },
-    {
-     "quant": "Q4_K_M",
-     "file": "DeepSeek-R1-Distill-Qwen-7B-Q4_K_M.gguf",
-     "size": 4683073504,
-     "sha256": "731ece8d06dc7eda6f6572997feb9ee1258db0784827e642909d9b565641937b"
-    }
-   ]
-  },
-  {
-   "id": "deepseek-r1-distill-qwen-14b",
-   "name": "DeepSeek R1 Distill Qwen 14B",
-   "maker": "DeepSeek",
-   "license": "MIT",
-   "about": "Thinks step by step; stronger reasoning.",
-   "repo": "bartowski/DeepSeek-R1-Distill-Qwen-14B-GGUF",
-   "arch": "qwen2",
-   "tokenizer_pre": "deepseek-r1-qwen",
-   "params_b": 14.77,
-   "n_layers": 48,
-   "hidden_dim": 5120,
-   "kv_ratio": 0.2,
-   "context": 131072,
-   "caps": [
-    "thinking"
-   ],
-   "files": [
-    {
-     "quant": "Q8_0",
-     "file": "DeepSeek-R1-Distill-Qwen-14B-Q8_0.gguf",
-     "size": 15701597600,
-     "sha256": "234bf54d16c772dc566325ffeadcb78b5a1d29b60e340da95d303da37ce33c13"
-    },
-    {
-     "quant": "Q4_K_M",
-     "file": "DeepSeek-R1-Distill-Qwen-14B-Q4_K_M.gguf",
-     "size": 8988110240,
-     "sha256": "0b319bd0572f2730bfe11cc751defe82045fad5085b4e60591ac2cd2d9633181"
+     "file": "Llama-3.3-70B-Instruct-Q4_K_M.gguf",
+     "size": 42520398816,
+     "sha256": "32df3baccb556f9840059b2528b2dee4d3d516b24afdfb9d0c56ff5f63e3a664"
     }
    ]
   },
@@ -601,7 +1162,7 @@
    "name": "Qwen3 0.6B",
    "maker": "Alibaba Qwen",
    "license": "Apache-2.0",
-   "about": "Tiny and quick; thinks step by step when asked to.",
+   "about": "Tiny; also speeds up bigger Qwen3 models as their draft (see Speculative decoding).",
    "repo": "Qwen/Qwen3-0.6B-GGUF",
    "arch": "qwen3",
    "tokenizer_pre": "qwen2",
@@ -620,39 +1181,6 @@
      "file": "Qwen3-0.6B-Q8_0.gguf",
      "size": 639446688,
      "sha256": "9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031"
-    }
-   ]
-  },
-  {
-   "id": "qwen3-4b",
-   "name": "Qwen3 4B",
-   "maker": "Alibaba Qwen",
-   "license": "Apache-2.0",
-   "about": "Strong small model with tools and switchable thinking.",
-   "repo": "Qwen/Qwen3-4B-GGUF",
-   "arch": "qwen3",
-   "tokenizer_pre": "qwen2",
-   "params_b": 4.02,
-   "n_layers": 36,
-   "hidden_dim": 2560,
-   "kv_ratio": 0.25,
-   "context": 40960,
-   "caps": [
-    "thinking",
-    "tools"
-   ],
-   "files": [
-    {
-     "quant": "Q8_0",
-     "file": "Qwen3-4B-Q8_0.gguf",
-     "size": 4280404704,
-     "sha256": "8c2f07f26af9747e41988551106f149b03eb9b5cb6df636027b6bf6278473300"
-    },
-    {
-     "quant": "Q4_K_M",
-     "file": "Qwen3-4B-Q4_K_M.gguf",
-     "size": 2497280256,
-     "sha256": "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5"
     }
    ]
   },
@@ -690,35 +1218,34 @@
    ]
   },
   {
-   "id": "qwen3-14b",
-   "name": "Qwen3 14B",
+   "id": "qwen2.5-7b",
+   "name": "Qwen2.5 7B Instruct",
    "maker": "Alibaba Qwen",
    "license": "Apache-2.0",
-   "about": "Tools and switchable thinking; stronger.",
-   "repo": "Qwen/Qwen3-14B-GGUF",
-   "arch": "qwen3",
+   "about": "Strong for its size: writing, reasoning, many languages.",
+   "repo": "bartowski/Qwen2.5-7B-Instruct-GGUF",
+   "arch": "qwen2",
    "tokenizer_pre": "qwen2",
-   "params_b": 14.77,
-   "n_layers": 40,
-   "hidden_dim": 5120,
-   "kv_ratio": 0.2,
-   "context": 40960,
+   "params_b": 7.62,
+   "n_layers": 28,
+   "hidden_dim": 3584,
+   "kv_ratio": 0.1429,
+   "context": 32768,
    "caps": [
-    "thinking",
     "tools"
    ],
    "files": [
     {
      "quant": "Q8_0",
-     "file": "Qwen3-14B-Q8_0.gguf",
-     "size": 15698533728,
-     "sha256": "a0dfe649137410b7d82f06a209240508e218f32f5b6fd81b69d6932160cfcd9d"
+     "file": "Qwen2.5-7B-Instruct-Q8_0.gguf",
+     "size": 8098525888,
+     "sha256": "9c6a6e61664446321d9c0dd7ee28a0d03914277609e21bc0e1fce4abe780ce1b"
     },
     {
      "quant": "Q4_K_M",
-     "file": "Qwen3-14B-Q4_K_M.gguf",
-     "size": 9001752960,
-     "sha256": "500a8806e85ee9c83f3ae08420295592451379b4f8cf2d0f41c15dffeb6b81f0"
+     "file": "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+     "size": 4683074240,
+     "sha256": "65b8fcd92af6b4fefa935c625d1ac27ea29dcb6ee14589c55a8f115ceaaa1423"
     }
    ]
   },
@@ -727,7 +1254,7 @@
    "name": "Gemma 3 4B",
    "maker": "Google",
    "license": "Gemma Terms of Use",
-   "about": "Small model that also understands pictures.",
+   "about": "Small all-rounder (it can read pictures, but Clamor can't show it any yet).",
    "repo": "bartowski/google_gemma-3-4b-it-GGUF",
    "arch": "gemma3",
    "tokenizer_pre": "default",
@@ -759,7 +1286,7 @@
    "name": "Gemma 3 12B",
    "maker": "Google",
    "license": "Gemma Terms of Use",
-   "about": "Understands pictures; strong all-rounder.",
+   "about": "Strong all-rounder (it can read pictures, but Clamor can't show it any yet).",
    "repo": "bartowski/google_gemma-3-12b-it-GGUF",
    "arch": "gemma3",
    "tokenizer_pre": "default",
@@ -783,36 +1310,6 @@
      "file": "google_gemma-3-12b-it-Q4_K_M.gguf",
      "size": 7300575264,
      "sha256": "fc57f67efa46d711c346e587cbef7d049e95f3df8db2eb2271153343ef0acc7b"
-    }
-   ]
-  },
-  {
-   "id": "mistral-small-24b",
-   "name": "Mistral Small 24B Instruct 2501",
-   "maker": "Mistral AI",
-   "license": "Apache-2.0",
-   "about": "Fast, capable mid-size model.",
-   "repo": "bartowski/Mistral-Small-24B-Instruct-2501-GGUF",
-   "arch": "llama",
-   "tokenizer_pre": "tekken",
-   "params_b": 23.57,
-   "n_layers": 40,
-   "hidden_dim": 5120,
-   "kv_ratio": 0.25,
-   "context": 32768,
-   "caps": [],
-   "files": [
-    {
-     "quant": "Q8_0",
-     "file": "Mistral-Small-24B-Instruct-2501-Q8_0.gguf",
-     "size": 25054779072,
-     "sha256": "b4a40c793acbea52ac00236e445a4a17c9443b6ca0910b6bc43ffb1fde6fa758"
-    },
-    {
-     "quant": "Q4_K_M",
-     "file": "Mistral-Small-24B-Instruct-2501-Q4_K_M.gguf",
-     "size": 14333908672,
-     "sha256": "d1a6d049f09730c3f8ba26cf6b0b60c89790b5fdafa9a59c819acdfe93fffd1b"
     }
    ]
   },

@@ -132,6 +132,9 @@ pub struct StageStats {
     pub word_ns_plain: AtomicU64,
     /// Guessing is in use now (on, and measured faster here).
     pub drafting_now: std::sync::atomic::AtomicBool,
+    /// The largest |value| this stage has sent to the next one (f32 bits; infinite if it sent
+    /// something that was not a number). How close a model comes to f16's limit, in Diagnostics.
+    pub sent_max: std::sync::atomic::AtomicU32,
 }
 
 /// A moving average: each new sample counts 1/8.
@@ -149,6 +152,17 @@ impl StageStats {
     /// At the head: recent milliseconds for one word to go round the ring.
     pub fn round_ms(&self) -> Option<f32> {
         Some(self.round_ns.load(Relaxed)).filter(|n| *n > 0).map(|n| n as f32 / 1e6)
+    }
+
+    /// The largest |value| sent to the next stage so far (None before any).
+    pub fn sent_max(&self) -> Option<f32> {
+        Some(f32::from_bits(self.sent_max.load(Relaxed))).filter(|v| *v > 0.0)
+    }
+
+    fn note_sent(&self, a: &Acts) {
+        let v = crate::codec::largest_value(a.dtype, &a.data, a.scale);
+        // Non-negative floats order like their bits.
+        self.sent_max.fetch_max(v.to_bits(), Relaxed);
     }
 
     pub fn is_linked(&self) -> bool {
@@ -537,6 +551,7 @@ impl<E: StageExecutor> Head<E> {
             };
             match out {
                 StageOutput::Acts(a) => {
+                    self.stats.note_sent(&a);
                     let f = Frame::acts(self.cfg.epoch, req, pos, &a);
                     self.stats.frames_out.fetch_add(1, Relaxed);
                     self.stats.bytes_out.fetch_add(f.payload.len() as u64, Relaxed);
@@ -785,7 +800,10 @@ async fn worker_loop<E: StageExecutor>(cfg: StageConfig, mut exec: E, role: Role
                     average_in(&stats.decode_ns, took);
                 }
                 let frame = match res {
-                    Ok(StageOutput::Acts(a)) => Frame::acts(cfg.epoch, req, pos, &a),
+                    Ok(StageOutput::Acts(a)) => {
+                        stats.note_sent(&a);
+                        Frame::acts(cfg.epoch, req, pos, &a)
+                    }
                     Ok(StageOutput::Token { id, eos }) => Frame::token(cfg.epoch, req, pos + n_tokens, id, eos),
                     // Fail this request only: free it here and tell the head, via the rest of the ring.
                     Err(e) => {

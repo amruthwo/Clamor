@@ -296,7 +296,7 @@ pub async fn chat_completions(State(shared): State<Shared>, body: axum::body::By
 
     if !req.stream {
         let (tok2, stops2, stop2) = (tok.clone(), stops.clone(), stop.clone());
-        let r = crate::generate::run_with(head, prompt, max_new, Some(stop.clone()), sampling, move |t| {
+        let r = crate::generate::run_with(head, prompt, max_new, Some(stop.clone()), sampling, Some(tok.clone()), move |t| {
             if !stops2.is_empty() && cut(&tok2.decode_reply(t), &stops2).is_some() {
                 stop2.notify_one();
             }
@@ -340,7 +340,7 @@ pub async fn chat_completions(State(shared): State<Shared>, body: axum::body::By
         let sent = Arc::new(std::sync::Mutex::new(0usize));
         let (tok2, stops2, stop2, tx2, sent2, chunk2) = (tok.clone(), stops.clone(), stop.clone(), tx.clone(), sent.clone(), chunk.clone());
         let with_tools = tools.is_some();
-        let r = crate::generate::run_with(head, prompt, max_new, Some(stop.clone()), sampling, move |t| {
+        let r = crate::generate::run_with(head, prompt, max_new, Some(stop.clone()), sampling, Some(tok.clone()), move |t| {
             let text = tok2.decode_reply(t);
             let mut end = match cut(&text, &stops2) {
                 Some(at) => {
@@ -491,7 +491,7 @@ pub async fn completions(State(shared): State<Shared>, body: axum::body::Bytes) 
     let stop = Arc::new(tokio::sync::Notify::new());
     if !req.stream {
         let (tok2, stops2, stop2) = (tok.clone(), stops.clone(), stop.clone());
-        let r = crate::generate::run_with(head, prompt, max_new, Some(stop.clone()), sampling, move |t| {
+        let r = crate::generate::run_with(head, prompt, max_new, Some(stop.clone()), sampling, Some(tok.clone()), move |t| {
             if !stops2.is_empty() && cut(&tok2.decode(t, true), &stops2).is_some() {
                 stop2.notify_one();
             }
@@ -525,7 +525,7 @@ pub async fn completions(State(shared): State<Shared>, body: axum::body::Bytes) 
     tokio::spawn(async move {
         let sent = Arc::new(std::sync::Mutex::new(0usize));
         let (tok2, stops2, stop2, tx2, sent2, chunk2) = (tok.clone(), stops.clone(), stop.clone(), tx.clone(), sent.clone(), chunk.clone());
-        let r = crate::generate::run_with(head, prompt, max_new, Some(stop.clone()), sampling, move |t| {
+        let r = crate::generate::run_with(head, prompt, max_new, Some(stop.clone()), sampling, Some(tok.clone()), move |t| {
             let text = tok2.decode(t, true);
             let end = match cut(&text, &stops2) {
                 Some(at) => {

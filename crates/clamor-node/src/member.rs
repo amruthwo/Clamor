@@ -409,7 +409,7 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
                         continue;
                     }
                 }
-                write_msg(&mut wr, &Message::Heartbeat { cpu_load: cpu, ram_available_bytes: ram, power, running_tasks: 0, update_available, paused: now, note: settings_note.clone(), cache_bytes, gpu_failed: crate::stage::crashed_gpu(&engine.cache_dir), stage_ms: slots.iter().filter_map(|(e, s)| { let (i, st) = s.timing.as_ref()?; Some(StageTime { epoch: *e, stage_index: *i, ms: st.decode_ms()? }) }).collect() }).await?;
+                write_msg(&mut wr, &Message::Heartbeat { cpu_load: cpu, ram_available_bytes: ram, power, running_tasks: 0, update_available, paused: now, note: settings_note.clone(), cache_bytes, gpu_failed: crate::stage::crashed_gpu(&engine.cache_dir), stage_ms: slots.iter().filter_map(|(e, s)| { let (i, st) = s.timing.as_ref()?; Some(StageTime { epoch: *e, stage_index: *i, ms: st.decode_ms()?, sent_max: st.sent_max().map(|v| v.min(f32::MAX)) }) }).collect() }).await?;
             }
             Some(m) = ctl_rx.recv() => {
                 write_msg(&mut wr, &m).await?;

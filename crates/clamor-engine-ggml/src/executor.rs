@@ -17,6 +17,9 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+/// Start of the error a request fails with when the model's scores are not numbers.
+pub const NON_FINITE: &str = "the model's numbers broke down";
+
 /// Hidden states as a stage sends them to the next device: f16 (scaled past its range) or int8.
 /// Public so tests (and the differential checker, examples/diff_check.rs) use exactly the wire.
 pub fn encode_acts(h: &[f32], n_tokens: u32, wire: DType) -> Acts {
@@ -212,7 +215,7 @@ impl GgmlExecutor {
         }
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
-            let id = self.sample(request, &l[i * vocab..(i + 1) * vocab]);
+            let id = self.sample(request, &l[i * vocab..(i + 1) * vocab])?;
             let eos = self.eos.contains(&id);
             out.push((id, eos));
             if eos || drafts.get(i).is_some_and(|d| *d != id) {
@@ -222,13 +225,19 @@ impl GgmlExecutor {
         Ok(out)
     }
 
-    fn sample(&mut self, request: u64, logits: &[f32]) -> u32 {
+    fn sample(&mut self, request: u64, logits: &[f32]) -> Result<u32> {
+        // Scores that are not numbers (a value overflowed somewhere in the model or between
+        // devices) used to pick token 0 or the first NaN, often an invisible one, again and
+        // again until the context filled: a chat that looked frozen. Fail the request instead.
+        if let Some(bad) = logits.iter().find(|v| !v.is_finite()) {
+            bail!("{NON_FINITE}: the model's scores for the next word were {bad} (a number overflowed in the model or between devices)");
+        }
         let s = self.per_request.get(&request).copied().unwrap_or(self.sampling);
         let id = self.pick(request, logits, s);
         if s.penalised() {
             *self.written.entry(request).or_default().entry(id).or_default() += 1;
         }
-        id
+        Ok(id)
     }
 
     fn pick(&mut self, request: u64, logits: &[f32], s: Sampling) -> u32 {
@@ -317,7 +326,7 @@ impl StageExecutor for GgmlExecutor {
                 Ok(StageOutput::Acts(self.encode(&h, n)))
             }
             LlamaOutput::Logits(l) => {
-                let id = self.sample(request, &l);
+                let id = self.sample(request, &l)?;
                 Ok(StageOutput::Token { id, eos: self.eos.contains(&id) })
             }
         }

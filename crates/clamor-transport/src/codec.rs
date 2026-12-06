@@ -52,6 +52,22 @@ pub fn quantize_i8(x: &[f32]) -> (Vec<u8>, f32) {
     (q, scale)
 }
 
+/// The largest |value| in an activation frame's data (f16 or int8, times its scale), without
+/// converting the whole frame: f16's magnitude bits order like the values. Not-a-number counts
+/// as infinite.
+pub fn largest_value(dtype: crate::frame::DType, data: &[u8], scale: f32) -> f32 {
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    match dtype {
+        crate::frame::DType::F16 => {
+            let bits = data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]) & 0x7fff).max().unwrap_or(0);
+            let v = f16::from_bits(bits).to_f32();
+            if v.is_nan() { f32::INFINITY } else { v * scale }
+        }
+        crate::frame::DType::I8 => data.iter().map(|&b| (b as i8).unsigned_abs()).max().unwrap_or(0) as f32 * scale,
+        crate::frame::DType::None => 0.0,
+    }
+}
+
 pub fn dequantize_i8(b: &[u8], scale: f32) -> Vec<f32> {
     b.iter().map(|&v| (v as i8) as f32 * scale).collect()
 }
@@ -59,6 +75,17 @@ pub fn dequantize_i8(b: &[u8], scale: f32) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn largest_value_of_a_frame() {
+        let x = [1.5f32, -300.0, 2.0, 70000.0];
+        let (b, sc) = f32_to_f16_scaled(&x);
+        let m = largest_value(crate::frame::DType::F16, &b, sc);
+        assert!((m - 70000.0).abs() / 70000.0 < 1e-3, "{m}");
+        let (q, s) = quantize_i8(&x);
+        assert!((largest_value(crate::frame::DType::I8, &q, s) - 70000.0).abs() < 1.0);
+        assert_eq!(largest_value(crate::frame::DType::F16, &f32_to_f16(&[f32::NAN, 1.0]), 1.0), f32::INFINITY);
+    }
 
     fn sample() -> Vec<f32> {
         (0..512).map(|i| ((i as f32) * 0.37).sin() * 3.0).collect()

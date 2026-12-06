@@ -749,6 +749,7 @@ async fn handle_conn(stream: TcpStream, addr: SocketAddr, shared: Shared) -> Res
                 for t in stage_ms {
                     if let Some(s) = sw.pipeline_at(t.epoch).and_then(|p| p.stages.get_mut(t.stage_index as usize)).filter(|s| s.node == id) {
                         s.ms = Some(t.ms);
+                        s.sent_max = t.sent_max;
                     }
                 }
                 if let Some(e) = sw.nodes.get_mut(&id) {

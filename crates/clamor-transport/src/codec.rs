@@ -16,6 +16,34 @@ pub fn f16_to_f32(b: &[u8]) -> Vec<f32> {
     b.chunks_exact(2).map(|c| f16::from_le_bytes([c[0], c[1]]).to_f32()).collect()
 }
 
+/// Largest value sent unscaled in f16. f16 tops out at 65504, and some models' hidden states go
+/// past it (Gemma 3 4B in its middle layers): unscaled, those became infinity on the wire, then
+/// NaN, and the next device wrote <pad> (shown as nothing) until the context was full.
+const F16_SAFE: f32 = 32768.0;
+
+/// f16 with a frame scale: returns (bytes, scale) where value ~= f16 * scale. The scale is 1.0
+/// unless the frame holds values past f16's range; then a power of two, which keeps every value's
+/// f16 precision (only values below ~1e-4 times the scale lose some).
+pub fn f32_to_f16_scaled(x: &[f32]) -> (Vec<u8>, f32) {
+    let max = x.iter().filter(|v| v.is_finite()).fold(0.0f32, |m, v| m.max(v.abs()));
+    if max <= F16_SAFE {
+        return (f32_to_f16(x), 1.0);
+    }
+    let scale = (max / F16_SAFE).log2().ceil().exp2();
+    let y: Vec<f32> = x.iter().map(|v| v / scale).collect();
+    (f32_to_f16(&y), scale)
+}
+
+/// The inverse of `f32_to_f16_scaled`. Senders before 0.9.9 always sent 1.0 (anything not a
+/// positive finite number is taken as 1.0).
+pub fn f16_to_f32_scaled(b: &[u8], scale: f32) -> Vec<f32> {
+    let y = f16_to_f32(b);
+    if scale == 1.0 || !(scale.is_finite() && scale > 0.0) {
+        return y;
+    }
+    y.into_iter().map(|v| v * scale).collect()
+}
+
 /// Returns (int8 bytes, scale) where value ~= byte as i8 * scale.
 pub fn quantize_i8(x: &[f32]) -> (Vec<u8>, f32) {
     let max = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
@@ -43,6 +71,25 @@ mod tests {
         for (a, b) in x.iter().zip(&y) {
             assert!((a - b).abs() <= a.abs() * 1e-3 + 1e-4, "{a} vs {b}");
         }
+    }
+
+    /// Gemma 3's hidden states pass 65504 (f16's largest): they must arrive as numbers, not
+    /// infinity, with f16's usual precision.
+    #[test]
+    fn f16_frames_past_its_range_arrive_finite() {
+        let mut x = sample();
+        x.extend([65504.0, -70000.0, 123456.7, 1.5e6, 0.0, -2.25]);
+        assert!(f16_to_f32(&f32_to_f16(&x)).iter().any(|v| v.is_infinite()), "unscaled f16 overflows");
+        let (b, scale) = f32_to_f16_scaled(&x);
+        assert!(scale > 1.0 && scale.log2().fract() == 0.0, "a power of two: {scale}");
+        let y = f16_to_f32_scaled(&b, scale);
+        for (a, b) in x.iter().zip(&y) {
+            assert!(b.is_finite() && (a - b).abs() <= a.abs() * 1e-3 + 1e-4 * scale, "{a} vs {b}");
+        }
+        // In range: unchanged, scale 1 (what every sender before 0.9.9 sent).
+        let (b, scale) = f32_to_f16_scaled(&sample());
+        assert_eq!((b, scale), (f32_to_f16(&sample()), 1.0));
+        assert_eq!(f16_to_f32_scaled(&f32_to_f16(&[3.0]), 0.0), vec![3.0], "a missing scale reads as 1");
     }
 
     #[test]

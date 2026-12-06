@@ -150,6 +150,21 @@ mod tray_tests {
 
     /// In a Flatpak the icon file goes where the desktop can read it (KDE showed an empty slot
     /// when it was in the sandbox's private folder); outside one, the default is kept.
+    /// The Flatpak used to write an autostart entry with its sandbox path (never ran at login);
+    /// such entries are recognised (and replaced at start), and the portal is asked properly.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_flatpak_starts_at_login_through_the_portal() {
+        use super::flatpak_autostart::{is_broken_entry, portal_options};
+        let old = "[Desktop Entry]\nType=Application\nName=Clamor\nExec=/app/bin/clamor-desktop --background\n";
+        assert!(is_broken_entry(old));
+        assert!(!is_broken_entry("[Desktop Entry]\nExec=flatpak run --command=clamor-desktop io.github.amruthwo.Clamor --background\n"));
+        assert!(!is_broken_entry("[Desktop Entry]\nExec=/usr/bin/clamor-desktop --background\n"), "a .deb/.rpm install's entry works");
+        let on = portal_options(true);
+        assert!(on.contains("'autostart': <true>") && on.contains("<['clamor-desktop', '--background']>"), "{on}");
+        assert!(portal_options(false).contains("'autostart': <false>"));
+    }
+
     #[test]
     fn a_flatpak_tray_icon_goes_where_the_desktop_can_see_it() {
         let run = Path::new("/run/user/1000");
@@ -527,8 +542,76 @@ async fn update_install(app: AppHandle, shared: State<'_, Shared>) -> Result<Val
     })
 }
 
+/// In a Flatpak, starting at login goes through the desktop's Background portal: the app cannot
+/// write a working entry itself (it only knows its sandbox path, /app/bin/clamor-desktop, which
+/// does not exist outside; systemd skipped such entries, so Clamor never started at login).
+#[cfg(target_os = "linux")]
+mod flatpak_autostart {
+    use std::path::PathBuf;
+
+    pub fn active() -> bool {
+        std::env::var_os("FLATPAK_ID").is_some()
+    }
+
+    /// Remembers the choice (the portal's own entry is outside the sandbox).
+    fn marker() -> PathBuf {
+        super::app_dir().join("start-at-login")
+    }
+
+    pub fn enabled() -> bool {
+        marker().exists()
+    }
+
+    /// Ask the desktop to start Clamor at login (`on`), or not. It writes (or removes) its own
+    /// entry, `flatpak run --command=clamor-desktop <id> --background`.
+    pub fn set(on: bool) -> Result<(), String> {
+        let opts = portal_options(on);
+        let st = std::process::Command::new("gdbus")
+            .args(["call", "--session", "--dest", "org.freedesktop.portal.Desktop", "--object-path", "/org/freedesktop/portal/desktop", "--method", "org.freedesktop.portal.Background.RequestBackground", "", &opts])
+            .output()
+            .map_err(|e| format!("could not ask the desktop: {e}"))?;
+        if !st.status.success() {
+            return Err(format!("the desktop refused: {}", String::from_utf8_lossy(&st.stderr).trim()));
+        }
+        let m = marker();
+        if on {
+            let _ = std::fs::create_dir_all(m.parent().unwrap());
+            std::fs::write(&m, "1\n").map_err(|e| e.to_string())
+        } else {
+            let _ = std::fs::remove_file(&m);
+            Ok(())
+        }
+    }
+
+    /// RequestBackground's options, in GVariant text form for gdbus.
+    pub fn portal_options(on: bool) -> String {
+        format!("{{'reason': <'Start Clamor when you log in, so this device stays in your swarm'>, 'autostart': <{on}>, 'commandline': <['clamor-desktop', '--background']>, 'dbus-activatable': <false>}}")
+    }
+
+    /// Whether `entry` (an autostart .desktop file) is one an older Clamor Flatpak wrote: it
+    /// starts the sandbox path, which never runs at login.
+    pub fn is_broken_entry(entry: &str) -> bool {
+        entry.lines().any(|l| l.trim_start().starts_with("Exec=/app/bin/clamor-desktop"))
+    }
+
+    /// At start: replace a broken entry from an older version (visible when the Flatpak has
+    /// access to the home folder) with the portal's.
+    pub fn repair() {
+        let Some(home) = std::env::var_os("HOME") else { return };
+        let old = PathBuf::from(home).join(".config/autostart/Clamor.desktop");
+        if std::fs::read_to_string(&old).is_ok_and(|e| is_broken_entry(&e)) && set(true).is_ok() {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+}
+
 #[tauri::command]
 fn autostart_enabled(app: AppHandle) -> bool {
+    #[cfg(target_os = "linux")]
+    if flatpak_autostart::active() {
+        let _ = app;
+        return flatpak_autostart::enabled();
+    }
     #[cfg(desktop)]
     {
         use tauri_plugin_autostart::ManagerExt;
@@ -543,6 +626,11 @@ fn autostart_enabled(app: AppHandle) -> bool {
 
 #[tauri::command]
 fn set_autostart(app: AppHandle, on: bool) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if flatpak_autostart::active() {
+        let _ = app;
+        return flatpak_autostart::set(on);
+    }
     #[cfg(desktop)]
     {
         use tauri_plugin_autostart::ManagerExt;
@@ -665,6 +753,10 @@ pub fn run() {
 /// The tray (open, models folder, quit), and starting hidden when started at login.
 #[cfg(desktop)]
 fn desktop_setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "linux")]
+    if flatpak_autostart::active() {
+        std::thread::spawn(flatpak_autostart::repair);
+    }
     // Linux creates the window without one (tauri.linux.conf.json: KDE on Wayland ignores taking
     // it away afterwards); Windows takes it away here. CLAMOR_NATIVE_TITLEBAR brings it back.
     if let Some(w) = app.get_webview_window("main") {

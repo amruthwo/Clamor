@@ -156,14 +156,17 @@ impl GgmlExecutor {
                 let (q, s) = codec::quantize_i8(h);
                 (DType::I8, s, q)
             }
-            _ => (DType::F16, 1.0, codec::f32_to_f16(h)),
+            _ => {
+                let (b, s) = codec::f32_to_f16_scaled(h);
+                (DType::F16, s, b)
+            }
         };
         Acts { dtype, scale, n_tokens, data: Bytes::from(data) }
     }
 
     fn decode(&self, a: &Acts) -> Result<Vec<f32>> {
         let h = match a.dtype {
-            DType::F16 => codec::f16_to_f32(&a.data),
+            DType::F16 => codec::f16_to_f32_scaled(&a.data, a.scale),
             DType::I8 => codec::dequantize_i8(&a.data, a.scale),
             DType::None => bail!("activations without a dtype"),
         };

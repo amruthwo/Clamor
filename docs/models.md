@@ -124,6 +124,7 @@ the CPU instead.
 | Qwen3-VL | Qwen3-VL 2B-32B and 30B-A3B (text only for now: pictures come later) |
 | Hunyuan | Tencent Hunyuan 0.5B-7B Instruct, Hy-MT2 7B (translation) |
 | LFM2 | LiquidAI LFM2.5 350M, 1.2B, and the 8B-A1B and 24B-A2B mixtures of experts |
+| Qwen4 | Qwen4-35B-A3B (mixture of experts; one-file uploads such as lmstudio-community's) |
 
 `tools/check_models.py` checks a real file of each of these before every release (header,
 tokenizer and chat template, without downloading the weights). Models with other architectures or
@@ -139,6 +140,16 @@ reasoning included, between `<think>` and `</think>`.
 **Gemma 4's small models** (E2B, E4B) give every layer an extra embedding of each word, which
 travels with the model's working state from device to device (a little more network traffic),
 and their last layers reuse earlier layers' memory, so Clamor keeps those layers on one device.
+
+**Qwen4-35B-A3B** looks up each group of two and three words in a large table (several GB of the
+file). The table stays on the disk of the device that runs the start of the model (the
+coordinator, which must hold the whole file), and only the rows a word needs are read, so it does
+not take memory. A few things are not there yet:
+- the file must be one `.gguf` file (uploads split into `-00001-of-0000N` parts are not read yet);
+- private chats are not offered for it (the table would have to be on the asking device);
+- Qwen4 attends to a chosen part of a long conversation; Clamor attends to all of it, which is
+  the same up to 2048 words and may answer a little differently beyond that;
+- the extra "guess the next words" layer it ships with is not used.
 
 ## The catalog
 

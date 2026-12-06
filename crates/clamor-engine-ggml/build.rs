@@ -20,6 +20,11 @@ fn main() {
         .define("GGML_OPENMP", "OFF")
         .define("CMAKE_POSITION_INDEPENDENT_CODE", "ON")
         .profile("Release");
+    // Release means no C asserts. ggml leaves NDEBUG to CMake's release flags, which the cmake
+    // crate replaces with its own on MSVC (dropping /DNDEBUG): Windows builds ran ggml's debug
+    // asserts, and an infinity reaching RMS norm aborted the whole node ("Assertion failed:
+    // scale > 0.0f") instead of failing one request. (GGML_ASSERT checks stay on everywhere.)
+    cfg.cflag("-DNDEBUG").cxxflag("-DNDEBUG");
 
     // CPU instruction sets. With GGML_NATIVE off, ggml enables *no* SIMD extensions on x86 (no
     // AVX/AVX2/FMA), which is several times slower. CLAMOR_GGML_CPU picks a level:

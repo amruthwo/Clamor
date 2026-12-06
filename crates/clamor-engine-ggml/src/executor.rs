@@ -47,6 +47,11 @@ pub fn decode_acts(a: &Acts, width: u32) -> Result<Vec<f32>> {
     if h.len() != want {
         bail!("activation frame has {} values, expected {} ({} tokens x {} wide)", h.len(), want, a.n_tokens, width);
     }
+    // Values that are not numbers (an overflow on the device before): refuse them here, failing
+    // this request, rather than compute on them (garbage, or an abort inside ggml).
+    if let Some(bad) = h.iter().find(|v| !v.is_finite()) {
+        bail!("{NON_FINITE}: the previous device sent {bad} (a number overflowed there)");
+    }
     Ok(h)
 }
 

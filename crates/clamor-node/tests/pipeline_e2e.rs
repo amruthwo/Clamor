@@ -1682,6 +1682,16 @@ fn chats_and_apps_pick_their_model() {
     // when the list left it out.
     let (_, o) = http(portal, "GET", "/api/overview", None);
     assert!(o["models"].as_array().unwrap().iter().all(|m| m["need_bytes"].as_u64().is_some_and(|b| b > 0)), "{o}");
+    // The swarm map describes each running model (it showed only the first): which device runs
+    // which, and "if a leaves" answers for the model asked about.
+    let (_, map) = http(portal, "GET", "/api/swarm/map", None);
+    let on: Vec<(String, String)> = map["models"].as_array().unwrap().iter().map(|m| (m["name"].as_str().unwrap().to_string(), m["stages"].as_array().unwrap().iter().filter(|s| s["layers"][1].as_u64() > s["layers"][0].as_u64()).map(|s| s["node"].as_str().unwrap().to_string()).collect::<Vec<_>>().join(","))).collect();
+    assert!(on.contains(&("tiny.gguf".into(), "coord".into())) && on.contains(&("other.gguf".into(), "a".into())), "{map}");
+    assert_eq!(map["model"], map["models"][0], "older dashboards read `model`");
+    let (_, imp) = http(portal, "GET", "/api/nodes/a/impact?model=other.gguf", None);
+    assert_eq!((imp["model"]["name"].as_str(), imp["model"]["stage"]["layers"][1].as_u64()), (Some("other.gguf"), Some(4)), "{imp}");
+    let (_, imp) = http(portal, "GET", "/api/nodes/a/impact?model=tiny.gguf", None);
+    assert!(imp["model"]["name"] == "tiny.gguf" && imp["model"]["stage"].is_null(), "a is not part of tiny: {imp}");
     // Apps: both listed; "model" picks one (an unknown name: the first).
     let (_, m) = http(portal, "GET", "/v1/models", None);
     let mut ids: Vec<&str> = m["data"].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap()).collect();

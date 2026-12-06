@@ -612,7 +612,9 @@ async fn remove(State(shared): State<Shared>, Path(id): Path<String>, body: axum
 /// handovers, downloads), with progress.
 async fn swarm_map(State(shared): State<Shared>) -> Json<Value> {
     let mut sw = shared.lock().unwrap();
-    let model = sw.pipeline().map(|p| {
+    // Each running model (copies folded into it): how it is split or copied. The dashboard shows
+    // one at a time, with the models' names to switch between them.
+    let model_json = |sw: &crate::coordinator::Swarm, p: &pipeline::Pipeline| {
         json!({
             "name": p.model, "n_layer": p.n_layer, "ready": p.ready(), "failure": p.failure(),
             "stages": p.stages.iter().map(|s| json!({ "node": s.node, "layers": [s.layer_start, s.layer_end], "status": s.status, "need_bytes": s.need_bytes, "device": s.device })).collect::<Vec<_>>(),
@@ -635,7 +637,10 @@ async fn swarm_map(State(shared): State<Shared>) -> Json<Value> {
                 c.stages.iter().filter(|s| s.layer_end > s.layer_start).map(move |s| json!({ "node": s.node, "device": s.device, "busy": busy, "state": state, "need_bytes": s.need_bytes }))
             }).collect::<Vec<_>>(),
         })
-    });
+    };
+    let models: Vec<Value> = sw.models().into_iter().map(|p| model_json(&sw, p)).collect();
+    // `model`: the first (dashboards before 0.9.10 read only that).
+    let model = models.first().cloned();
     let devices: Vec<Value> = sw
         .nodes
         .iter()
@@ -671,19 +676,26 @@ async fn swarm_map(State(shared): State<Shared>) -> Json<Value> {
             t["secs_left"] = json!((total.saturating_sub(done) as f64 / r).round());
         }
     }
-    Json(json!({ "model": model, "devices": devices, "transfers": transfers }))
+    Json(json!({ "model": model, "models": models, "devices": devices, "transfers": transfers }))
 }
 
 /// What the swarm would lose without a device: the models only it holds, its part of the running
 /// model, and whether the planner could still place the model on the others (and how fast).
-async fn device_impact(State(shared): State<Shared>, Path(id): Path<String>) -> ApiResult {
+#[derive(Deserialize)]
+struct ImpactQuery {
+    /// Which running model to ask about (the swarm map's selected one); default the first.
+    model: Option<String>,
+}
+
+async fn device_impact(State(shared): State<Shared>, Path(id): Path<String>, Query(q): Query<ImpactQuery>) -> ApiResult {
     let sw = shared.lock().unwrap();
     let id = NodeId(id);
     let e = sw.nodes.get(&id).ok_or((StatusCode::NOT_FOUND, format!("unknown device {id}")))?;
     let only: Vec<Value> = crate::handover::only_copies(&sw, &id).into_iter().map(|m| json!({ "name": m.name, "size": m.size })).collect();
     let budget = crate::neighbour::ram_budget(&e.report.policy, e.report.info.ram_available_bytes, e.report.info.ram_total_bytes);
     let mut model = Value::Null;
-    if let Some(p) = sw.pipeline() {
+    let running = sw.models();
+    if let Some(p) = q.model.as_deref().and_then(|n| running.iter().find(|p| p.model == n)).or(running.first()).copied() {
         let stage = p.stages.iter().find(|s| s.node == id).map(|s| json!({ "layers": [s.layer_start, s.layer_end], "of": p.n_layer, "need_bytes": s.need_bytes }));
         let reports = |skip: Option<&NodeId>| -> Vec<NodeReport> {
             sw.nodes.iter().filter(|(n, x)| Some(*n) != skip && (x.tx.is_some() || **n == sw.coordinator) && x.paused.is_none()).map(|(_, x)| x.planning_report()).collect()

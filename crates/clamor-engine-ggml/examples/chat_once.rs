@@ -23,7 +23,7 @@ fn main() {
     // The ends of a turn, as the engine stops (GgmlExecutor: also by name, as files often leave
     // them out, such as Gemma's <end_of_turn>).
     let mut eos: Vec<u32> = [tok.eos, tok.eot].into_iter().flatten().collect();
-    for name in ["<|eom_id|>", "<|eot_id|>", "<|im_end|>", "<end_of_turn>", "<|endoftext|>", "<|end_of_text|>", "<|return|>"] {
+    for name in ["<|eom_id|>", "<|eot_id|>", "<|im_end|>", "<end_of_turn>", "<|endoftext|>", "<|end_of_text|>", "<|return|>", "<turn|>"] {
         eos.extend(tok.token_id(name));
     }
     let mut out = Vec::new();
@@ -44,6 +44,6 @@ fn main() {
         input = vec![next];
     }
     let secs = t1.elapsed().as_secs_f64();
-    println!("{}", tok.decode(&out, true).trim());
+    println!("{}", tok.decode_reply(&out).trim());
     eprintln!("({} prompt words, {} written in {secs:.1} s, loaded in {:.1} s)", prompt.len(), out.len(), loaded.as_secs_f64());
 }

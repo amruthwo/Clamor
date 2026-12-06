@@ -15,6 +15,9 @@ from jinja2.ext import Extension
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 repo, convs_path, out_path = sys.argv[1:4]
+# "owner/name/folder": the files are in a folder (Qwen4 keeps its Jinja template in tokenizer-compat/).
+repo, _, sub = repo.partition("/")[0] + "/" + repo.split("/")[1], None, "/".join(repo.split("/")[2:]) or None
+hf_hub_download = (lambda f, sub=sub: lambda r, n: f(r, n, subfolder=sub))(hf_hub_download)
 cfg = json.load(open(hf_hub_download(repo, "tokenizer_config.json"), encoding="utf-8"))
 # Newer repos (Qwen3.6) keep the template in its own file, which transformers reads when the
 # config has none.

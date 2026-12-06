@@ -168,6 +168,21 @@ fn stop_node(shared: &Shared) {
     }
 }
 
+/// Android: the running app's node, for "Quit" in the notification (see android_stop_node).
+#[cfg(target_os = "android")]
+static ANDROID_NODE: OnceLock<Shared> = OnceLock::new();
+
+/// Android: "Quit" in Clamor's notification (ClamorService.nativeStopNode). Stops clamor-node the
+/// way the desktop tray's Quit does (a member leaves gracefully, up to 15 s); the service then
+/// closes the app. Called on a worker thread, never the main one.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_io_github_amruthwo_Clamor_ClamorService_nativeStopNode(_env: *mut std::ffi::c_void, _this: *mut std::ffi::c_void) {
+    if let Some(shared) = ANDROID_NODE.get() {
+        stop_node(shared);
+    }
+}
+
 /// Whether the node is still running; records why it stopped if it did.
 fn check_alive(n: &mut Node) -> bool {
     let Some(r) = n.runner.as_mut() else { return false };
@@ -589,6 +604,8 @@ fn window_frame() -> &'static str {
 pub fn run() {
     let shared: Shared = Default::default();
     let for_exit = shared.clone();
+    #[cfg(target_os = "android")]
+    let _ = ANDROID_NODE.set(shared.clone());
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
     let builder = builder

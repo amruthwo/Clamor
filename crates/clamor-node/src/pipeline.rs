@@ -52,6 +52,11 @@ pub struct Pipeline {
     pub epoch: u32,
     pub n_ctx: u32,
     pub n_layer: u32,
+    /// The first layer that must run on the same device as the last (Gemma 4's shared caches);
+    /// `n_layer` when any split works.
+    pub tail_block: u32,
+    /// The first stage reads a word table from the model file (Qwen4): it must run where the file is.
+    pub table_on_disk: bool,
     pub act_dtype: ActDType,
     pub stages: Vec<PipeStage>,
     /// What to blame: the first *cause* (a device left, a stage failed to load), else the first
@@ -259,7 +264,7 @@ pub struct PipelineRequest {
 
 /// Whether a model can go back to an earlier position (a KV cache can; a recurrent state cannot).
 pub fn can_rewind(hp: &LlamaHparams) -> bool {
-    hp.ssm.is_none()
+    !hp.has_recurrent_state()
 }
 
 /// A draft model for `target` (speculative decoding): a model file in `dir` with exactly its
@@ -345,7 +350,7 @@ pub fn stage_memory(sizes: &HashMap<String, u64>, hp: &LlamaHparams, layers: std
     let n_layers = (layers.end - layers.start) as u64;
     // K and V per attention layer per position, at the cache's 16 bits (stage.rs: KvType::F16),
     // plus the fixed-size state of any recurrent (delta net) layers.
-    let kv_per_request = 2 * hp.attention_layers(layers.clone()) as u64 * hp.kv_dim() as u64 * n_ctx as u64 * clamor_engine_ggml::KvType::F16.bytes() + hp.recurrent_bytes(layers.clone());
+    let kv_per_request = hp.kv_bytes_per_pos(layers.clone(), clamor_engine_ggml::KvType::F16.bytes()) * n_ctx as u64 + hp.recurrent_bytes(layers.clone());
     // Attention scores and softmax for one prefill chunk against the full context.
     let chunk = clamor_engine_ggml::DEFAULT_PREFILL_CHUNK.min(n_ctx) as u64;
     let scratch = if n_layers > 0 { 2 * chunk * n_ctx as u64 * hp.n_head as u64 * 4 } else { 0 };
@@ -393,12 +398,14 @@ fn model_spec(name: &str, file_size: u64, hp: &LlamaHparams) -> plan::ModelSpec 
         params_b: bytes as f64 / 1e9,
         bits_per_weight: 8.0,
         n_layers: hp.n_layer,
-        hidden_dim: hp.n_embd,
+        // What travels between stages (Gemma 4 E2B/E4B add every layer's per-layer embedding).
+        hidden_dim: hp.hidden_width(),
         // KV width per attention layer (heads may be wider than n_embd / n_head), counting only
         // the layers that have a KV cache. The factor 2 is margin (the planner assumes f16; the
         // engine's cache was once f32).
-        kv_ratio: 2.0 * hp.kv_dim() as f64 / hp.n_embd as f64 * hp.attention_layers(0..hp.n_layer) as f64 / hp.n_layer.max(1) as f64,
+        kv_ratio: 2.0 * hp.kv_bytes_per_pos(0..hp.n_layer, 2) as f64 / (4.0 * hp.n_layer.max(1) as f64 * hp.hidden_width() as f64),
         active: active_share(hp),
+        tail_layers: hp.n_layer - hp.tail_block_start(),
     }
 }
 
@@ -410,8 +417,9 @@ pub fn active_share(hp: &LlamaHparams) -> f64 {
     let attention = e * (hp.head_dim * hp.n_head) as f64 * 2.0 + e * hp.kv_dim() as f64 * 2.0;
     let experts = 3.0 * e * m.ff as f64 * m.experts as f64;
     let embeddings = 2.0 * hp.n_vocab as f64 * e;
-    // The shared expert (Qwen3.5 MoE) runs for every token.
-    let shared = 3.0 * e * m.shared_ff as f64;
+    // The shared expert (Qwen3.5 MoE), or Gemma 4's dense block beside the experts, runs for
+    // every token.
+    let shared = 3.0 * e * if hp.arch == "gemma4" { hp.n_ff } else { m.shared_ff } as f64;
     let total = layers * (attention + experts + shared + e * m.experts as f64) + embeddings;
     let skipped = layers * 3.0 * e * m.ff as f64 * (m.experts - m.used) as f64;
     ((total - skipped) / total).clamp(0.01, 1.0)
@@ -540,6 +548,16 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
         };
         Some(table.into_iter().collect())
     };
+    // Qwen4's n-gram table stays on disk (the first stage reads a few rows per word from the
+    // model file), so it takes no device's memory, and the coordinator must have the file.
+    let off_disk = if hp.per_layer.ngram.is_some() {
+        if !holders.contains(&coordinator) {
+            bail!("{} reads its word table from the model file on the coordinator: download the model to the coordinator first", req.model);
+        }
+        sizes.as_ref().and_then(|s| s.get("per_layer_token_embd.weight").copied()).unwrap_or(0)
+    } else {
+        0
+    };
 
     // The planner's view of the devices (when it chooses the layout). If a stage it planned turns
     // out not to fit when sized exactly, that device is planned with less and the planner tries
@@ -577,7 +595,7 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
                     }
                     planner_nodes = Some(nodes);
                 }
-                let p = plan::plan_model_with(&model_spec(&req.model, info.size, &hp), n_ctx, planner_nodes.as_ref().unwrap(), plan::Topology::Ring);
+                let p = plan::plan_model_with(&model_spec(&req.model, info.size.saturating_sub(off_disk), &hp), n_ctx, planner_nodes.as_ref().unwrap(), plan::Topology::Ring);
                 if !p.feasible {
                     bail!("the planner found no layout that fits: {}", p.notes.join("; "));
                 }
@@ -759,6 +777,8 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
             epoch,
             n_ctx,
             n_layer: hp.n_layer,
+            tail_block: hp.tail_block_start(),
+            table_on_disk: hp.per_layer.ngram.is_some(),
             act_dtype,
             first_failure: None,
             failure_is_cause: false,
@@ -771,7 +791,7 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
             local_exec: None,
             rings: Vec::new(),
             model_id: Some(info.id.clone()),
-            spec: Some(model_spec(&req.model, info.size, &hp)),
+            spec: Some(model_spec(&req.model, info.size.saturating_sub(off_disk), &hp)),
             request_settings,
             group,
             speed_hint,
@@ -984,7 +1004,7 @@ mod tests {
     }
 
     fn hp() -> LlamaHparams {
-        LlamaHparams { n_layer: 4, n_embd: 64, n_head: 4, n_head_kv: 2, n_ff: 128, n_vocab: 128, n_ctx_train: 64, n_rot: 16, rms_eps: 1e-5, rope_freq_base: 1e4, arch: "llama".into(), rope_neox: false, head_dim: 16, ssm: None, moe: None, scales: clamor_engine_ggml::Scales::default() }
+        LlamaHparams { n_layer: 4, n_embd: 64, n_head: 4, n_head_kv: 2, n_ff: 128, n_vocab: 128, n_ctx_train: 64, n_rot: 16, rms_eps: 1e-5, rope_freq_base: 1e4, arch: "llama".into(), rope_neox: false, head_dim: 16, ssm: None, moe: None, scales: clamor_engine_ggml::Scales::default(), per_layer: Default::default() }
     }
 
     fn sizes() -> HashMap<String, u64> {
@@ -1124,7 +1144,7 @@ mod tests {
     #[test]
     fn failure_blames_the_cause_not_the_knock_on_effects() {
         let st = |n: &str| PipeStage { node: id(n), layer_start: 0, layer_end: 0, addr: String::new(), status: StageStatus::Loading, need_bytes: 0, device: None, ms: None };
-        let mut p = Pipeline { model: "m".into(), epoch: 2, n_ctx: 8, n_layer: 4, act_dtype: ActDType::F16, stages: vec![st("c"), st("a"), st("b")], first_failure: None, failure_is_cause: false, tokenizer: None, local_stats: None, tokenizer_note: None, head: None, local: None, local_exec: None, rings: Vec::new(), model_id: None, spec: None, request_settings: false, group: 2, speed_hint: 0.0, stages_stopped: false, local_path: None, request: None, blamed: None, note: None, retried: false, draft_model: None, drafting: false };
+        let mut p = Pipeline { model: "m".into(), epoch: 2, n_ctx: 8, n_layer: 4, tail_block: 4, table_on_disk: false, act_dtype: ActDType::F16, stages: vec![st("c"), st("a"), st("b")], first_failure: None, failure_is_cause: false, tokenizer: None, local_stats: None, tokenizer_note: None, head: None, local: None, local_exec: None, rings: Vec::new(), model_id: None, spec: None, request_settings: false, group: 2, speed_hint: 0.0, stages_stopped: false, local_path: None, request: None, blamed: None, note: None, retried: false, draft_model: None, drafting: false };
         p.mark_failed(2, 0, None, "ring broken: tail link closed".into(), false);
         p.mark_failed(2, 1, Some(&id("a")), "upstream link closed".into(), false);
         assert_eq!(p.failure().as_deref(), Some("stage 0 (c): ring broken: tail link closed"), "only knock-on effects so far: the first");
@@ -1221,12 +1241,17 @@ pub fn open_private(shared: &Shared, engine: &crate::stage::EngineConfig, asker:
     if !p.ready() || p.failure().is_some() {
         bail!("the model is not ready");
     }
+    if p.table_on_disk {
+        bail!("private chats do not work with {} yet: its word table (11 GB or more) would have to be on your device", p.model);
+    }
     let (n_layer, epoch, n_ctx, act_dtype, model) = (p.n_layer, p.epoch, p.n_ctx, p.act_dtype, p.model.clone());
     let k = private_layers(n_layer);
-    if n_layer < 2 * k + 1 {
+    // The asker's end also keeps any layers that must stay with the last one (Gemma 4).
+    let tail_start = (n_layer - k).min(p.tail_block);
+    if tail_start < k + 1 {
         bail!("this model is too small to split for a private chat");
     }
-    let middle = k..n_layer - k;
+    let middle = k..tail_start;
     // The pipeline's stages that hold part of the middle, in order, with the part they run.
     let parts: Vec<(NodeId, std::ops::Range<u32>, String)> = p
         .stages
@@ -1327,14 +1352,14 @@ pub fn open_private(shared: &Shared, engine: &crate::stage::EngineConfig, asker:
         sampling: SamplingParams::default(),
         stage_count,
         head_layers: [0, k],
-        tail_layers: [n_layer - k, n_layer],
+        tail_layers: [tail_start, n_layer],
         head_port: ring_port(data_port, ring, 0),
         tail_port: ring_port(data_port, ring, stage_count - 1),
         head_downstream: addr_of(1),
         head_downstream_tls: fp_of(&parts[0].0)?,
         tail_upstream_tls: fp_of(last_mid)?,
     });
-    println!("private ring {ring} for {asker}: its device runs layers 0..{k} and {}..{n_layer}; {} device(s) run the middle", n_layer - k, parts.len());
+    println!("private ring {ring} for {asker}: its device runs layers 0..{k} and {tail_start}..{n_layer}; {} device(s) run the middle", parts.len());
     if let Some(p) = sw.pipeline_mut() {
         p.rings.push(PrivateRing { ring, asker: asker.clone(), members, local: local_part });
     }

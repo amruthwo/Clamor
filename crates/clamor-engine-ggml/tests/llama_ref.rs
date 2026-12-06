@@ -432,7 +432,7 @@ fn architecture_variants_match_reference() {
     let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
     let toks = TOKENS.map(|t| t.to_string()).join(",");
     // qwen3: per-head q/k norm, and a head size (24) that is not embedding / heads (64 / 4).
-    for (label, extra) in [("qwen2", vec!["--arch", "qwen2"]), ("llama3 rope_freqs", vec!["--rope-freqs"]), ("qwen2 + rope_freqs", vec!["--arch", "qwen2", "--rope-freqs"]), ("qwen3", vec!["--arch", "qwen3"]), ("qwen3moe", vec!["--arch", "qwen3moe"]), ("smollm3", vec!["--arch", "smollm3"]), ("granite", vec!["--arch", "granite"]), ("phi3", vec!["--arch", "phi3", "--tied"]), ("gpt-oss", vec!["--arch", "gpt-oss"])] {
+    for (label, extra) in [("qwen2", vec!["--arch", "qwen2"]), ("llama3 rope_freqs", vec!["--rope-freqs"]), ("qwen2 + rope_freqs", vec!["--arch", "qwen2", "--rope-freqs"]), ("qwen3", vec!["--arch", "qwen3"]), ("qwen3moe", vec!["--arch", "qwen3moe"]), ("smollm3", vec!["--arch", "smollm3"]), ("granite", vec!["--arch", "granite"]), ("phi3", vec!["--arch", "phi3", "--tied"]), ("gpt-oss", vec!["--arch", "gpt-oss"]), ("hunyuan-dense", vec!["--arch", "hunyuan-dense"]), ("lfm2", vec!["--arch", "lfm2"]), ("lfm2moe", vec!["--arch", "lfm2moe"])] {
         let dir = std::env::temp_dir().join(format!("clamor-arch-{}-{}", std::process::id(), label.replace([' ', '+'], "_")));
         std::fs::create_dir_all(&dir).unwrap();
         let model = dir.join("m.gguf").display().to_string();
@@ -447,7 +447,7 @@ fn architecture_variants_match_reference() {
         let o = || StageOptions { device: cpu(), n_ctx: 32, ..Default::default() };
 
         let mut full = LlamaStage::load(&model, 0..N_LAYER, o()).unwrap();
-        assert_eq!(full.hparams().rope_neox, label.starts_with("qwen") || label == "phi3" || label == "gpt-oss" || label == "gemma3", "{label}");
+        assert_eq!(full.hparams().rope_neox, label.starts_with("qwen") || label == "phi3" || label == "gpt-oss" || label == "gemma3" || label == "hunyuan-dense" || label.starts_with("lfm2"), "{label}");
         if label == "smollm3" {
             assert!(full.hparams().skips_rope(3) && !full.hparams().skips_rope(2));
         }
@@ -619,11 +619,16 @@ fn qwen35_check(arch: &str, separate: bool) {
 /// does not divide by 24). Its tensors must still be listed; only the KV heads must divide evenly.
 #[test]
 fn stated_head_sizes_need_not_divide_the_width() {
-    let hp = LlamaHparams { n_layer: 4, n_embd: 5120, n_head: 24, n_head_kv: 4, n_ff: 17408, n_vocab: 1000, n_ctx_train: 4096, n_rot: 64, rms_eps: 1e-6, rope_freq_base: 1e7, arch: "qwen3".into(), head_dim: 256, rope_neox: true, ssm: None, moe: None, scales: Scales::default() };
+    let hp = LlamaHparams { n_layer: 4, n_embd: 5120, n_head: 24, n_head_kv: 4, n_ff: 17408, n_vocab: 1000, n_ctx_train: 4096, n_rot: 64, rms_eps: 1e-6, rope_freq_base: 1e7, arch: "qwen3".into(), head_dim: 256, rope_neox: true, ssm: None, moe: None, scales: Scales::default(), per_layer: Default::default() };
     assert!(stage_tensors_with(|_| true, &hp, 0..4, true).is_ok());
     let uneven = LlamaHparams { n_head_kv: 5, ..hp };
     assert!(stage_tensors_with(|_| true, &uneven, 0..4, true).is_err(), "24 heads cannot share 5 KV heads");
 }
+
+/// Gemma's tolerance. ggml's CPU GELU reads a half-precision table: a value a hair from a rounding
+/// boundary can land one table step off when sums are added in another order (x86 vs ARM, chunked
+/// vs whole prompt), which moves these tiny models' outputs past 1e-4 (seen on x86 CI). Real mistakes are ~1e-1.
+const GELU_TOL: f32 = 1e-3;
 
 /// Gemma 3: embeddings scaled by sqrt(width), norms after attention and after the feed-forward
 /// block, GELU, five of every six layers sliding (with their own RoPE base, unscaled; the others
@@ -653,21 +658,197 @@ fn gemma3_matches_reference() {
         let w = &ref_hidden[l * per..(l + 1) * per];
         let scale = w.iter().fold(1f32, |m, v| m.max(v.abs()));
         let err = max_err(h, w) / scale;
-        // ggml's CPU GELU reads a half-precision table: a value a hair from a rounding boundary
-        // can land on the other side when the matrix sums are added in another order (x86 vs
-        // ARM), one table step off. 1e-4 relative still catches any real mistake (those are ~1e-1).
-        assert!(err < 1e-4, "layer {l} relative err {err}");
+        // See GELU_TOL.
+        assert!(err < GELU_TOL, "layer {l} relative err {err}");
     }
     let rel = |got: &[f32], want: &[f32]| max_err(got, want) / want.iter().fold(1f32, |m, v| m.max(v.abs()));
-    assert!(rel(&logits(out), &want) < 1e-4, "logits (soft-capped, up to 30)");
+    { let e = rel(&logits(out), &want); assert!(e < GELU_TOL, "logits (soft-capped, up to 30): relative err {e}"); }
     let mut a = LlamaStage::load(&model, 0..5, o()).unwrap();
     let mut b = LlamaStage::load(&model, 5..8, o()).unwrap();
     let h = hidden(a.forward(1, 0, LlamaInput::Tokens(&TOKENS)).unwrap());
-    assert!(rel(&logits(b.forward(1, 0, LlamaInput::Hidden(&h)).unwrap()), &want) < 1e-4, "split 0..5 | 5..8");
+    { let e = rel(&logits(b.forward(1, 0, LlamaInput::Hidden(&h)).unwrap()), &want); assert!(e < GELU_TOL, "split 0..5 | 5..8: relative err {e}"); }
     let mut s = LlamaStage::load(&model, 0..8, o()).unwrap();
     for p in 0..TOKENS.len() {
         let got = logits(s.forward(9, p as u32, LlamaInput::Tokens(&TOKENS[p..p + 1])).unwrap());
-        assert!(rel(&got, rows(&want, V, p..p + 1)) < 1e-4, "decode pos {p}");
+        { let e = rel(&got, rows(&want, V, p..p + 1)); assert!(e < GELU_TOL, "decode pos {p}: relative err {e}"); }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Gemma 4, shaped like E2B/E4B: layers of two kinds (sliding with small heads, full with large
+/// ones and frequency factors), v normed without a weight, unscaled scores, a per-layer embedding
+/// computed by the head and passed along with the hidden state, and the last two layers reading
+/// earlier layers' caches (so those must share a stage with them).
+#[test]
+fn gemma4_matches_reference() {
+    gemma4_check(false);
+}
+
+/// Gemma 4, shaped like the 26B-A4B: experts beside the dense block (fused gate/up, scaled
+/// router input, per-expert output scales), KV heads per layer, full layers without v.
+#[test]
+fn gemma4_moe_matches_reference() {
+    gemma4_check(true);
+}
+
+fn gemma4_check(moe: bool) {
+    if fixture().is_none() {
+        return;
+    }
+    let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+    let dir = std::env::temp_dir().join(format!("clamor-gemma4-{}-{moe}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = dir.join("m.gguf").display().to_string();
+    let py = |args: &[String]| assert!(std::process::Command::new("python3").args(args).status().unwrap().success());
+    let mut gen = vec![format!("{tools}/gen_tiny_llama.py"), model.clone(), "--layers".into(), "6".into(), "--arch".into(), "gemma4".into()];
+    if moe {
+        gen.push("--moe".into());
+    }
+    py(&gen);
+    py(&[format!("{tools}/ref_forward.py"), model.clone(), dir.join("r.npz").display().to_string(), "--tokens".into(), TOKENS.map(|t| t.to_string()).join(","), "--raw".into(), dir.display().to_string()]);
+    let ref_hidden = read_f32(dir.join("hidden.f32"));
+    let want = read_f32(dir.join("logits.f32"));
+    let per = TOKENS.len() * E;
+    let o = || StageOptions { device: cpu(), n_ctx: 32, ..Default::default() };
+    let rel = |got: &[f32], want: &[f32]| max_err(got, want) / want.iter().fold(1f32, |m, v| m.max(v.abs()));
+
+    let mut full = LlamaStage::load(&model, 0..6, o()).unwrap();
+    full.warm_up().unwrap();
+    let hp = full.hparams().clone();
+    assert!(hp.sliding(0) && hp.sliding(1) && !hp.sliding(2) && !hp.sliding(5));
+    assert_eq!((hp.layer_head_dim(0), hp.layer_head_dim(2), hp.layer_n_rot(0), hp.layer_n_rot(2)), (16, 32, 16, 32));
+    if moe {
+        assert_eq!((hp.layer_kv_heads(0), hp.layer_kv_heads(2), hp.tail_block_start(), hp.hidden_width()), (2, 1, 6, 64));
+    } else {
+        assert_eq!((hp.kv_source(3), hp.kv_source(4), hp.kv_source(5), hp.tail_block_start()), (3, 3, 2, 2));
+        assert_eq!(hp.hidden_width(), 64 + 8 * 6, "the per-layer embeddings travel with the hidden state");
+    }
+    let (out, traced) = full.forward_traced(1, 0, LlamaInput::Tokens(&TOKENS)).unwrap();
+    assert_eq!(traced.len(), 6);
+    for (l, h) in traced.iter().enumerate() {
+        // See GELU_TOL.
+        let err = rel(h, &ref_hidden[l * per..(l + 1) * per]);
+        assert!(err < GELU_TOL, "layer {l} relative err {err}");
+    }
+    { let e = rel(&logits(out), &want); assert!(e < GELU_TOL, "logits: relative err {e}"); }
+
+    // Splits (with the per-layer embeddings passed along), including an embedding-only head as
+    // the coordinator runs it.
+    let cuts: Vec<Vec<u32>> = if moe { vec![vec![0, 3, 6], vec![0, 1, 4, 6]] } else { vec![vec![0, 2, 6], vec![0, 1, 2, 6]] };
+    for c in cuts {
+        let mut x: Option<Vec<f32>> = None;
+        let mut out = None;
+        for w in c.windows(2) {
+            let mut s = LlamaStage::load(&model, w[0]..w[1], o()).unwrap();
+            match match &x {
+                None => s.forward(1, 0, LlamaInput::Tokens(&TOKENS)).unwrap(),
+                Some(h) => s.forward(1, 0, LlamaInput::Hidden(h)).unwrap(),
+            } {
+                LlamaOutput::Hidden(h) => x = Some(h),
+                LlamaOutput::Logits(l) => out = Some(l),
+            }
+        }
+        { let e = rel(&out.unwrap(), &want); assert!(e < GELU_TOL, "split {c:?}: relative err {e}"); }
+    }
+    let mut head = LlamaStage::load(&model, 0..0, StageOptions { embed: Some(true), ..o() }).unwrap();
+    let h = hidden(head.forward(1, 0, LlamaInput::Tokens(&TOKENS)).unwrap());
+    assert_eq!(h.len(), TOKENS.len() * hp.hidden_width() as usize);
+    let mut rest = LlamaStage::load(&model, 0..6, StageOptions { embed: Some(false), ..o() }).unwrap();
+    { let e = rel(&logits(rest.forward(1, 0, LlamaInput::Hidden(&h)).unwrap()), &want); assert!(e < GELU_TOL, "embedding-only head: relative err {e}"); }
+    if !moe {
+        // Layers 4 and 5 read layers 3 and 2's caches: a stage without those is refused.
+        let err = LlamaStage::load(&model, 3..6, o()).err().expect("layer 5 needs layer 2").to_string();
+        assert!(err.contains("must stay on one device"), "{err}");
+    }
+
+    // Word by word, and a prompt fed two words at a time.
+    let mut s = LlamaStage::load(&model, 0..6, o()).unwrap();
+    for p in 0..TOKENS.len() {
+        let got = logits(s.forward(9, p as u32, LlamaInput::Tokens(&TOKENS[p..p + 1])).unwrap());
+        { let e = rel(&got, rows(&want, V, p..p + 1)); assert!(e < GELU_TOL, "decode pos {p}: relative err {e}"); }
+    }
+    let mut c = LlamaStage::load(&model, 0..6, StageOptions { prefill_chunk: 2, ..o() }).unwrap();
+    { let e = rel(&logits(c.forward(1, 0, LlamaInput::Tokens(&TOKENS)).unwrap()), &want); assert!(e < GELU_TOL, "chunked prefill: relative err {e}"); }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Qwen4 (qwen4exp): four parallel residual streams mixed before every block (no layer norms),
+/// Qwen3.5's delta nets (with a sigmoid output gate) and gated attention, experts + a shared
+/// expert, and an n-gram hash embedding at layer 1 whose table rows the head reads from the file
+/// and passes on with the hidden state. The prompt has an end-of-text word (2), which cuts the
+/// n-grams. Checked: every layer, splits (one right before the n-gram layer), an embedding-only
+/// head, word by word, chunks, and the table stored as Q8_0.
+#[test]
+fn qwen4_matches_reference() {
+    for q8 in [false, true] {
+        qwen4_check(q8);
+    }
+}
+
+fn qwen4_check(q8: bool) {
+    if fixture().is_none() {
+        return;
+    }
+    const TOKS: [u32; 11] = [1, 5, 9, 23, 2, 42, 7, 9, 23, 11, 3];
+    let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+    let dir = std::env::temp_dir().join(format!("clamor-qwen4-{}-{q8}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = dir.join("m.gguf").display().to_string();
+    let py = |args: &[String]| assert!(std::process::Command::new("python3").args(args).status().unwrap().success());
+    let mut gen = vec![format!("{tools}/gen_tiny_llama.py"), model.clone(), "--layers".into(), "4".into(), "--arch".into(), "qwen4exp".into()];
+    if q8 {
+        gen.push("--q8".into());
+    }
+    py(&gen);
+    py(&[format!("{tools}/ref_forward.py"), model.clone(), dir.join("r.npz").display().to_string(), "--tokens".into(), TOKS.map(|t| t.to_string()).join(","), "--raw".into(), dir.display().to_string()]);
+    let ref_hidden = read_f32(dir.join("hidden.f32"));
+    let want = read_f32(dir.join("logits.f32"));
+    let o = || StageOptions { device: cpu(), n_ctx: 32, ..Default::default() };
+    let rel = |got: &[f32], want: &[f32]| max_err(got, want) / want.iter().fold(1f32, |m, v| m.max(v.abs()));
+
+    let mut full = LlamaStage::load(&model, 0..4, o()).unwrap();
+    let hp = full.hparams().clone();
+    assert_eq!((hp.stream_width(), hp.hidden_width()), (256, 256 + 4 * 32), "4 streams of 64, then the n-gram rows");
+    assert!(hp.is_recurrent(0) && !hp.is_recurrent(3) && !full.can_rewind());
+    let per = TOKS.len() * hp.stream_width() as usize;
+    let (out, traced) = full.forward_traced(1, 0, LlamaInput::Tokens(&TOKS)).unwrap();
+    for (l, h) in traced.iter().enumerate() {
+        let err = rel(h, &ref_hidden[l * per..(l + 1) * per]);
+        assert!(err < 1e-4, "q8 {q8}: layer {l} relative err {err}");
+    }
+    let v = hp.n_vocab as usize;
+    assert!(rel(&logits(out), &want) < 1e-4, "q8 {q8}: logits");
+
+    for c in [vec![0u32, 1, 4], vec![0, 2, 4], vec![0, 1, 3, 4]] {
+        let mut x: Option<Vec<f32>> = None;
+        let mut out = None;
+        for w in c.windows(2) {
+            let mut s = LlamaStage::load(&model, w[0]..w[1], o()).unwrap();
+            match match &x {
+                None => s.forward(1, 0, LlamaInput::Tokens(&TOKS)).unwrap(),
+                Some(h) => s.forward(1, 0, LlamaInput::Hidden(h)).unwrap(),
+            } {
+                LlamaOutput::Hidden(h) => x = Some(h),
+                LlamaOutput::Logits(l) => out = Some(l),
+            }
+        }
+        assert!(rel(&out.unwrap(), &want) < 1e-4, "q8 {q8}: split {c:?}");
+    }
+    let mut head = LlamaStage::load(&model, 0..0, StageOptions { embed: Some(true), ..o() }).unwrap();
+    let h = hidden(head.forward(1, 0, LlamaInput::Tokens(&TOKS)).unwrap());
+    assert_eq!(h.len(), TOKS.len() * hp.hidden_width() as usize);
+    let mut rest = LlamaStage::load(&model, 0..4, StageOptions { embed: Some(false), ..o() }).unwrap();
+    assert!(rel(&logits(rest.forward(1, 0, LlamaInput::Hidden(&h)).unwrap()), &want) < 1e-4, "q8 {q8}: embedding-only head");
+
+    // Word by word (the n-grams and the convolution carry over), and in chunks of 2 and 3.
+    let mut s = LlamaStage::load(&model, 0..4, o()).unwrap();
+    for p in 0..TOKS.len() {
+        let got = logits(s.forward(9, p as u32, LlamaInput::Tokens(&TOKS[p..p + 1])).unwrap());
+        assert!(rel(&got, rows(&want, v, p..p + 1)) < 1e-4, "q8 {q8}: decode pos {p}");
+    }
+    for chunk in [2, 3] {
+        let mut c = LlamaStage::load(&model, 0..4, StageOptions { prefill_chunk: chunk, ..o() }).unwrap();
+        assert!(rel(&logits(c.forward(1, 0, LlamaInput::Tokens(&TOKS)).unwrap()), &want) < 1e-4, "q8 {q8}: chunks of {chunk}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

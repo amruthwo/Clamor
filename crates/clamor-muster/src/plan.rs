@@ -119,6 +119,10 @@ pub struct ModelSpec {
     /// where each token runs only a few experts (what makes them fast for their size).
     #[serde(default = "all_weights")]
     pub active: f64,
+    /// Layers at the end that must share the last stage (Gemma 4's last layers read earlier
+    /// layers' caches, so those go with them); 0 when any split works.
+    #[serde(default)]
+    pub tail_layers: u32,
 }
 
 fn all_weights() -> f64 {
@@ -173,6 +177,7 @@ pub fn catalog(q: Quant) -> Vec<ModelSpec> {
             hidden_dim,
             kv_ratio: 0.125,
             active: 1.0,
+            tail_layers: 0,
         })
         .collect()
 }
@@ -378,6 +383,23 @@ fn evaluate<'a>(model: &ModelSpec, ctx: u32, subset: &[&'a PlanNode], topo: Topo
     }
     // Coordinator hosts the first layers, remote stages follow fastest-first.
     stages.sort_by_key(|(n, _)| !n.is_coordinator);
+    // Layers that must stay together at the end: the last stage takes them from the stages
+    // before it (nearest first), if it has room; otherwise this subset does not work.
+    if model.tail_layers > 0 && stages.len() > 1 {
+        let last = stages.len() - 1;
+        let cap = ((stages[last].0.mem_budget_bytes / per_layer).floor() as u32).min(model.n_layers);
+        if cap < model.tail_layers.min(model.n_layers) {
+            return None;
+        }
+        let mut need = model.tail_layers.saturating_sub(stages[last].1);
+        for i in (0..last).rev() {
+            let t = need.min(stages[i].1);
+            stages[i].1 -= t;
+            stages[last].1 += t;
+            need -= t;
+        }
+        stages.retain(|(_, l)| *l > 0);
+    }
 
     let act = model.activation_bytes();
     let decode_s: f64 = stages
@@ -571,6 +593,27 @@ mod tests {
         let p = plan_model(&model("14b"), 2048, &nodes);
         assert!(p.feasible, "{:?}", p.notes);
         assert_eq!((p.stages.len(), p.stages[0].device.as_deref()), (1, None), "14B is too big for 3.5 GB: the CPU alone");
+    }
+
+    /// Gemma 4 E2B/E4B: the last layers read earlier layers' caches, so a split must keep them
+    /// (and those layers) on the last device. Fastest-first filling would give the fast coordinator
+    /// most layers; the last stage takes back what it must hold.
+    #[test]
+    fn layers_that_must_stay_together_go_to_the_last_stage() {
+        let mut m = model("14b");
+        let nodes = vec![node("coord", 6.0, 100.0, 0.0, 1000.0, true), node("member", 12.0, 30.0, 1.0, 1000.0, false)];
+        let free = plan_model(&m, 2048, &nodes);
+        assert!(free.feasible && free.stages.len() == 2, "{:?}", free.notes);
+        m.tail_layers = m.n_layers * 3 / 4;
+        let p = plan_model(&m, 2048, &nodes);
+        assert!(p.feasible, "{:?}", p.notes);
+        let last = p.stages.last().unwrap();
+        assert!(last.layer_end - last.layer_start >= m.tail_layers, "{:?}", p.stages);
+        assert_eq!(p.stages.iter().map(|s| s.layer_end - s.layer_start).sum::<u32>(), m.n_layers);
+        // A last device too small for the block: never split that way.
+        let small = vec![node("coord", 12.0, 100.0, 0.0, 1000.0, true), node("member", 2.0, 30.0, 1.0, 1000.0, false)];
+        let p = plan_model(&m, 2048, &small);
+        assert!(!p.feasible || p.stages.len() == 1 || p.stages.last().unwrap().layer_end - p.stages.last().unwrap().layer_start >= m.tail_layers, "{:?}", p.stages);
     }
 
     /// plan_nodes offers a measured GPU as its own option, sized by the GPU's memory (dedicated),

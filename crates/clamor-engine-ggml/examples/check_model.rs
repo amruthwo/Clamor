@@ -53,6 +53,8 @@ fn check(path: &str) -> std::result::Result<String, String> {
         (Some(m), _) if hp.ssm.is_some() => format!("hybrid MoE {}/{}", m.used, m.experts),
         (Some(m), None) => format!("MoE {}/{}", m.used, m.experts),
         (None, Some(_)) => "hybrid".into(),
+        (Some(m), None) if hp.has_recurrent_state() => format!("hybrid MoE {}/{}", m.used, m.experts),
+        _ if hp.has_recurrent_state() => "hybrid".into(),
         _ => "dense".into(),
     };
     Ok(format!("{arch}/{pre}, {} layers, {kind}, {} tensors{}", hp.n_layer, names.len(), if notes.is_empty() { String::new() } else { format!(", {}", notes.join(", ")) }))

@@ -34,6 +34,9 @@ const QWEN2: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N
 const TEKKEN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 /// OpenAI's o200k (gpt-oss, Phi-4-mini): tokenizer.json's own pattern.
 const GPT4O: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// DeepSeek-V3's (llama.cpp's "hunyuan-dense" for Hunyuan 0.5B-7B): digits in threes, runs of
+/// CJK, then words and punctuation.
+const DEEPSEEK3: [&str; 3] = [r"\p{N}{1,3}", r"[一-龥぀-ゟ゠-ヿ]+", r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"##];
 /// Qwen3.5: Qwen2's, with combining marks (\p{M}) counted as part of words.
 const QWEN35: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
@@ -59,11 +62,17 @@ fn pre_rules(pre: &str) -> Option<(&'static [&'static str], bool)> {
         // Digits split one by one, then GPT-2's rules.
         "smollm" | "starcoder" => (&[r"\p{N}", GPT2], false),
         // Llama 3 also takes a whole word straight from the vocabulary when it is there.
-        "llama-bpe" | "llama3" => (&[LLAMA3], true),
+        // LFM2: Llama 3's rules (llama.cpp's "lfm2").
+        "llama-bpe" | "llama3" | "lfm2" => (&[LLAMA3], true),
         // DeepSeek's R1 distills of Qwen2.5 name their own, but use exactly Qwen2's rules
         // (checked against their tokenizer.json; tests/tokenizer_ref.rs).
-        "qwen2" | "deepseek-r1-qwen" => (&[QWEN2], false),
+        // Tencent's Hunyuan (Hy-MT2): Qwen2's rules too (llama.cpp's "hunyuan").
+        "qwen2" | "deepseek-r1-qwen" | "hunyuan" => (&[QWEN2], false),
         "qwen35" => (&[QWEN35], false),
+        // Qwen4: Qwen3.5's rules, whole words looked up before merging (llama.cpp's ignore_merges), and
+        // no NFC composition first (unlike Qwen3.5: checked against its tokenizer-compat/).
+        "qwen4" => (&[QWEN35], true),
+        "hunyuan-dense" => (&DEEPSEEK3, false),
         // tiktoken style: a piece that is a whole token is used as it is.
         "tekken" => (&[TEKKEN], true),
         "gpt-4o" => (&[GPT4O], false),
@@ -475,6 +484,12 @@ impl Tokenizer {
     pub fn decode_reply(&self, ids: &[u32]) -> String {
         if self.ids.contains_key("<|channel|>") {
             crate::chat::harmony_to_think(&self.decode(ids, false))
+        } else if self.ids.contains_key("<|channel>") {
+            // Gemma 4 (its channel markers are not control tokens, so they survive decoding).
+            crate::chat::gemma4_to_think(&self.decode(ids, true))
+        } else if self.ids.contains_key("<answer>") {
+            // Hunyuan wraps its answer in <answer> tags: show just the answer.
+            crate::chat::strip_answer_tags(&self.decode(ids, true))
         } else {
             self.decode(ids, true)
         }

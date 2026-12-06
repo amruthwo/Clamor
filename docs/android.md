@@ -40,8 +40,9 @@ from another device in the swarm rather than holding whole models.
 
 ## Good to know
 
-- The notification ("Part of your swarm…") stays while Clamor runs. Closing the app from the
-  recent-apps list stops it; open it again to rejoin.
+- The notification ("Part of your swarm…") stays while Clamor runs, also after you swipe the app
+  away. To stop Clamor, tap **Quit** in the notification: the phone finishes what it is doing,
+  disconnects from the swarm and closes the app. Open it again to rejoin.
 - Private chats work on the phone like on a computer: the phone runs both ends of the model.
 - Finding the swarm on Wi-Fi needs a network that allows it (most home networks do; some guest
   networks do not). Otherwise type the coordinator's address.

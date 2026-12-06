@@ -1,5 +1,6 @@
 package io.github.amruthwo.Clamor
 
+import android.app.ActivityManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -27,6 +28,7 @@ import java.io.File
  *    without draining the battery;
  *  - tells clamor-node the battery state (power.txt): apps may not read the kernel's battery
  *    files on Android, and Clamor pauses a phone that is on battery unless told otherwise.
+ * "Quit" in the notification closes Clamor completely, as the desktop tray's Quit does.
  */
 class ClamorService : Service() {
   private var multicast: WifiManager.MulticastLock? = null
@@ -37,6 +39,8 @@ class ClamorService : Service() {
    *  so a download with the screen off does not stall. Released as soon as it has started. */
   private var busyWake: PowerManager.WakeLock? = null
   private val handler = Handler(Looper.getMainLooper())
+  /** Set by "Quit": the process ends once the service has stopped. */
+  private var quitting = false
   private val checkBusy = object : Runnable {
     override fun run() {
       val (starting, running) = try {
@@ -97,18 +101,11 @@ class ClamorService : Service() {
     nm.createNotificationChannel(NotificationChannel(CHANNEL, "Clamor in the background", NotificationManager.IMPORTANCE_LOW).apply {
       description = "Shown while Clamor keeps this device in your swarm"
     })
-    val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-    val n: Notification = Notification.Builder(this, CHANNEL)
-      .setContentTitle("Clamor")
-      .setContentText("Part of your swarm. It helps only while charging, unless you change that.")
-      .setSmallIcon(R.mipmap.ic_launcher)
-      .setContentIntent(open)
-      .setOngoing(true)
-      .build()
+    val n = notification("Part of your swarm. It helps only while charging, unless you change that.", true)
     if (Build.VERSION.SDK_INT >= 34) {
-      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+      startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
     } else {
-      startForeground(1, n)
+      startForeground(NOTIFICATION_ID, n)
     }
     val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
     multicast = wifi.createMulticastLock("clamor-mdns").apply { setReferenceCounted(false); acquire() }
@@ -116,6 +113,49 @@ class ClamorService : Service() {
     registerReceiver(battery, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
     handler.post(checkBusy)
   }
+
+  /** The notification: tapping it opens Clamor; "Quit" (unless already quitting) closes it. */
+  private fun notification(text: String, withQuit: Boolean): Notification {
+    val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+    val b = Notification.Builder(this, CHANNEL)
+      .setContentTitle("Clamor")
+      .setContentText(text)
+      .setSmallIcon(R.mipmap.ic_launcher)
+      .setContentIntent(open)
+      .setOngoing(true)
+    if (withQuit) {
+      val quit = PendingIntent.getService(this, 1, Intent(this, ClamorService::class.java).setAction(ACTION_QUIT), PendingIntent.FLAG_IMMUTABLE)
+      b.addAction(Notification.Action.Builder(null, "Quit", quit).build())
+    }
+    return b.build()
+  }
+
+  /** "Quit": clamor-node stops first (a member finishes its work and disconnects, up to
+   *  15 s), then Clamor's screens close, the service stops and the process ends, so nothing is
+   *  left running until Clamor is opened again. */
+  private fun quit() {
+    if (quitting) return
+    quitting = true
+    getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification("Stopping…", false))
+    Thread {
+      try {
+        nativeStopNode()
+      } catch (_: UnsatisfiedLinkError) {
+        // The app's library is not loaded: the service was restarted on its own, without the
+        // app, so no clamor-node is running.
+      } catch (_: Exception) {}
+      handler.post {
+        try {
+          getSystemService(ActivityManager::class.java).appTasks.forEach { it.finishAndRemoveTask() }
+        } catch (_: Exception) {}
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+      }
+    }.apply { name = "clamor-quit" }.start()
+  }
+
+  /** In the app's library (lib.rs): stops clamor-node, waiting for it. */
+  private external fun nativeStopNode()
 
   private fun holdWake() {
     if (wake?.isHeld == true) return
@@ -128,7 +168,13 @@ class ClamorService : Service() {
     wake = null
   }
 
-  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    if (intent?.action == ACTION_QUIT) {
+      quit()
+      return START_NOT_STICKY
+    }
+    return START_STICKY
+  }
 
   override fun onDestroy() {
     try { unregisterReceiver(battery) } catch (_: Exception) {}
@@ -137,12 +183,17 @@ class ClamorService : Service() {
     setBusy(false, false)
     releaseWake()
     super.onDestroy()
+    // Quit: end the process (Clamor's runtime and clamor-node live in it), as the desktop app exits.
+    if (quitting) handler.post { android.os.Process.killProcess(android.os.Process.myPid()) }
   }
 
   override fun onBind(intent: Intent?): IBinder? = null
 
   companion object {
     const val CHANNEL = "clamor"
+    const val NOTIFICATION_ID = 1
+    /** The notification's "Quit" button. */
+    const val ACTION_QUIT = "io.github.amruthwo.Clamor.QUIT"
     /** Battery state for clamor-node: "<percent> <1 if plugged in>" (read by probe::read_power). */
     const val POWER_FILE = "power.txt"
     /** What clamor-node is doing: "<starting 0/1> <running 0/1>" (written by member.rs Slot). */

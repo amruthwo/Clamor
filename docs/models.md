@@ -41,6 +41,19 @@ devices hold it, start it, or delete it (admins):
 A model that is running cannot be deleted: stop it first. Devices older than Clamor 0.7.0 cannot
 be asked to delete, and are listed when that happens.
 
+## Several models at once
+
+The swarm can run more than one model, memory permitting. While a model runs, **Start** (in
+**Find a model** or on a model file) asks what to do:
+
+- **Run alongside** keeps the running models and adds this one. If the swarm lacks the memory
+  for both, Clamor says so and nothing is stopped.
+- **Switch to this** stops the running models first.
+
+The models running alongside are listed under **Also running**, each with its own **Stop**. In
+a chat, the model picker in the header chooses between them (new chats start with the one you
+used last); through the [API](api.md), the `model` field picks one by name.
+
 ## Where models are kept
 
 **Model files** are in each device's models folder. In the desktop app, open it from the Models
@@ -120,10 +133,15 @@ the CPU instead.
 | Granite | IBM Granite 4.2 8B |
 | gpt-oss | OpenAI gpt-oss 20B and 120B (mixtures of experts) |
 | Gemma 3 | Google Gemma 3 1B, 4B, 12B, 27B (text) |
+| Gemma 4 | Google Gemma 4 E2B, E4B, 12B, 31B, and the 26B-A4B mixture of experts (text) |
+| Qwen3-VL | Qwen3-VL 2B-32B and 30B-A3B (text only for now: pictures come later) |
+| Hunyuan | Tencent Hunyuan 0.5B-7B Instruct, Hy-MT2 7B (translation) |
+| LFM2 | LiquidAI LFM2.5 350M, 1.2B, and the 8B-A1B and 24B-A2B mixtures of experts |
+| Qwen4 | Qwen4-35B-A3B (mixture of experts; one-file uploads such as lmstudio-community's) |
 
 `tools/check_models.py` checks a real file of each of these before every release (header,
 tokenizer and chat template, without downloading the weights). Models with other architectures or
-tokenizers (Gemma 4, embedding models) are listed with the reason
+tokenizers (embedding models, Inkling-2) are listed with the reason
 they do not run yet, so you can see what is coming. Pictures (vision) and embeddings need more
 engine work.
 
@@ -131,6 +149,20 @@ engine work.
 answer. In the chat, the reasoning folds into a small "Thought it through" line above the
 answer: tap it to read it. Through the [API](api.md), apps get the reply as the model wrote it,
 reasoning included, between `<think>` and `</think>`.
+
+**Gemma 4's small models** (E2B, E4B) give every layer an extra embedding of each word, which
+travels with the model's working state from device to device (a little more network traffic),
+and their last layers reuse earlier layers' memory, so Clamor keeps those layers on one device.
+
+**Qwen4-35B-A3B** looks up each group of two and three words in a large table (several GB of the
+file). The table stays on the disk of the device that runs the start of the model (the
+coordinator, which must hold the whole file), and only the rows a word needs are read, so it does
+not take memory. A few things are not there yet:
+- the file must be one `.gguf` file (uploads split into `-00001-of-0000N` parts are not read yet);
+- private chats are not offered for it (the table would have to be on the asking device);
+- Qwen4 attends to a chosen part of a long conversation; Clamor attends to all of it, which is
+  the same up to 2048 words and may answer a little differently beyond that;
+- the extra "guess the next words" layer it ships with is not used.
 
 ## The catalog
 

@@ -324,8 +324,8 @@ details.think summary::-webkit-details-marker { display:none; }
 .map-ring { width:72px; height:72px; position:relative; }
 .map-ring b { position:absolute; inset:0; display:grid; place-items:center; font-size:14px; }
 .map-dev .nm { font-weight:600; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.map-dev .files { display:flex; flex-wrap:wrap; gap:4px; justify-content:center; }
-.map-dev .files span { font-size:11px; padding:1px 6px; border-radius:8px; background:var(--surface-container-high); }
+.map-dev .files { display:flex; flex-wrap:wrap; gap:4px; justify-content:center; align-self:stretch; min-width:0; }
+.map-dev .files span { font-size:11px; padding:1px 6px; border-radius:8px; background:var(--surface-container-high); max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .map-dev .files span.only { background:var(--warn-container, #5c4300); color:var(--on-warn-container, #ffdf9e); }
 .map-dev .files span.this { box-shadow:inset 0 0 0 1.5px var(--primary); font-weight:600; }
 .layerbar { display:flex; height:10px; border-radius:5px; overflow:hidden; background:var(--surface-container-highest); margin:8px 0 14px; }
@@ -569,6 +569,13 @@ const gib = b => (b / 2**30).toFixed(1);
 const gb = b => b >= 10 * 2**30 ? Math.round(b / 2**30) + ' GB' : (b / 2**30).toFixed(1) + ' GB';
 const COLORS = ['#c8402f', '#0e7c70', '#a0650c', '#6a4fd8', '#2f62d0', '#ab1468', '#2e7d4f', '#77615c'];
 const colorOf = name => COLORS[[...String(name)].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7) % COLORS.length];
+// Devices: distinct colours, in a fixed order (hashed names alone could share one, and then the
+// layer bar could not show where the model is split).
+function devColor(id) {
+  const ids = [...new Set([...((typeof roster !== 'undefined' && roster?.nodes) || []).map(n => n.id), ...((typeof map !== 'undefined' && map?.devices) || []).map(d => d.id)])].sort();
+  const i = ids.indexOf(id);
+  return i < 0 ? colorOf(id) : COLORS[i % COLORS.length];
+}
 const initials = name => String(name).split(/\s+/).filter(Boolean).slice(0, 2).map(w => w[0].toUpperCase()).join('') || '?';
 const avatar = (name, cls = '') => `<div class="avatar ${cls}" style="background:${colorOf(name)}">${esc(initials(name))}</div>`;
 const plural = (n, one, many) => `${n} ${n === 1 ? one : (many || one + 's')}`;
@@ -782,8 +789,8 @@ async function removeNow(id, now) {
 let handovers = [];
 function handoverBanners() {
   return handovers.filter(h => h.state === 'copying' || (h.state === 'failed' && Date.now() / 1000 - h.started_unix < 600)).map(h => h.state === 'failed'
-    ? `<div class="banner warn" style="margin:8px 0">${ic('error')}<div class="text"><b>Couldn't copy ${esc(modelName(h.name))} off ${esc(dn(h.from))}</b>, so it stays in the swarm. ${esc(h.error || '')}</div></div>`
-    : `<div class="banner" style="margin:8px 0">${ic('download')}<div class="text"><b>Copying ${esc(modelName(h.name))}</b> from ${esc(dn(h.from))} to ${esc(dn(h.to))} before ${esc(dn(h.from))} leaves: ${Math.floor(h.done / Math.max(h.size, 1) * 100)}%<div class="pbar"><i style="width:${(h.done / Math.max(h.size, 1) * 100).toFixed(1)}%"></i></div></div></div>`).join('');
+    ? `<div class="banner warn" style="margin:8px 0">${ic('error')}<div class="text"><b>Couldn't copy ${esc(niceName(h.name))} off ${esc(dn(h.from))}</b>, so it stays in the swarm. ${esc(h.error || '')}</div></div>`
+    : `<div class="banner" style="margin:8px 0">${ic('download')}<div class="text"><b>Copying ${esc(niceName(h.name))}</b> from ${esc(dn(h.from))} to ${esc(dn(h.to))} before ${esc(dn(h.from))} leaves: ${Math.floor(h.done / Math.max(h.size, 1) * 100)}%<div class="pbar"><i style="width:${(h.done / Math.max(h.size, 1) * 100).toFixed(1)}%"></i></div></div></div>`).join('');
 }
 
 // ------------------------------------------------------------------ Invites ("Add device")
@@ -835,7 +842,7 @@ function sparkPath(vals, w, h) {
 function healthText() {
   const h = o.health, away = h.total - h.online;
   if (h.status === 'good') return ['All good', `${plural(h.online, 'device')} ready`];
-  if (h.status === 'problem') return ['Needs attention', o.model?.failure || 'the model stopped'];
+  if (h.status === 'problem') return ['Needs attention', h.failed ? `${niceName(h.failed.name)}: ${h.failed.failure || 'it stopped'}` : (h.online ? 'a model stopped' : 'no device is online')];
   return [h.paused ? `${h.paused} paused` : `${away} away`, [h.online - h.paused && `${h.online - h.paused} working`, h.paused && `${h.paused} paused`, away && `${away} away`].filter(Boolean).join(' · ')];
 }
 // ------------------------------------------------------------------ Where things are
@@ -856,15 +863,15 @@ function renderMap() {
   // Several models running: one at a time, with their names to switch between them.
   const running = map.models || (map.model ? [map.model] : []);
   const m = running.find(x => x.name === mapModel || modelName(x.name) === mapModel) || running[0] || null, devs = map.devices, tr = map.transfers;
-  const tabs = running.length > 1 ? `<div class="chips" role="tablist" style="margin:0 0 12px">${running.map(x => `<button type="button" class="chip st" role="tab" aria-pressed="${x === m}" aria-selected="${x === m}" onclick='pickMapModel(${js(x.name)})'>${esc(modelName(x.name))}</button>`).join('')}</div>` : '';
+  const tabs = running.length > 1 ? `<div class="chips" role="tablist" style="margin:0 0 12px">${running.map(x => `<button type="button" class="chip st" role="tab" aria-pressed="${x === m}" aria-selected="${x === m}" onclick='pickMapModel(${js(x.name)})'>${esc(niceName(x.name))}</button>`).join('')}</div>` : '';
   $('map-wrap').hidden = !m && !tr.length && !devs.some(d => d.models.length);
   const stageOf = id => m?.stages.find(s => s.node === id);
   const copyOf = id => (m?.copies || []).find(c => c.node === id && c.state !== 'failed');
   const copies = (m?.copies || []).filter(c => c.state !== 'failed');
   const inbound = id => tr.find(t => t.to === id && t.total > 0);
   const order = [...devs].sort((a, b) => (stageOf(a.id)?.layers[0] ?? 1e9) - (stageOf(b.id)?.layers[0] ?? 1e9) || dn(a.id).localeCompare(dn(b.id)));
-  const head = tabs + (m ? `<div class="row" style="gap:8px"><b>${esc(modelName(m.name))}</b><span class="muted body-s">${plural(m.n_layer, 'layer')}${m.stages.filter(s => s.layers[1] > s.layers[0]).length > 1 ? ', split across ' + plural(m.stages.filter(s => s.layers[1] > s.layers[0]).length, 'device') : ''}${copies.length ? ' · ' + plural(copies.length, 'copy', 'copies') + ' on ' + copies.map(c => dn(c.node)).join(', ') : ''}</span></div>
-    <div class="layerbar" title="Which device runs which layers">${m.stages.filter(s => s.layers[1] > s.layers[0]).map(s => `<i title="${esc(dn(s.node))}: layers ${s.layers[0]}–${s.layers[1] - 1}" style="flex:${s.layers[1] - s.layers[0]};background:${colorOf(s.node)}"></i>`).join('')}</div>`
+  const head = tabs + (m ? `<div class="row" style="gap:8px"><b>${esc(niceName(m.name))}</b><span class="muted body-s">${plural(m.n_layer, 'layer')}${m.stages.filter(s => s.layers[1] > s.layers[0]).length > 1 ? ', split across ' + plural(m.stages.filter(s => s.layers[1] > s.layers[0]).length, 'device') : ''}${copies.length ? ' · ' + plural(copies.length, 'copy', 'copies') + ' on ' + copies.map(c => dn(c.node)).join(', ') : ''}</span></div>
+    <div class="layerbar" title="Which device runs which layers">${m.stages.filter(s => s.layers[1] > s.layers[0]).map(s => `<i title="${esc(dn(s.node))}: layers ${s.layers[0]}–${s.layers[1] - 1}" style="flex:${s.layers[1] - s.layers[0]};background:${devColor(s.node)}"></i>`).join('')}</div>`
     : `<p class="muted body-s" style="margin:0 0 12px">No model is running. Each device's files are below.</p>`);
   // The biggest number one device has passed to the next: f16 carries up to 65,504; past that
   // Clamor scales the frame down (0.9.9). Seeing it helps when a model misbehaves only when split.
@@ -877,7 +884,7 @@ function renderMap() {
     const seg = (label, ms, color) => `<i title="${esc(label)}: ${ms.toFixed(0)} ms" style="flex:${ms.toFixed(2)};background:${color}"></i>`;
     return `<div class="section-title" style="margin:16px 0 4px">Where the time goes</div>
       <div class="body-s muted" style="margin-bottom:6px">${tm.round_ms.toFixed(0)} ms per word lately (about ${(1000 / tm.round_ms).toFixed(1)} tok/s): ${parts.map(s => `${esc(dn(s.node))} ${s.ms.toFixed(0)} ms`).join(' · ')}${net >= 1 ? ` · network ${net.toFixed(0)} ms` : ''}</div>
-      <div class="layerbar" title="Each device's part of a word, and the network">${parts.map(s => seg(dn(s.node), s.ms, colorOf(s.node))).join('')}${net >= 1 ? seg('Network', net, 'var(--outline-variant)') : ''}</div>${sentLine}`;
+      <div class="layerbar" title="Each device's part of a word, and the network">${parts.map(s => seg(dn(s.node), s.ms, devColor(s.node))).join('')}${net >= 1 ? seg('Network', net, 'var(--outline-variant)') : ''}</div>${sentLine}`;
   })() : '';
   const tiles = order.map(d => {
     const s = stageOf(d.id), c = copyOf(d.id), n = s ? s.layers[1] - s.layers[0] : 0, t = inbound(d.id);
@@ -886,11 +893,11 @@ function renderMap() {
     const what = s && n ? `Layers ${s.layers[0]}–${s.layers[1] - 1}${s.device ? ' · GPU' : ''}${copies.length && n === m.n_layer ? busy(m.busy) : ''}`
       : c ? (c.state === 'ready' ? `A whole copy${c.device ? ' · GPU' : ''}${busy(c.busy)}` : 'A copy, starting') : s ? 'Starts each reply' : m ? 'Not in the model' : '';
     // The shown model's file stands out on the devices that hold it.
-    const files = d.models.map(f => `<span class="${f.only_copy ? 'only' : ''}${m && f.name === m.name ? ' this' : ''}" title="${esc(f.name)} · ${gb(f.size)}${f.only_copy ? ' · the only copy in the swarm' : ''}">${esc(modelName(f.name).slice(0, 22))}</span>`).join('');
-    return `<button class="map-dev st${d.online ? '' : ' away'}" onclick='impactSheet(${js(d.id)})'><div class="map-ring">${mapRing(share, colorOf(d.id), t ? t.done / t.total : null)}<b>${share ? Math.round(share * 100) + '%' : '–'}</b></div>
+    const files = d.models.map(f => `<span class="${f.only_copy ? 'only' : ''}${m && f.name === m.name ? ' this' : ''}" title="${esc(f.name)} · ${gb(f.size)}${f.only_copy ? ' · the only copy in the swarm' : ''}">${esc(niceName(f.name))}</span>`).join('');
+    return `<button class="map-dev st${d.online ? '' : ' away'}" onclick='impactSheet(${js(d.id)})'><div class="map-ring">${mapRing(share, devColor(d.id), t ? t.done / t.total : null)}<b>${share ? Math.round(share * 100) + '%' : '–'}</b></div>
       <span class="nm">${esc(dn(d.id))}</span><span class="body-s muted">${esc(d.online ? what : 'Away')}</span>${files ? `<div class="files">${files}</div>` : ''}</button>`;
   }).join('');
-  const what = t => t.kind === 'part' ? `Part of ${modelName(t.what)} → ${dn(t.to)}` : t.kind === 'handover' ? `${modelName(t.what)}: ${dn(t.from)} → ${dn(t.to)} (before it leaves)` : `Downloading ${modelName(t.what)} → ${dn(t.to)}`;
+  const what = t => t.kind === 'part' ? `Part of ${niceName(t.what)} → ${dn(t.to)}` : t.kind === 'handover' ? `${niceName(t.what)}: ${dn(t.from)} → ${dn(t.to)} (before it leaves)` : `Downloading ${niceName(t.what)} → ${dn(t.to)}`;
   const transfers = tr.length ? `<div class="section-title" style="margin:16px 0 4px">Copying now</div>${tr.map(t => {
     const f = t.total ? t.done / t.total : 0;
     return `<div class="transfer"><div class="row" style="gap:8px">${ic(t.kind === 'download' ? 'download' : 'swap_horiz', 's18')}<span style="flex:1;min-width:0">${esc(what(t))}</span><span class="body-s muted">${t.total ? Math.round(f * 100) + '%' : ''}</span></div>
@@ -907,16 +914,16 @@ window.impactSheet = async id => {
   if (r.is_coordinator) items.push([ic('crab', 'lead-icon'), 'It coordinates the swarm', 'Without it, nothing runs until it is back. (Moving the coordinator to another device is planned.)']);
   const m = r.model;
   if (m) {
-    if (!m.stage) items.push([ic('neurology', 'lead-icon'), `Not part of ${esc(modelName(m.name))}`, 'The running model would not notice.']);
+    if (!m.stage) items.push([ic('neurology', 'lead-icon'), `Not part of ${esc(niceName(m.name))}`, 'The running model would not notice.']);
     else {
       const n = m.stage.layers[1] - m.stage.layers[0];
       const now = m.tok_s_now ? ` (about ${m.tok_s_now.toFixed(0)} tok/s now)` : '';
       const after = m.fits_without ? `The rest of the swarm can run it: about ${m.tok_s_without.toFixed(0)} tok/s on ${plural(m.devices_without, 'device')}${now}. Clamor would plan it again.` : `The others don't have room for it: the model would stop${now}.`;
-      items.push([ic('neurology', 'lead-icon'), n ? `Runs ${n} of ${m.stage.of} layers` : 'Starts each reply', `Of ${esc(modelName(m.name))}. ${after}`]);
+      items.push([ic('neurology', 'lead-icon'), n ? `Runs ${n} of ${m.stage.of} layers` : 'Starts each reply', `Of ${esc(niceName(m.name))}. ${after}`]);
     }
   }
   items.push(r.only_copies.length
-    ? [ic('warning', 'lead-icon'), `Only copy of ${plural(r.only_copies.length, 'model')}`, `${r.only_copies.map(f => `${esc(modelName(f.name))} (${gb(f.size)})`).join(', ')}. When it leaves through Clamor, it copies them to another device first.`]
+    ? [ic('warning', 'lead-icon'), `Only copy of ${plural(r.only_copies.length, 'model')}`, `${r.only_copies.map(f => `${esc(niceName(f.name))} (${gb(f.size)})`).join(', ')}. When it leaves through Clamor, it copies them to another device first.`]
     : [ic('check_circle', 'lead-icon'), 'Holds no only copies', 'Every model file on it is also on another device.']);
   items.push([ic('memory', 'lead-icon'), `Lends up to ${gb(r.budget_bytes)}`, 'Memory the swarm would no longer have.']);
   overlay(`<h2>If ${esc(dn(id))} leaves</h2><div class="body">${r.online ? '' : '<p class="muted" style="margin:0">It is away right now.</p>'}
@@ -926,12 +933,13 @@ window.impactSheet = async id => {
 
 function renderSwarm() {
   const h = o.health, [head, sub] = healthText(), last = o.speeds.length ? o.speeds[o.speeds.length - 1] : null;
-  const used = o.model ? o.model.need_bytes : 0, pooled = Math.max(o.memory.pooled_bytes, used, 1);
+  // Every running model and copy (the first alone undercounted with several).
+  const nRun = (o.models || []).length, used = o.memory.used_bytes ?? (o.model ? o.model.need_bytes : 0), pooled = Math.max(o.memory.pooled_bytes, used, 1);
   $('swarm-title').textContent = o.swarm;
   $('health-card').innerHTML = `<div class="health"><div class="ring">${ringSvg(h.online - h.paused, h.paused, h.total)}<b>${h.online}/${h.total}</b></div>
       <div style="min-width:0"><div class="headline-s">${esc(head)}</div><div class="muted">${esc(sub)}</div></div></div>
     <div class="stats"><div class="stat"><b>${last ? last.toFixed(0) : '–'}</b><span>tok/s last reply</span></div><div class="stat"><b>${o.people.here.length}</b><span>${o.people.here.length === 1 ? 'person' : 'people'} here</span></div><div class="stat"><b>${gb(o.memory.pooled_bytes)}</b><span>pooled</span></div></div>
-    <div style="margin-top:16px"><div class="body-s muted" style="margin-bottom:6px">${o.model ? `The model uses ${gib(used)} of ${gib(pooled)} GB` : 'Memory the swarm can lend a model now'}</div><div class="meter"><i style="width:${(used / pooled * 100).toFixed(1)}%"></i></div></div>`;
+    <div style="margin-top:16px"><div class="body-s muted" style="margin-bottom:6px">${nRun > 1 ? `${nRun} models use ${gib(used)} of ${gib(pooled)} GB` : o.model ? `The model uses ${gib(used)} of ${gib(pooled)} GB` : 'Memory the swarm can lend a model now'}</div><div class="meter"><i style="width:${(used / pooled * 100).toFixed(1)}%"></i></div></div>`;
   const all = roster.nodes;
   const mine = all.filter(isMine);
   $('my-devices').innerHTML = mine.map(n => deviceItem(n, (n.is_coordinator ? 'Coordinator · ' : '') + devState(n)[2])).join('') || `<div class="empty">None of your devices are in this swarm yet. <a href="#" onclick="inviteSheet('device');return false">Add one</a>.</div>`;
@@ -943,6 +951,17 @@ function renderSwarm() {
 
 // ------------------------------------------------------------------ Models screen
 const modelName = n => String(n || '').replace(/\.gguf$/i, '');
+// A model's name for people ("SmolLM2 360M Instruct · Q8_0"): the server's (from the catalog)
+// when it sent one, else the file name tidied the same way (models.rs display_name). Apps keep
+// the file name: it is what they ask for.
+const DISPLAY = {};
+const learnNames = list => (list || []).forEach(x => { if (x && x.name && x.display) DISPLAY[x.name] = x.display; });
+function niceName(file) {
+  if (DISPLAY[file]) return DISPLAY[file];
+  const stem = modelName(String(file || '').split(/[\\/]/).pop());
+  const m = stem.match(/^(.*)[-.]((?:I?Q\d\w*)|F16|BF16|F32|MXFP4)$/i);
+  return m ? `${m[1].replace(/[-_]/g, ' ')} · ${m[2].toUpperCase()}` : stem.replace(/[-_]/g, ' ');
+}
 // "· copies on S24, Spectre (1 starting)": devices answering requests for the same model.
 function copiesText(m) {
   const c = (m.copies || []).filter(c => c.state !== 'failed');
@@ -956,18 +975,18 @@ function renderModels() {
   if (m) {
     const tone = { ready: 'ok', loading: 'warn', failed: 'bad' }[m.state] || 'neutral';
     const path = sparkPath(o.speeds, 200, 40);
-    $('running').innerHTML = `<div class="row" style="gap:12px;flex-wrap:nowrap"><div class="tile-icon big pri">${ic('neurology-fill', 's32')}</div><div style="flex:1;min-width:0"><div class="label-m" style="color:var(--primary)">RUNNING NOW</div><div class="title-m" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(modelName(m.name))}</div><div class="body-s muted">${esc(m.devices.map(dn).join(' → '))}${copiesText(m)}</div></div><span class="badge ${tone}">${esc(m.state)}</span></div>
+    $('running').innerHTML = `<div class="row" style="gap:12px;flex-wrap:nowrap"><div class="tile-icon big pri">${ic('neurology-fill', 's32')}</div><div style="flex:1;min-width:0"><div class="label-m" style="color:var(--primary)">RUNNING NOW</div><div class="title-m" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(niceName(m.name))}</div><div class="body-s muted">${esc(m.devices.map(dn).join(' → '))}${copiesText(m)}</div></div><span class="badge ${tone}">${esc(m.state)}</span></div>
       ${path ? `<svg class="spark" viewBox="0 0 200 40" preserveAspectRatio="none" style="margin-top:12px"><path d="${path}" fill="none" stroke="var(--primary)" stroke-width="2" vector-effect="non-scaling-stroke"/><path d="${path} L200 40 L0 40Z" fill="var(--primary)" opacity=".12"/></svg>` : ''}
       ${m.failure ? `<p class="err" style="margin:8px 0 0">${esc(m.failure)}</p>` : ''}
       ${m.note ? `<p class="body-s muted" style="margin:8px 0 0">${ic('info', 's16')} ${esc(m.note)}</p>` : ''}
-      ${m.draft ? `<label class="row" style="margin-top:8px;gap:8px;flex-wrap:nowrap"><span class="body-s muted" style="flex:1">${ic('bolt', 's16')} Speeding up with ${esc(modelName(m.draft.model))}${m.draft.guessed ? ` · ${Math.round(100 * m.draft.kept / m.draft.guessed)}% of its guesses kept` : ''}</span>${admin ? `<span class="switch"><input type="checkbox" ${m.draft.on ? 'checked' : ''} onchange='setDrafting(this.checked)'></span>` : ''}</label>` : ''}
+      ${m.draft ? `<label class="row" style="margin-top:8px;gap:8px;flex-wrap:nowrap"><span class="body-s muted" style="flex:1">${ic('bolt', 's16')} Speeding up with ${esc(niceName(m.draft.model))}${m.draft.guessed ? ` · ${Math.round(100 * m.draft.kept / m.draft.guessed)}% of its guesses kept` : ''}</span>${admin ? `<span class="switch"><input type="checkbox" ${m.draft.on ? 'checked' : ''} onchange='setDrafting(this.checked)'></span>` : ''}</label>` : ''}
       <div class="row" style="margin-top:8px"><span class="body-s muted">${last ? last.toFixed(1) + ' tok/s on the last reply' : 'No replies yet'} · ${gib(m.need_bytes)} GB</span><span class="spacer"></span>${admin ? ((o.models || []).length > 1 && (o.models || []).find(x => x.name === m.name) ? `<button class="btn outlined st" onclick='stopOne(${(o.models || []).find(x => x.name === m.name).epoch}, ${js(m.name)})'>Stop</button>` : '<button class="btn outlined st" onclick="stopModel()">Stop</button>') : ''}</div>`;
   } else {
     $('running').innerHTML = `<div class="row" style="gap:16px;flex-wrap:nowrap"><div class="tile-icon big">${ic('neurology', 's32')}</div><div><div class="title-m">No model is running</div><div class="body-s muted">${admin ? 'Find one below: download it, then Start.' : 'An admin can start one.'}</div></div></div>`;
   }
   // Other models running alongside (the chat's model picker chooses between them).
   const others = (o.models || []).filter(x => !m || x.name !== m.name);
-  $('also-running').innerHTML = others.length ? `<div class="section-title">Also running</div><div class="list">${others.map(x => `<div class="item">${ic('neurology', 'lead-icon')}<div class="text"><span class="h">${esc(modelName(x.name))}</span><span class="s">${x.state === 'ready' ? 'Ready' : x.state === 'loading' ? 'Starting…' : 'Failed'} · on ${esc(x.devices.map(dn).join(', ') || 'the coordinator')}</span></div>${admin ? `<button class="btn outlined sm st" onclick='stopOne(${x.epoch}, ${js(x.name)})'>Stop</button>` : ''}</div>`).join('')}</div>` : '';
+  $('also-running').innerHTML = others.length ? `<div class="section-title">Also running</div><div class="list">${others.map(x => `<div class="item">${ic('neurology', 'lead-icon')}<div class="text"><span class="h">${esc(niceName(x.name))}</span><span class="s">${x.state === 'ready' ? 'Ready' : x.state === 'loading' ? 'Starting…' : 'Failed'} · on ${esc(x.devices.map(dn).join(', ') || 'the coordinator')}</span></div>${admin ? `<button class="btn outlined sm st" onclick='stopOne(${x.epoch}, ${js(x.name)})'>Stop</button>` : ''}</div>`).join('')}</div>` : '';
   const files = {};
   for (const n of roster.nodes) for (const f of (n.models || [])) (files[f.id] ??= { id: f.id, name: f.name, size: f.size, on: [] }).on.push(n.id);
   modelFiles = files;
@@ -986,7 +1005,8 @@ async function setPref(body, done) {
 }
 function renderAnswerCard() {
   const box = $('answer-card'); if (!box || !me) return;
-  const m = o && o.model, style = me.answer_style || 'balanced';
+  // The model of the chat open now (or the first): what Thinking and Online can do depends on it.
+  const cm = o && me ? chatModel() : null, m = cm && !cm.auto ? cm : o && o.model, style = me.answer_style || 'balanced';
   const thinkNote = !m ? 'Thinking models (Qwen3) work out an answer before giving it: better for hard questions, slower.'
     : m.can_skip_thinking ? 'Better for hard questions, slower. Off: it answers straight away.'
     : m.thinks ? 'This model always thinks first: it can\'t be switched off.' : 'This model doesn\'t think first, so this has no effect.';
@@ -1006,7 +1026,7 @@ function renderAnswerCard() {
 // The chat box's thinking shortcut: only when the running model can switch thinking off.
 function renderThinkButton() {
   const b = $('think-btn'); if (!b || !me) return;
-  const m = o && o.model, show = !!(m && m.can_skip_thinking && m.request_settings !== false) && !isPrivate(chatId);
+  const cm = o ? chatModel() : null, m = cm && !cm.auto ? cm : o && o.model, show = !!(m && m.can_skip_thinking && m.request_settings !== false) && !isPrivate(chatId);
   b.hidden = !show;
   const on = me.thinking !== false;
   b.setAttribute('aria-pressed', on);
@@ -1033,7 +1053,7 @@ window.deleteModel = async (id, device) => {
   const f = modelFiles[id]; closeOverlay();
   const where = device ? `from ${dn(device)}` : 'from every device';
   const text = device ? `The file is deleted ${where}${f.on.length > 1 ? '; the other copies stay' : ', and it was the only copy: download it again to use it'}.` : 'The file and every cached part of it are deleted, on every device. Download it again to use it.';
-  if (!await confirmDialog(`Delete ${modelName(f.name)} ${where}?`, text, 'Delete', true)) return;
+  if (!await confirmDialog(`Delete ${niceName(f.name)} ${where}?`, text, 'Delete', true)) return;
   try {
     const r = await api('/api/models/delete', 'POST', { id, device });
     snack(r.skipped && r.skipped.length ? `Deleted; not on ${r.skipped.map(s => dn(s.device) + ' (' + s.why + ')').join(', ')}` : 'Deleted');
@@ -1127,11 +1147,11 @@ document.querySelectorAll('#cat-chips .chip').forEach(c => c.onclick = () => { c
 bindSegs($('cat-quant').parentElement);
 $('cat-quant').addEventListener('change', () => { catQuant = segValue($('cat-quant')); loadCatalog(true); });
 
-window.startModel = (name, ctx, add) => act(() => api('/api/pipeline', 'POST', Object.assign({ model: name }, ctx ? { ctx: Number(ctx) } : {}, add ? { add: true } : {})), 'Starting ' + modelName(name) + (ctx ? ` with ${Number(ctx) / 1024}k context` : '') + (add ? ' alongside' : '') + '…');
+window.startModel = (name, ctx, add) => act(() => api('/api/pipeline', 'POST', Object.assign({ model: name }, ctx ? { ctx: Number(ctx) } : {}, add ? { add: true } : {})), 'Starting ' + niceName(name) + (ctx ? ` with ${Number(ctx) / 1024}k context` : '') + (add ? ' alongside' : '') + '…');
 // Speculative decoding: the small draft model guesses words ahead; the big one checks several per
 // trip (the same reply, faster when guesses are often right). On or off while it runs.
 window.setDrafting = on => act(() => api('/api/pipeline/draft', 'POST', { on }), on ? 'Draft model on' : 'Draft model off: one word per trip');
-window.stopOne = async (epoch, name) => { if (await confirmDialog(`Stop ${modelName(name)}?`, 'Chats that use it switch to the first running model.', 'Stop')) act(() => api('/api/pipeline?epoch=' + epoch, 'DELETE'), 'Stopped'); };
+window.stopOne = async (epoch, name) => { if (await confirmDialog(`Stop ${niceName(name)}?`, 'Chats that use it switch to the first running model.', 'Stop')) act(() => api('/api/pipeline?epoch=' + epoch, 'DELETE'), 'Stopped'); };
 window.stopModel = async () => { if (await confirmDialog('Stop the model?', 'Chats wait until a model runs again.', 'Stop')) act(() => api('/api/pipeline', 'DELETE'), 'Stopped'); };
 
 // ------------------------------------------------------------------ Coord. screen
@@ -1368,7 +1388,8 @@ window.apiSheet = async () => {
   overlay(`<h2>Connect apps</h2><div class="body">
     <div class="body-l">Apps made for OpenAI's API (coding assistants such as Continue, Aider or Zed, chat apps such as Open WebUI) can use your swarm's model. Give them this address, the model's name and an API key:</div>
     <div class="list"><button class="item st" onclick='copyText(${js(me.api_url)})'>${ic('lan', 'lead-icon')}<div class="text"><span class="h" style="font-family:ui-monospace,monospace;font-size:14px">${esc(me.api_url)}</span><span class="s">From any device on your network, with a key. Tap to copy</span></div>${ic('content_copy', 'trail')}</button>
-    ${o.model ? `<button class="item st" onclick='copyText(${js(modelName(o.model.name))})'>${ic('neurology', 'lead-icon')}<div class="text"><span class="h" style="font-family:ui-monospace,monospace;font-size:14px">${esc(modelName(o.model.name))}</span><span class="s">The model's name, which apps ask for. Tap to copy</span></div>${ic('content_copy', 'trail')}</button>` : ''}
+    ${(o.models && o.models.length ? o.models : o.model ? [o.model] : []).map((x, i, all) => `<button class="item st" onclick='copyText(${js(modelName(x.name))})'>${ic('neurology', 'lead-icon')}<div class="text"><span class="h" style="font-family:ui-monospace,monospace;font-size:14px">${esc(modelName(x.name))}</span><span class="s">${all.length > 1 ? `${esc(niceName(x.name))}${i === 0 ? ' (used when an app asks for another name)' : ''}. ` : ''}The model's name, which apps ask for. Tap to copy</span></div>${ic('content_copy', 'trail')}</button>`).join('')}
+    ${(o.models || []).length > 1 ? `<button class="item st" onclick='copyText("auto")'>${ic('bolt', 'lead-icon')}<div class="text"><span class="h" style="font-family:ui-monospace,monospace;font-size:14px">auto</span><span class="s">Each question goes to the model that suits it. Tap to copy</span></div>${ic('content_copy', 'trail')}</button>` : ''}
     ${local ? `<button class="item st" onclick='copyText(${js(location.origin + '/v1')})'>${ic('computer', 'lead-icon')}<div class="text"><span class="h" style="font-family:ui-monospace,monospace;font-size:14px">${esc(location.origin + '/v1')}</span><span class="s">Apps on this device: no key needed (any key works)</span></div>${ic('content_copy', 'trail')}</button>` : ''}</div>
     <div><div class="title-s" style="margin-bottom:8px">Your keys</div><div class="list" id="key-list">${keys.map(k => `<div class="item">${ic('key', 'lead-icon')}<div class="text"><span class="h">${esc(k.name)}</span><span class="s">${esc(k.hint)}… · made ${new Date(k.created_unix * 1000).toLocaleDateString()}</span></div><button class="btn danger st" onclick='deleteKey(${js(k.id)}, ${js(k.name)})'>Delete</button></div>`).join('') || '<div class="empty">No keys yet.</div>'}</div></div>
     <div class="row" style="flex-wrap:nowrap"><div class="field" style="flex:1"><input id="key-name" placeholder=" " maxlength="60"><label>Name for a new key (e.g. "Zed on my laptop")</label></div><button class="btn filled st" id="key-make">Create</button></div>
@@ -1574,7 +1595,7 @@ function msgHtml(m, i) {
     // Still thinking when the reply ended: the model never got to its answer.
     const cut = t.thinking;
     const note = cut && !m.stopped ? `<p class="muted" style="margin:4px 0 0">The model ran out of room before it finished thinking, so there is no answer. Ask again, or restart the model with a longer context (Models).</p>` : '';
-    return `<div class="m bot"><img class="bot-avatar" src="/icon.svg" alt=""><div class="body"><div class="who">Clamor${m.stopped ? ' · stopped' : ''}</div>${thinkHtml(t.think, false, false, 'm' + i, cut)}${note}<div class="md">${md(t.answer)}</div>${sourcesHtml(m.sources)}${toolsHtml(m.tools)}${m.tok_s || m.model ? `<span class="meta">${m.model && (o.models || []).length > 1 ? esc(modelName(m.model)) + (m.tok_s ? ' · ' : '') : ''}${m.tok_s ? m.tok_s.toFixed(1) + ' tok/s' : ''}</span>` : ''}<div class="msg-actions"><button type="button" class="icon-btn st" title="Copy" data-t="${esc(t.answer || m.content)}" onclick="copyText(this.dataset.t)">${ic('content_copy')}</button></div></div></div>`;
+    return `<div class="m bot"><img class="bot-avatar" src="/icon.svg" alt=""><div class="body"><div class="who">Clamor${m.stopped ? ' · stopped' : ''}</div>${thinkHtml(t.think, false, false, 'm' + i, cut)}${note}<div class="md">${md(t.answer)}</div>${sourcesHtml(m.sources)}${toolsHtml(m.tools)}${m.tok_s || m.model ? `<span class="meta">${m.model && (o.models || []).length > 1 ? esc(niceName(m.model)) + (m.tok_s ? ' · ' : '') : ''}${m.tok_s ? m.tok_s.toFixed(1) + ' tok/s' : ''}</span>` : ''}<div class="msg-actions"><button type="button" class="icon-btn st" title="Copy" data-t="${esc(t.answer || m.content)}" onclick="copyText(this.dataset.t)">${ic('content_copy')}</button></div></div></div>`;
   }
   const mine = chatId !== 'group' || !m.by || m.by === me.name;
   const f = splitFiles(m.content);
@@ -1849,18 +1870,19 @@ window.modelPicker = () => {
   if (!ms.length || isPrivate(chatId)) return go('models');
   const cur = chatModel();
   const auto = ms.length > 1 ? `<button class="item st" onclick='pickModel("auto")'>${ic(cur?.auto ? 'check_circle' : 'bolt', 'lead-icon')}<div class="text"><span class="h">Auto</span><span class="s">Quick questions to the fastest model, harder ones (code, maths, documents, long questions) to the most capable. Each reply says which answered.</span></div></button>` : '';
-  const rows = auto + ms.map(x => `<button class="item st" onclick='pickModel(${js(x.name)})'>${ic(x.name === cur?.name ? 'check_circle' : 'neurology', 'lead-icon')}<div class="text"><span class="h">${esc(modelName(x.name))}</span><span class="s">${x.state === 'ready' ? 'Ready' : x.state === 'loading' ? 'Starting…' : 'Failed'} · on ${esc(x.devices.map(dn).join(', ') || 'the coordinator')}${x.copies ? ` · ${plural(x.copies + 1, 'copy', 'copies')}` : ''}</span></div></button>`).join('');
+  const rows = auto + ms.map(x => `<button class="item st" onclick='pickModel(${js(x.name)})'>${ic(x.name === cur?.name ? 'check_circle' : 'neurology', 'lead-icon')}<div class="text"><span class="h">${esc(niceName(x.name))}</span><span class="s">${x.state === 'ready' ? 'Ready' : x.state === 'loading' ? 'Starting…' : 'Failed'} · on ${esc(x.devices.map(dn).join(', ') || 'the coordinator')}${x.copies ? ` · ${plural(x.copies + 1, 'copy', 'copies')}` : ''}</span></div></button>`).join('');
   overlay(`<h2>Model for this chat</h2><div class="body"><div class="body-s muted">${chatId === 'group' ? 'Everyone in the group chat gets answers from the model chosen here.' : 'New chats start with the model you chose last.'}</div><div class="list">${rows}</div>
     <div class="acts"><button class="btn text st" onclick="closeOverlay();go('models')">${ic('neurology')}Start or stop models</button><button class="btn filled st" onclick="closeOverlay()">Done</button></div></div>`);
 };
 window.pickModel = async name => {
-  try { const r = await api(chatUrl(chatId) + '/model', 'POST', { model: name }); chatModelOf[chatId] = r.model; me.last_model = r.model; closeOverlay(); renderChatHeader(); snack(name === 'auto' ? 'Auto: each question goes to the model that suits it' : 'This chat talks to ' + modelName(name)); }
+  try { const r = await api(chatUrl(chatId) + '/model', 'POST', { model: name }); chatModelOf[chatId] = r.model; me.last_model = r.model; closeOverlay(); renderChatHeader(); snack(name === 'auto' ? 'Auto: each question goes to the model that suits it' : 'This chat talks to ' + niceName(r.model || name)); }
   catch (e) { snack(String(e.message || e)); }
 };
 function renderChatHeader() {
+  renderThinkButton(); // depends on this chat's model
   const m = chatModel(), last = o.speeds.length ? o.speeds[o.speeds.length - 1] : null;
   $('mc-dot').className = 'live ' + (!m ? '' : m.state === 'ready' ? 'ok' : m.state === 'loading' ? 'warn' : '');
-  $('mc-text').innerHTML = m ? `${m.auto ? 'Auto' : esc(modelName(m.name))}<span class="tps">${last ? ' · ' + last.toFixed(0) + ' tok/s' : ''}</span>` : 'No model running';
+  $('mc-text').innerHTML = m ? `${m.auto ? 'Auto' : esc(niceName(m.name))}<span class="tps">${last ? ' · ' + last.toFixed(0) + ' tok/s' : ''}</span>` : 'No model running';
   const h = o.health, [head] = healthText(), used = (m && m.need_bytes) || 0, pooled = Math.max(o.memory.pooled_bytes, used, 1);
   const tone = h.status === 'good' ? 'var(--ok)' : h.status === 'problem' ? 'var(--error)' : 'var(--warn)';
   const here = me.device && nodes[me.device];
@@ -1935,11 +1957,11 @@ async function refresh() {
     const wantPlan = !plan || Date.now() - lastPlan > 15000 || screen === 'models';
     const [ov, ro, ppl, pend, , jn, pl] = await Promise.all([
       api('/api/overview'), api('/api/roster'), api('/api/people'), api('/api/login/pending'),
-      screen === 'swarm' ? api('/api/swarm/map').then(m => { map = m; }).catch(() => {}) : null,
+      screen === 'swarm' ? api('/api/swarm/map').then(m => { map = m; learnNames(m.models); m.devices.forEach(d => learnNames(d.models)); }).catch(() => {}) : null,
       me.role === 'member' ? { joins: [] } : api('/api/joins').catch(() => ({ joins: [] })),
       wantPlan ? api('/api/plan?' + q).catch(() => null) : null]);
     handovers = (await api('/api/handovers').catch(() => ({ handovers: [] }))).handovers || [];
-    o = ov; roster = ro; people = ppl.people; pending = pend.pending; joins = jn.joins;
+    o = ov; roster = ro; learnNames(ov.models); learnNames([ov.model]); people = ppl.people; pending = pend.pending; joins = jn.joins;
     renderThinkButton();
     if (pl) { plan = pl; lastPlan = Date.now(); }
     nodes = Object.fromEntries(roster.nodes.map(n => [n.id, n]));

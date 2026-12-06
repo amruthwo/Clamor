@@ -616,7 +616,7 @@ async fn swarm_map(State(shared): State<Shared>) -> Json<Value> {
     // one at a time, with the models' names to switch between them.
     let model_json = |sw: &crate::coordinator::Swarm, p: &pipeline::Pipeline| {
         json!({
-            "name": p.model, "n_layer": p.n_layer, "ready": p.ready(), "failure": p.failure(),
+            "name": p.model, "display": crate::models::display_name(&p.model), "n_layer": p.n_layer, "ready": p.ready(), "failure": p.failure(),
             "stages": p.stages.iter().map(|s| json!({ "node": s.node, "layers": [s.layer_start, s.layer_end], "status": s.status, "need_bytes": s.need_bytes, "device": s.device })).collect::<Vec<_>>(),
             "busy": p.head.as_ref().map(|h| h.active()).unwrap_or(0),
             // Where the time goes, per word lately: each device's part, and the whole trip round
@@ -650,7 +650,7 @@ async fn swarm_map(State(shared): State<Shared>) -> Json<Value> {
                 "id": id,
                 "online": e.tx.is_some() || *id == sw.coordinator,
                 "budget_bytes": crate::neighbour::ram_budget(&e.report.policy, e.report.info.ram_available_bytes, e.report.info.ram_total_bytes),
-                "models": e.models.iter().map(|m| json!({ "name": m.name, "size": m.size, "only_copy": alone.contains(&m.id) })).collect::<Vec<_>>(),
+                "models": e.models.iter().map(|m| json!({ "name": m.name, "display": crate::models::display_name(&m.name), "size": m.size, "only_copy": alone.contains(&m.id) })).collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -1824,7 +1824,7 @@ async fn overview(State(shared): State<Shared>, Extension(caller): Extension<Cal
             }
         }
         if person.as_deref() == Some(caller.person.as_str()) {
-            let in_model = sw.pipeline().is_some_and(|p| p.stages.iter().any(|s| &s.node == id));
+            let in_model = sw.pipelines.iter().any(|p| p.stages.iter().any(|s| &s.node == id && s.layer_end > s.layer_start));
             mine.push(json!({ "id": id, "state": e.state, "paused": e.paused, "in_model": in_model, "policy": e.report.policy }));
         }
     }
@@ -1832,7 +1832,7 @@ async fn overview(State(shared): State<Shared>, Extension(caller): Extension<Cal
         let state = if p.failure().is_some() { "failed" } else if p.ready() { "ready" } else { "loading" };
         // What the person's answer settings can do with this model.
         let tok = p.tokenizer.as_deref();
-        json!({ "name": p.model, "state": state, "failure": p.failure(), "devices": p.stages.iter().map(|s| s.node.0.clone()).collect::<Vec<_>>(), "need_bytes": p.stages.iter().map(|s| s.need_bytes).sum::<u64>(),
+        json!({ "name": p.model, "display": crate::models::display_name(&p.model), "state": state, "failure": p.failure(), "devices": p.stages.iter().map(|s| s.node.0.clone()).collect::<Vec<_>>(), "need_bytes": p.stages.iter().map(|s| s.need_bytes).sum::<u64>(),
             "can_skip_thinking": tok.is_some_and(clamor_engine_ggml::template_can_skip_thinking),
             "thinks": tok.is_some_and(|t| t.chat_template.as_deref().is_some_and(|c| c.contains("<think>"))),
             "uses_tools": tok.is_some_and(clamor_engine_ggml::template_supports_tools),
@@ -1854,29 +1854,40 @@ async fn overview(State(shared): State<Shared>, Extension(caller): Extension<Cal
                 "kept": p.local_stats.as_ref().map(|s| s.kept.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
             })) })
     });
-    let status = match sw.pipeline() {
-        Some(p) if p.failure().is_some() => "problem",
+    // Any running model that failed needs attention (not only the first).
+    let failed = sw.models().into_iter().find(|p| p.failure().is_some()).map(|p| json!({ "name": p.model, "display": crate::models::display_name(&p.model), "failure": p.failure() }));
+    // Memory every running model takes, copies included (the Swarm screen's bar).
+    let used: u64 = sw.pipelines.iter().filter(|p| p.failure().is_none()).flat_map(|p| p.stages.iter()).map(|s| s.need_bytes).sum();
+    let status = match &failed {
+        Some(_) => "problem",
         _ if up == 0 => "problem",
         _ if paused > 0 || up < total => "partly",
         _ => "good",
     };
     Json(json!({
         "swarm": sw.name,
-        "health": { "status": status, "online": up, "total": total, "paused": paused },
+        "health": { "status": status, "online": up, "total": total, "paused": paused, "failed": failed },
         "people": { "here": here, "total": sw.auth.profile.people.len() },
         "model": model,
         // Every running model, for the chat's model picker (copies counted, not listed).
         "models": sw.models().iter().map(|p| json!({
             "name": p.model,
+            "display": crate::models::display_name(&p.model),
             "epoch": p.epoch,
             "state": if p.failure().is_some() { "failed" } else if p.ready() { "ready" } else { "loading" },
+            "failure": p.failure(),
+            // What a person's answer settings can do with it (the chat's model, not only the first).
+            "can_skip_thinking": p.tokenizer.as_deref().is_some_and(clamor_engine_ggml::template_can_skip_thinking),
+            "thinks": p.tokenizer.as_deref().is_some_and(|t| t.chat_template.as_deref().is_some_and(|c| c.contains("<think>"))),
+            "uses_tools": p.tokenizer.as_deref().is_some_and(clamor_engine_ggml::template_supports_tools),
+            "request_settings": p.request_settings,
             "devices": p.stages.iter().filter(|s| s.layer_end > s.layer_start).map(|s| s.node.0.clone()).collect::<Vec<_>>(),
             // Memory it uses (the chat header's memory widget reads it from here).
             "need_bytes": p.stages.iter().map(|s| s.need_bytes).sum::<u64>(),
             "copies": sw.pipelines.iter().filter(|c| c.group == p.group && c.epoch != p.epoch && c.ready()).count(),
         })).collect::<Vec<_>>(),
         "speeds": sw.speeds.iter().map(|(_, s)| s).collect::<Vec<_>>(),
-        "memory": { "pooled_bytes": pooled },
+        "memory": { "pooled_bytes": pooled, "used_bytes": used },
         "mine": mine,
     }))
 }

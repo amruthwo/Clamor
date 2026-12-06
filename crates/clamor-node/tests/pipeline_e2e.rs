@@ -1682,6 +1682,11 @@ fn chats_and_apps_pick_their_model() {
     // when the list left it out.
     let (_, o) = http(portal, "GET", "/api/overview", None);
     assert!(o["models"].as_array().unwrap().iter().all(|m| m["need_bytes"].as_u64().is_some_and(|b| b > 0)), "{o}");
+    // The Swarm screen's memory bar counts every running model (it counted the first only), and
+    // each model has a name for people and says what it can do (the chat's model, not the first).
+    let sum: u64 = o["models"].as_array().unwrap().iter().map(|m| m["need_bytes"].as_u64().unwrap()).sum();
+    assert_eq!(o["memory"]["used_bytes"].as_u64(), Some(sum), "{o}");
+    assert!(o["models"].as_array().unwrap().iter().all(|m| m["display"].is_string() && m["uses_tools"].is_boolean() && m["can_skip_thinking"].is_boolean()), "{o}");
     // The swarm map describes each running model (it showed only the first): which device runs
     // which, and "if a leaves" answers for the model asked about.
     let (_, map) = http(portal, "GET", "/api/swarm/map", None);
@@ -1716,6 +1721,9 @@ fn chats_and_apps_pick_their_model() {
         let (_, o) = http(portal, "GET", "/api/overview", None);
         o["models"].as_array().is_some_and(|m| m.iter().any(|x| x["name"] == "other.gguf" && x["state"] == "failed"))
     });
+    // Health notices it, though it is not the first model.
+    let (_, o) = http(portal, "GET", "/api/overview", None);
+    assert_eq!((o["health"]["status"].as_str(), o["health"]["failed"]["name"].as_str()), (Some("problem"), Some("other.gguf")), "{o}");
     let (_, _, done) = chat_send(portal, "group", "Still there?");
     assert!(done["error"].as_str().is_some_and(|e| e.contains("failed")), "the chat's own model answers (or says why): {done}");
     // Back to tiny: it answers.

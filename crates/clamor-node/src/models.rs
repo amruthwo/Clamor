@@ -56,6 +56,31 @@ pub fn find(id: &str) -> Option<&'static CatalogModel> {
     catalog().iter().find(|m| m.id == id)
 }
 
+/// A model file's name for people: the catalog's ("Qwen2.5 0.5B Instruct · Q8_0"), else the file
+/// name tidied ("google_gemma-3-4b-it-Q8_0.gguf" -> "google gemma 3 4b it · Q8_0"). Apps keep
+/// using the file name (without .gguf): it is what they ask for.
+pub fn display_name(file: &str) -> String {
+    let base = std::path::Path::new(file).file_name().and_then(|f| f.to_str()).unwrap_or(file);
+    if let Some((m, f)) = catalog().iter().find_map(|m| m.files.iter().find(|f| f.file.eq_ignore_ascii_case(base)).map(|f| (m, f))) {
+        return format!("{} · {}", m.name, f.quant);
+    }
+    let stem = base.strip_suffix(".gguf").or_else(|| base.strip_suffix(".GGUF")).unwrap_or(base);
+    // The quantization: the last part that looks like one (Q4_K_M, q8_0, IQ3_XS, F16, BF16, MXFP4).
+    let is_quant = |p: &str| {
+        let u = p.to_ascii_uppercase();
+        ["F16", "BF16", "F32", "MXFP4"].contains(&u.as_str()) || ((u.starts_with('Q') || u.starts_with("IQ")) && u.chars().any(|c| c.is_ascii_digit()) && u.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    };
+    let (rest, quant) = match stem.rfind(['-', '.']) {
+        Some(i) if is_quant(&stem[i + 1..]) => (&stem[..i], Some(stem[i + 1..].to_ascii_uppercase())),
+        _ => (stem, None),
+    };
+    let words = rest.replace(['-', '_'], " ");
+    match quant {
+        Some(q) => format!("{words} · {q}"),
+        None => words,
+    }
+}
+
 impl CatalogModel {
     /// Whether this Clamor can run it, and why not.
     pub fn support(&self) -> std::result::Result<(), String> {
@@ -278,6 +303,17 @@ fn fetch(url: &str, dir: &Path, f: &CatalogFile, cancel: &AtomicBool) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_files_get_names_people_can_read() {
+        assert_eq!(display_name("smollm2-360m-instruct-q8_0.gguf"), "SmolLM2 360M Instruct · Q8_0");
+        assert_eq!(display_name("google_gemma-3-4b-it-Q8_0.gguf"), "Gemma 3 4B · Q8_0");
+        // Not in the catalog: the file name, tidied.
+        assert_eq!(display_name("acme_tiny-chat-7b-it-q4_k_m.gguf"), "acme tiny chat 7b it · Q4_K_M");
+        assert_eq!(display_name("Foo3.5-0.8B.IQ3_XS.gguf"), "Foo3.5 0.8B · IQ3_XS");
+        assert_eq!(display_name("my-model.gguf"), "my model");
+        assert_eq!(display_name("bar-oss-20b-MXFP4.gguf"), "bar oss 20b · MXFP4");
+    }
 
     /// The catalog parses, every model has files with sizes and hashes, and the models the
     /// engine can run include the ones Clamor was checked with.

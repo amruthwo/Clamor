@@ -169,6 +169,11 @@ pub fn fit_prompt(tok: &Tokenizer, mut msgs: Vec<ChatMessage>, opts: &ChatOption
             Ok(p) if p.len() <= budget => break p,
             Ok(_) if msgs.len() > keep_system + 1 => {
                 msgs.remove(keep_system);
+                // A conversation starts with the person, never with a reply to a question no
+                // longer there (strict templates such as Gemma 3's refuse that).
+                while msgs.len() > keep_system + 1 && msgs[keep_system].role != "user" {
+                    msgs.remove(keep_system);
+                }
             }
             Ok(_) if keep_system == 1 => {
                 msgs.remove(0);
@@ -550,6 +555,22 @@ mod tool_tests {
         assert_eq!(find_tool(&tools, "read_file").unwrap().server, "files");
         assert!(find_tool(&tools, "add_item").is_none(), "two servers have it");
         assert!(find_tool(&tools, "nope").is_none());
+    }
+
+    /// Trimming a long chat to fit the context removed the oldest messages one by one, and could
+    /// leave a reply first, which strict templates (Gemma 3) refuse.
+    #[test]
+    fn a_trimmed_chat_starts_with_the_person() {
+        let strict = "{%- if messages[0]['role'] == 'system' -%}{%- set loop_messages = messages[1:] -%}{%- else -%}{%- set loop_messages = messages -%}{%- endif -%}{%- for message in loop_messages -%}{%- if (message['role'] == 'user') != (loop.index0 % 2 == 0) -%}{{ raise_exception('Conversation roles must alternate user/assistant/user/assistant/...') }}{%- endif -%}<{{ message['role'] }}>{{ message['content'] }}{%- endfor -%}";
+        let bytes: Vec<String> = (0u8..=255).map(|b| if b.is_ascii_graphic() { (b as char).to_string() } else { format!("<0x{b:02X}>") }).collect();
+        let mut tok = Tokenizer::from_parts(bytes, &[], vec![1; 256], "gpt2").unwrap();
+        tok.chat_template = Some(strict.into());
+        let m = |r: &str, c: &str| ChatMessage::new(r, c);
+        let msgs = vec![m("system", "S"), m("user", &"q".repeat(40)), m("assistant", "a1"), m("user", "q2"), m("assistant", "a2"), m("user", "q3")];
+        // Room for the system message and the last three, not the first question: without the
+        // fix the prompt began with the reply "a1".
+        let p = fit_prompt(&tok, msgs, &ChatOptions::default(), 2 * 40).expect("fits");
+        assert_eq!(tok.decode(&p, false), "<user>q2<assistant>a2<user>q3");
     }
 
     #[test]

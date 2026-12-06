@@ -241,7 +241,31 @@ pub fn encode_chat_with_tools(tok: &Tokenizer, messages: &[ChatMessage], tools: 
 }
 
 /// `encode_chat` with options (tools, thinking on or off).
+/// Two messages from the same side in a row (user, user or assistant, assistant), joined into
+/// one, separated by a blank line. They happen in Clamor (a reply that failed is left out, so the
+/// question before it and the next one meet; in a group chat two people write before the model
+/// answers), and strict templates (Gemma 3, Mistral) refuse them outright: "Conversation roles
+/// must alternate user/assistant/user/assistant/...". Messages carrying tool calls, tool results
+/// and system messages are left as they are.
+pub fn taking_turns(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    let mut out: Vec<ChatMessage> = Vec::with_capacity(messages.len());
+    for m in messages {
+        let joinable = |a: &ChatMessage| matches!(a.role.as_str(), "user" | "assistant") && a.tool_calls.is_none();
+        match out.last_mut() {
+            Some(last) if last.role == m.role && joinable(last) && joinable(m) => {
+                if !last.content.is_empty() && !m.content.is_empty() {
+                    last.content.push_str("\n\n");
+                }
+                last.content.push_str(&m.content);
+            }
+            _ => out.push(m.clone()),
+        }
+    }
+    out
+}
+
 pub fn encode_chat_opts(tok: &Tokenizer, messages: &[ChatMessage], opts: &ChatOptions) -> Result<Vec<u32>> {
+    let messages = &taking_turns(messages)[..];
     let tools = opts.tools.as_ref();
     let name = |id: Option<u32>| id.map(|i| tok.decode(&[i], false)).unwrap_or_default();
     let (bos, eos) = (name(tok.bos), name(tok.eos));
@@ -293,6 +317,30 @@ mod tests {
     fn chatml_fallback() {
         let s = render(None, &[ChatMessage::new("user", "Hi")], "", "").unwrap();
         assert_eq!(s, "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n");
+    }
+
+    /// Gemma 3's check (its template, lines 1-19, trimmed to what matters here).
+    pub const STRICT: &str = "{%- if messages[0]['role'] == 'system' -%}{%- set loop_messages = messages[1:] -%}{%- else -%}{%- set loop_messages = messages -%}{%- endif -%}{%- for message in loop_messages -%}{%- if (message['role'] == 'user') != (loop.index0 % 2 == 0) -%}{{ raise_exception('Conversation roles must alternate user/assistant/user/assistant/...') }}{%- endif -%}<{{ message['role'] }}>{{ message['content'] }}{%- endfor -%}";
+
+    /// A failed reply is left out of what the model sees, so two questions meet; strict templates
+    /// refused that, and every later message in the chat failed the same way.
+    #[test]
+    fn messages_from_the_same_side_are_joined() {
+        let bytes: Vec<String> = (0u8..=255).map(|b| if b.is_ascii_graphic() { (b as char).to_string() } else { format!("<0x{b:02X}>") }).collect();
+        let mut tok = Tokenizer::from_parts(bytes, &[], vec![1; 256], "gpt2").unwrap();
+        tok.chat_template = Some(STRICT.into());
+        let m = |r: &str, c: &str| ChatMessage::new(r, c);
+        let msgs = [m("system", "Be brief."), m("user", "Hi"), m("assistant", "Hello!"), m("user", "First?"), m("user", "Second?")];
+        assert!(render(Some(STRICT), &msgs, "", "").unwrap_err().to_string().contains("must alternate"), "the template is strict");
+        encode_chat_opts(&tok, &msgs, &ChatOptions::default()).expect("joined, then rendered");
+        assert_eq!(render(Some(STRICT), &taking_turns(&msgs), "", "").unwrap(), "<user>Hi<assistant>Hello!<user>First?\n\nSecond?");
+        // Group chat: two people before the reply; two replies in a row; empty ones add no gap.
+        let joined = taking_turns(&[m("user", "Ann: a"), m("user", "Bo: b"), m("assistant", "x"), m("assistant", ""), m("assistant", "y")]);
+        assert_eq!(joined, vec![m("user", "Ann: a\n\nBo: b"), m("assistant", "x\n\ny")]);
+        // Tool calls and results stay as they are.
+        let call = ChatMessage { tool_calls: Some(vec![serde_json::json!({})]), ..m("assistant", "") };
+        let turns = [m("user", "q"), call.clone(), m("tool", "r1"), m("tool", "r2"), m("assistant", "a")];
+        assert_eq!(taking_turns(&turns), turns.to_vec());
     }
 
     #[test]

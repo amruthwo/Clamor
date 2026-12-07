@@ -4,6 +4,8 @@
   verified.
 - [Connecting apps](api.md): the OpenAI-compatible API, API keys, and examples.
 - [Models](models.md): finding, downloading and running models; what Clamor runs today.
+- [Pictures](vision.md): asking about photos, screenshots and scans; which models can see, and
+  where pictures are kept.
 - [Embedding models and long documents](embeddings.md): search vectors for apps
   (`/v1/embeddings`), and how chats answer questions about documents too long to read whole.
 - [Faster replies with a draft model](speculative-decoding.md): speculative decoding, when it helps and how to turn it off.

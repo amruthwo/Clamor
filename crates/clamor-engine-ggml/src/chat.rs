@@ -8,6 +8,7 @@
 //! writes them. Message text must not be: if any message contains text that looks like a
 //! control token (say a user types `<|im_end|>`), those messages are tokenized as plain text
 //! and spliced in, so the text cannot forge a turn boundary.
+use std::ops::Range;
 use crate::tokenizer::Tokenizer;
 use crate::{Error, Result};
 use minijinja::{Environment, ErrorKind, Value};
@@ -31,6 +32,43 @@ pub struct ChatMessage {
     /// (Phi-4-mini); set by `encode_chat_opts`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<String>,
+    /// Pictures in this message, ahead of its text: how many image words each takes (the image
+    /// encoder's output rows). Their places are given by `encode_chat_layout`.
+    #[serde(skip)]
+    pub pictures: Vec<u32>,
+}
+
+/// How a model marks a picture in its prompt (from its vocabulary).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PictureMarks {
+    /// Gemma 3: "\n\n<start_of_image>" words "<end_of_image>\n\n".
+    Gemma3 { start: u32, end: u32, pad: u32 },
+}
+
+impl PictureMarks {
+    pub fn of(tok: &Tokenizer) -> Option<PictureMarks> {
+        if let (Some(start), Some(end)) = (tok.token_id("<start_of_image>"), tok.token_id("<end_of_image>")) {
+            let pad = tok.token_id("<image_soft_token>").unwrap_or(0);
+            return Some(PictureMarks::Gemma3 { start, end, pad });
+        }
+        None
+    }
+
+    /// A picture of `n` image words: its tokens, and where in them the words go.
+    fn tokens(self, tok: &Tokenizer, n: u32) -> (Vec<u32>, Range<usize>) {
+        match self {
+            PictureMarks::Gemma3 { start, end, pad } => {
+                let nl = tok.encode("\n\n", false);
+                let mut t = nl.clone();
+                t.push(start);
+                let at = t.len();
+                t.extend(std::iter::repeat_n(pad, n as usize));
+                t.push(end);
+                t.extend(nl);
+                (t, at..at + n as usize)
+            }
+        }
+    }
 }
 
 impl ChatMessage {
@@ -314,6 +352,8 @@ pub fn taking_turns(messages: &[ChatMessage]) -> Vec<ChatMessage> {
                     last.content.push_str("\n\n");
                 }
                 last.content.push_str(&m.content);
+                // Pictures stay in order, ahead of the joined text.
+                last.pictures.extend_from_slice(&m.pictures);
             }
             _ => out.push(m.clone()),
         }
@@ -322,6 +362,16 @@ pub fn taking_turns(messages: &[ChatMessage]) -> Vec<ChatMessage> {
 }
 
 pub fn encode_chat_opts(tok: &Tokenizer, messages: &[ChatMessage], opts: &ChatOptions) -> Result<Vec<u32>> {
+    encode_chat_layout(tok, messages, opts).map(|(t, _)| t)
+}
+
+/// `encode_chat_opts`, and where the messages' pictures are: one range of positions per
+/// picture, in order, for the image encoder's rows.
+pub fn encode_chat_layout(tok: &Tokenizer, messages: &[ChatMessage], opts: &ChatOptions) -> Result<(Vec<u32>, Vec<Range<u32>>)> {
+    let marks = PictureMarks::of(tok);
+    if marks.is_none() && messages.iter().any(|m| !m.pictures.is_empty()) {
+        return Err(Error::Ggml("this model cannot see pictures".into()));
+    }
     let mut messages = taking_turns(messages);
     // Templates that read the tools from the system message (Phi-4-mini: `'tools' in message`).
     if let Some(list) = opts.tools.as_ref().and_then(|t| t.as_array()).filter(|_| tok.chat_template.as_deref().is_some_and(|t| t.contains("'tools' in message"))) {
@@ -360,9 +410,10 @@ pub fn encode_chat_opts(tok: &Tokenizer, messages: &[ChatMessage], opts: &ChatOp
         }
     };
     let forged = |m: &ChatMessage| forged_text(&m.content);
-    if !messages.iter().any(forged) {
+    // Pictures are spliced in like message texts (below).
+    if !messages.iter().any(forged) && messages.iter().all(|m| m.pictures.is_empty()) {
         let with_calls: Vec<ChatMessage> = messages.iter().map(|m| ChatMessage { content: format!("{}{}", m.content, calls_text(m)), ..m.clone() }).collect();
-        return Ok(tok.encode(&render_for_model(template, &with_calls, opts, &bos, &eos, true)?, true));
+        return Ok((tok.encode(&render_for_model(template, &with_calls, opts, &bos, &eos, true)?, true), Vec::new()));
     }
     // Render with sentinels in place of the message texts, then tokenize the template parts
     // with control tokens and the message texts without.
@@ -370,17 +421,24 @@ pub fn encode_chat_opts(tok: &Tokenizer, messages: &[ChatMessage], opts: &ChatOp
     let masked: Vec<ChatMessage> = messages.iter().enumerate().map(|(i, m)| ChatMessage { content: format!("{}{}", sentinel(i), calls_text(m)), ..m.clone() }).collect();
     let mut rest = render_for_model(template, &masked, opts, &bos, &eos, true)?;
     let mut out = Vec::new();
+    let mut spans = Vec::new();
     for (i, m) in messages.iter().enumerate() {
         let s = sentinel(i);
         let Some(at) = rest.find(&s) else {
             return Err(Error::Ggml("chat template dropped or altered a message; cannot tokenize it safely".into()));
         };
         out.extend(tok.encode(&rest[..at], true));
+        for &n in &m.pictures {
+            let (t, words) = marks.expect("checked above").tokens(tok, n);
+            let base = out.len();
+            out.extend(t);
+            spans.push((base + words.start) as u32..(base + words.end) as u32);
+        }
         out.extend(tok.encode(&m.content, false));
         rest = rest[at + s.len()..].to_string();
     }
     out.extend(tok.encode(&rest, true));
-    Ok(out)
+    Ok((out, spans))
 }
 
 #[cfg(test)]

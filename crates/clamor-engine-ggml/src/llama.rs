@@ -600,6 +600,22 @@ impl Default for StageOptions {
     }
 }
 
+/// A picture's place in a request: the image encoder's output rows (`n * n_embd` f32, one row per
+/// image word) replace the token embeddings at positions `at..at + n` (head only).
+#[derive(Debug, Clone)]
+pub struct PictureRows {
+    pub at: u32,
+    pub rows: Vec<f32>,
+}
+
+/// What a stage knows about a request's prompt beyond its words: where pictures are (each one's
+/// words attend to each other both ways), and on the head, the pictures' rows.
+#[derive(Debug, Clone, Default)]
+struct Layout {
+    spans: Vec<Range<u32>>,
+    pictures: Vec<PictureRows>,
+}
+
 pub enum LlamaInput<'a> {
     /// Head only.
     Tokens(&'a [u32]),
@@ -788,7 +804,9 @@ pub struct LlamaStage {
     /// The allocator's plan was made for a traced graph. ggml reuses a plan while the node
     /// count matches, but a traced graph keeps every layer's output and orders its nodes
     /// differently: switching kinds needs a new plan (reusing it gave wrong values or a crash).
-    galloc_traced: bool,
+    /// The kind of graph the allocator was last reserved for: (traced, with picture rows).
+    galloc_shape: (bool, bool),
+    layouts: HashMap<u64, Layout>,
     /// CPU worker threads, created once with the stage (null for GPU backends).
     threadpool: *mut sys::ggml_threadpool,
     w_ctx: *mut sys::ggml_context,
@@ -1074,7 +1092,8 @@ impl LlamaStage {
                 prefill_chunk: if opts.prefill_chunk == 0 { DEFAULT_PREFILL_CHUNK } else { opts.prefill_chunk },
                 backend,
                 galloc: sys::ggml_gallocr_new(sys::ggml_backend_get_default_buffer_type(backend)),
-                galloc_traced: false,
+                galloc_shape: (false, false),
+                layouts: HashMap::new(),
                 threadpool,
                 w_ctx: sys::ggml_init(sys::ggml_init_params {
                     mem_size: sys::ggml_tensor_overhead() * (names.len() + 1),
@@ -1360,6 +1379,55 @@ impl LlamaStage {
     /// Free `request`'s KV cache. Unknown ids are ignored.
     pub fn release(&mut self, request: u64) {
         self.caches.remove(&request);
+        self.layouts.remove(&request);
+    }
+
+    /// Where a request's pictures are (positions): each picture's words see each other both
+    /// ways, and no prompt chunk splits one. Every stage needs this before the request's data.
+    pub fn set_spans(&mut self, request: u64, spans: Vec<Range<u32>>) {
+        self.layouts.entry(request).or_default().spans = spans;
+    }
+
+    /// The head's pictures for a request (the image encoder's rows). Their positions become
+    /// spans too.
+    pub fn set_pictures(&mut self, request: u64, pictures: Vec<PictureRows>) -> Result<()> {
+        let e = self.hp.n_embd as usize;
+        for p in &pictures {
+            if p.rows.is_empty() || p.rows.len() % e != 0 {
+                return Err(Error::Ggml(format!("a picture's rows ({} values) are not whole rows of {e}", p.rows.len())));
+            }
+        }
+        let l = self.layouts.entry(request).or_default();
+        for p in &pictures {
+            let span = p.at..p.at + (p.rows.len() / e) as u32;
+            if !l.spans.contains(&span) {
+                l.spans.push(span);
+            }
+        }
+        l.pictures = pictures;
+        Ok(())
+    }
+
+    /// Chunk ends for a prompt of `n` words from `pos`: at most `chunk` each, except that no
+    /// picture is cut (a chunk grows to hold a picture that starts it).
+    fn chunk_ends(&self, request: u64, pos: u32, n: usize, chunk: usize) -> Vec<usize> {
+        let spans = self.layouts.get(&request).map(|l| l.spans.clone()).unwrap_or_default();
+        let mut ends = Vec::new();
+        let mut start = 0usize;
+        while start < n {
+            let mut end = (start + chunk).min(n);
+            for s in &spans {
+                let (a, b) = (s.start as usize, s.end as usize);
+                let p = pos as usize;
+                // A picture across the cut: cut before it, or, if it starts this chunk, after it.
+                if a < p + end && p + end < b {
+                    end = if a > p + start { a - p } else { (b - p).min(n) };
+                }
+            }
+            ends.push(end);
+            start = end;
+        }
+        ends
     }
 
     /// Run this stage's layers on a batch of tokens starting at position `pos`.
@@ -1484,8 +1552,8 @@ impl LlamaStage {
             return self.run_batch(request, pos, input, logits, trace, part);
         }
         let (mut hidden, mut all_logits, mut last) = (Vec::new(), Vec::new(), None);
-        for start in (0..n).step_by(chunk) {
-            let end = (start + chunk).min(n);
+        let mut start = 0;
+        for end in self.chunk_ends(request, pos, n, chunk) {
             let part_in = match &input {
                 LlamaInput::Tokens(t) => LlamaInput::Tokens(&t[start..end]),
                 LlamaInput::Hidden(h) => LlamaInput::Hidden(&h[start * e..end * e]),
@@ -1498,6 +1566,7 @@ impl LlamaStage {
                 LlamaOutput::Logits(l) => last = Some(l),
                 LlamaOutput::Embedding(_) => unreachable!("embedding models are not chunked"),
             }
+            start = end;
         }
         let out = if tail {
             LlamaOutput::Logits(if logits == Logits::All { all_logits } else { last.unwrap_or_default() })
@@ -1592,6 +1661,28 @@ impl LlamaStage {
             _ => None,
         };
 
+        // Pictures in this batch (head): which rows keep their word's embedding (1) and which
+        // take a picture's row instead (0, the row in `pic`).
+        let pictures = match (&input, self.layouts.get(&request)) {
+            (LlamaInput::Tokens(_), Some(l)) if l.pictures.iter().any(|p| p.at < pos + n && p.at + (p.rows.len() / e as usize) as u32 > pos) => {
+                let (eu, n) = (e as usize, n as usize);
+                let (mut keep, mut pic) = (vec![1f32; n], vec![0f32; n * eu]);
+                for p in &l.pictures {
+                    for (k, row) in p.rows.chunks(eu).enumerate() {
+                        let at = p.at as usize + k;
+                        if at >= pos as usize && at < pos as usize + n {
+                            let i = at - pos as usize;
+                            keep[i] = 0.0;
+                            pic[i * eu..(i + 1) * eu].copy_from_slice(row);
+                        }
+                    }
+                }
+                Some((keep, pic))
+            }
+            _ => None,
+        };
+        let spans: Vec<Range<u32>> = self.layouts.get(&request).map(|l| l.spans.clone()).unwrap_or_default();
+
         // Qwen4's stream mixers and n-gram block add many small nodes per layer.
         let graph_size = if self.hp.per_layer.hc > 0 { 384 } else { 128 } * self.blocks.len() + 128;
         unsafe {
@@ -1620,11 +1711,22 @@ impl LlamaStage {
             let hc_n = hp.per_layer.hc as i64;
             let sw = hp.stream_width() as i64;
             let mut ngram_in: Option<(T, T)> = None;
+            let mut pic_in: Option<(T, T)> = None;
             let (in_x, mut x, ple) = match &input {
                 LlamaInput::Tokens(_) => {
                     let ids = input_t(sys::ggml_type::GGML_TYPE_I32, n64, 1);
                     let x = sys::ggml_get_rows(ctx, self.tok_embd.unwrap(), ids);
                     let x = if hp.scales.embedding != 1.0 { sys::ggml_scale(ctx, x, hp.scales.embedding) } else { x };
+                    // Pictures: their rows replace the words' (not scaled: they are already in
+                    // the model's embedding space).
+                    let x = if pictures.is_some() {
+                        let keep = input_t(sys::ggml_type::GGML_TYPE_F32, 1, n64);
+                        let pic = input_t(sys::ggml_type::GGML_TYPE_F32, e, n64);
+                        pic_in = Some((keep, pic));
+                        sys::ggml_add(ctx, sys::ggml_mul(ctx, x, keep), pic)
+                    } else {
+                        x
+                    };
                     let ple = match self.ple {
                         Some([table, proj, norm]) => {
                             let nl = hp.n_layer as i64;
@@ -2124,11 +2226,14 @@ impl LlamaStage {
                     return Err(Error::Unsupported { device, op: crate::cstr(sys::ggml_op_desc(node)) });
                 }
             }
-            if trace != self.galloc_traced {
+            // A different kind of graph can have the same number of nodes as the last one: the
+            // allocator would reuse a plan that does not fit it.
+            let shape = (trace, pic_in.is_some());
+            if shape != self.galloc_shape {
                 if !sys::ggml_gallocr_reserve(self.galloc, gf) {
                     return Err(Error::Ggml("cannot allocate compute graph".into()));
                 }
-                self.galloc_traced = trace;
+                self.galloc_shape = shape;
             }
             if !sys::ggml_gallocr_alloc_graph(self.galloc, gf) {
                 return Err(Error::Ggml("cannot allocate compute graph".into()));
@@ -2146,6 +2251,10 @@ impl LlamaStage {
                 }
                 LlamaInput::Hidden(h) => sys::ggml_backend_tensor_set(in_x, h.as_ptr().cast(), 0, h.len() * 4),
             }
+            if let (Some((keep_t, pic_t)), Some((keep, pic))) = (pic_in, &pictures) {
+                sys::ggml_backend_tensor_set(keep_t, keep.as_ptr().cast(), 0, keep.len() * 4);
+                sys::ggml_backend_tensor_set(pic_t, pic.as_ptr().cast(), 0, pic.len() * 4);
+            }
             // Without attention layers these inputs are not in the graph and have no memory.
             if any_attention {
                 let positions: Vec<i32> = (pos..pos + n).map(|p| p as i32).collect();
@@ -2162,6 +2271,20 @@ impl LlamaStage {
                         mask[i * n_kv as usize + j] = f32::NEG_INFINITY;
                     }
                 }
+                // A picture's words see the whole picture, also past a sliding window (as Hugging
+                // Face's Gemma 3). Chunks never split a picture, so all of it is in this batch.
+                let see_pictures = |mask: &mut [f32]| {
+                    for sp in &spans {
+                        for i in 0..n as usize {
+                            if sp.contains(&(pos + i as u32)) {
+                                for j in sp.start..sp.end.min(n_kv as u32) {
+                                    mask[i * n_kv as usize + j as usize] = 0.0;
+                                }
+                            }
+                        }
+                    }
+                };
+                see_pictures(&mut mask);
                 // Each mask is a graph input only when a layer that uses it runs (a stage of only
                 // sliding-window layers has no full mask).
                 if any_full {
@@ -2180,6 +2303,7 @@ impl LlamaStage {
                             }
                         }
                     }
+                    see_pictures(&mut mask);
                     sys::ggml_backend_tensor_set(in_mask_swa, mask.as_ptr().cast(), 0, mask.len() * 4);
                 }
             }

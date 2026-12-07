@@ -1,7 +1,7 @@
 //! Writing a model's reply to a conversation, shared by the coordinator's dashboard (group and
 //! personal chats) and a device's own dashboard (private chats, whose ends run on the device).
 use clamor_engine_ggml::tools as tool_parse;
-use clamor_engine_ggml::{encode_chat_opts, ChatMessage, ChatOptions, Sampling, Tokenizer};
+use clamor_engine_ggml::{ChatMessage, ChatOptions, Sampling, Tokenizer};
 use clamor_transport::stage::{DoneReason, Event, HeadHandle};
 use serde::Serialize;
 use std::sync::Arc;
@@ -54,9 +54,15 @@ pub async fn run(head: HeadHandle, prompt: Vec<u32>, max_new: u32, tok: Option<A
 /// `Pipeline::request_settings`); None uses the pipeline's. `tok`: the model's tokenizer, to stop
 /// a reply that writes `INVISIBLE_RUN` invisible tokens in a row (None: token-id requests).
 #[allow(clippy::too_many_arguments)]
-pub async fn run_with(head: HeadHandle, prompt: Vec<u32>, max_new: u32, stop: Option<Arc<tokio::sync::Notify>>, sampling: Option<clamor_engine_ggml::Sampling>, tok: Option<Arc<Tokenizer>>, mut on_token: impl FnMut(&[u32])) -> Run {
+pub async fn run_with(head: HeadHandle, prompt: Vec<u32>, max_new: u32, stop: Option<Arc<tokio::sync::Notify>>, sampling: Option<clamor_engine_ggml::Sampling>, tok: Option<Arc<Tokenizer>>, on_token: impl FnMut(&[u32])) -> Run {
+    run_seeing(head, prompt, Seen::default(), max_new, stop, sampling, tok, on_token).await
+}
+
+/// `run_with`, with pictures in the prompt.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_seeing(head: HeadHandle, prompt: Vec<u32>, seen: Seen, max_new: u32, stop: Option<Arc<tokio::sync::Notify>>, sampling: Option<clamor_engine_ggml::Sampling>, tok: Option<Arc<Tokenizer>>, mut on_token: impl FnMut(&[u32])) -> Run {
     let t0 = Instant::now();
-    let (req, mut rx) = head.submit_with(prompt, max_new, sampling.map(|s| s.to_params()));
+    let (req, mut rx) = head.submit_full(prompt, max_new, seen.params(sampling), seen.inputs());
     let mut guard = CancelOnDrop { head: head.clone(), req, done: false };
     let mut tokens = Vec::new();
     let mut first_ms = None;
@@ -208,33 +214,72 @@ pub fn prompt_budget(n_ctx: u32) -> usize {
 
 /// `msgs` as a prompt (with `opts`: tools, thinking), the oldest messages dropped until it fits
 /// with room for a reply.
-pub fn fit_prompt(tok: &Tokenizer, mut msgs: Vec<ChatMessage>, opts: &ChatOptions, n_ctx: u32) -> Result<Vec<u32>, String> {
+pub fn fit_prompt(tok: &Tokenizer, msgs: Vec<ChatMessage>, opts: &ChatOptions, n_ctx: u32) -> Result<Vec<u32>, String> {
+    let n = msgs.len();
+    fit_prompt_seeing(tok, msgs, vec![Vec::new(); n], opts, n_ctx).map(|(p, _)| p)
+}
+
+/// `fit_prompt` for messages with pictures (`pics`: each message's, in order): the prompt, and
+/// the pictures that fit with where their image words are.
+pub fn fit_prompt_seeing(tok: &Tokenizer, mut msgs: Vec<ChatMessage>, mut pics: Vec<Vec<crate::pictures::PictureRef>>, opts: &ChatOptions, n_ctx: u32) -> Result<(Vec<u32>, Vec<(std::ops::Range<u32>, crate::pictures::PictureRef)>), String> {
     let mut keep_system = usize::from(msgs.first().is_some_and(|m| m.role == "system"));
     // Keep room for the reply: thinking models write hundreds of words before they answer.
     let budget = prompt_budget(n_ctx);
-    let prompt = loop {
-        match encode_chat_opts(tok, &msgs, opts) {
-            Ok(p) if p.len() <= budget => break p,
+    let drop = |msgs: &mut Vec<ChatMessage>, pics: &mut Vec<Vec<crate::pictures::PictureRef>>, i: usize| {
+        msgs.remove(i);
+        pics.remove(i);
+    };
+    let (prompt, spans) = loop {
+        match clamor_engine_ggml::encode_chat_layout(tok, &msgs, opts) {
+            Ok((p, s)) if p.len() <= budget => break (p, s),
             Ok(_) if msgs.len() > keep_system + 1 => {
-                msgs.remove(keep_system);
+                drop(&mut msgs, &mut pics, keep_system);
                 // A conversation starts with the person, never with a reply to a question no
                 // longer there (strict templates such as Gemma 3's refuse that).
                 while msgs.len() > keep_system + 1 && msgs[keep_system].role != "user" {
-                    msgs.remove(keep_system);
+                    drop(&mut msgs, &mut pics, keep_system);
                 }
             }
             Ok(_) if keep_system == 1 => {
-                msgs.remove(0);
+                drop(&mut msgs, &mut pics, 0);
                 keep_system = 0;
             }
-            Ok(p) => break p,
+            Ok((p, s)) => break (p, s),
             Err(e) => return Err(e.to_string()),
         }
     };
     if prompt.len() as u32 >= n_ctx {
         return Err(format!("that message alone is longer than the model's context ({n_ctx} tokens)"));
     }
-    Ok(prompt)
+    // The pictures in the prompt are those of the messages kept, in order (joining turns keeps
+    // their order too).
+    let kept: Vec<crate::pictures::PictureRef> = pics.into_iter().flatten().collect();
+    if kept.len() != spans.len() {
+        return Err("the pictures did not fit the chat template".into());
+    }
+    Ok((prompt, spans.into_iter().zip(kept).collect()))
+}
+
+/// A request's pictures: where their image words go, and the words (the encoder's rows).
+#[derive(Clone, Default)]
+pub struct Seen {
+    pub at: Vec<std::ops::Range<u32>>,
+    pub rows: Vec<Arc<Vec<f32>>>,
+}
+
+impl Seen {
+    /// The request's settings with the pictures' places added (every stage reads them).
+    fn params(&self, sampling: Option<Sampling>) -> Option<bytes::Bytes> {
+        if self.at.is_empty() {
+            return sampling.map(|s| s.to_params());
+        }
+        let mut v = sampling.map(|s| serde_json::to_value(s).unwrap_or_default()).unwrap_or_else(|| serde_json::json!({}));
+        v["pictures"] = serde_json::json!(self.at.iter().map(|r| [r.start, r.end]).collect::<Vec<_>>());
+        Some(serde_json::to_vec(&v).unwrap_or_default().into())
+    }
+    fn inputs(&self) -> Vec<clamor_transport::stage::InputRows> {
+        self.at.iter().zip(&self.rows).map(|(r, rows)| clamor_transport::stage::InputRows { at: r.start, rows: rows.as_ref().clone() }).collect()
+    }
 }
 
 /// Write the reply to `conv` (whose prompt is `prompt`) in its own task: progress goes to `tx`
@@ -245,6 +290,7 @@ pub fn spawn_reply(
     tok: Arc<Tokenizer>,
     n_ctx: u32,
     prompt: Vec<u32>,
+    seen: Seen,
     conv: crate::chats::Conversation,
     stop: Arc<tokio::sync::Notify>,
     sampling: Option<Sampling>,
@@ -257,7 +303,7 @@ pub fn spawn_reply(
         let (tx2, tok2, conv2) = (tx.clone(), tok.clone(), conv.clone());
         // All the room the context has left: a fixed cap (it was 1024) stopped thinking models
         // before they had finished thinking, so they never answered.
-        let r = run_with(head, prompt, room, Some(stop), sampling, Some(tok.clone()), move |tokens| {
+        let r = run_seeing(head, prompt, seen, room, Some(stop), sampling, Some(tok.clone()), move |tokens| {
             let text = crate::chats::tidy_reply(&conv2, &with_opening(opened, tok2.decode_reply(tokens)));
             tx2.send_replace(Progress { text, tokens: tokens.len() as u32, ..Default::default() });
         })

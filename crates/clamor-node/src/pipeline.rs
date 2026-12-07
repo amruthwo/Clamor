@@ -100,6 +100,10 @@ pub struct Pipeline {
     /// Every stage's device understands a request's own settings (Kind::Params frames); else
     /// requests use the pipeline's (older devices would reject the frame and break the ring).
     pub request_settings: bool,
+    /// The image encoder it sees pictures with (a file on the coordinator, which runs the start
+    /// of the model), when every stage's device understands pictures; None: it cannot see.
+    #[serde(skip)]
+    pub encoder: Option<std::path::PathBuf>,
     /// The model it is a copy of (that model's epoch; its own for the first): copies share the
     /// requests for it.
     pub group: u32,
@@ -566,6 +570,12 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
         0
     };
 
+    // Pictures: the model's image encoder on the coordinator (which runs the start of the model)
+    // takes its memory too, when there is room; without room the model runs, not seeing.
+    let encoder_file = if hp.embed.is_none() { crate::pictures::encoder_for(&shared.lock().unwrap().engine.models_dir, &req.model, &hp) } else { None };
+    let encoder_bytes = encoder_file.as_ref().and_then(|f| std::fs::metadata(f).ok()).map(|m| m.len() + crate::pictures::WORKING_BYTES).unwrap_or(0);
+    let mut with_encoder = encoder_file.is_some();
+
     // The planner's view of the devices (when it chooses the layout). If a stage it planned turns
     // out not to fit when sized exactly, that device is planned with less and the planner tries
     // again, rather than failing the start.
@@ -620,7 +630,10 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
             let sw = shared.lock().unwrap();
             let mut v = Vec::new();
             for (i, (node, a, b)) in layout.iter().enumerate() {
-                let m = stage_memory(sizes, &hp, *a..*b, i == 0, n_ctx)?;
+                let mut m = stage_memory(sizes, &hp, *a..*b, i == 0, n_ctx)?;
+                if i == 0 && with_encoder {
+                    m.working += encoder_bytes;
+                }
                 let e = sw.nodes.get(node).ok_or_else(|| anyhow!("unknown node {node}"))?;
                 // Replacing: the running models' stages here give their memory back. Adding:
                 // what other models still load here is not free.
@@ -642,6 +655,10 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
         };
         match fit_requests(&plans) {
             Ok(r) => break (layout, r, plans.iter().map(|(_, m, _)| Some(m.need(r))).collect()),
+            Err((0, why)) if with_encoder => {
+                println!("{}: no room for its image encoder on the coordinator ({why}): it will not see pictures", req.model);
+                with_encoder = false;
+            }
             Err((i, why)) => {
                 let Some(nodes) = planner_nodes.as_mut().filter(|_| replans < 4) else { bail!(why) };
                 let (node, m, budget) = &plans[i];
@@ -778,7 +795,10 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
             .fold(f64::INFINITY, f64::min);
         let speed_hint = if speed_hint.is_finite() { speed_hint } else { 0.0 };
         let group = req.group.unwrap_or(epoch);
-        let request_settings = layout.iter().all(|(n, _, _)| *n == sw.coordinator || sw.nodes.get(n).is_some_and(|e| e.build.as_ref().is_some_and(|b| b.features.iter().any(|f| f == "params"))));
+        let has = |feature: &str| layout.iter().all(|(n, _, _)| *n == sw.coordinator || sw.nodes.get(n).is_some_and(|e| e.build.as_ref().is_some_and(|b| b.features.iter().any(|f| f == feature))));
+        let request_settings = has("params");
+        // Pictures: the coordinator runs the start of the model, so the encoder must be there.
+        let encoder = encoder_file.filter(|_| with_encoder && request_settings && has("pictures"));
         sw.pipelines.push(Pipeline {
             model: req.model.clone(),
             epoch,
@@ -801,6 +821,7 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
             model_id: Some(info.id.clone()),
             spec: Some(model_spec(&req.model, info.size.saturating_sub(off_disk), &hp)),
             request_settings,
+            encoder,
             group,
             speed_hint,
             stages_stopped: false,
@@ -973,6 +994,12 @@ pub fn release(sw: &mut crate::coordinator::Swarm, mut p: Pipeline) {
 /// Stop every stage of `p` (here and on the members, which also ends their downloads), keeping
 /// the record (a failed model still shows what went wrong).
 fn stop_stages(sw: &mut crate::coordinator::Swarm, p: &mut Pipeline) {
+    // Its image encoder's memory, unless another running model uses the same one.
+    if let Some(enc) = &p.encoder {
+        if !sw.pipelines.iter().any(|o| o.epoch != p.epoch && o.encoder.as_ref() == Some(enc)) {
+            crate::pictures::unload();
+        }
+    }
     // Private rings live on this pipeline's stages: they end with it.
     for r in std::mem::take(&mut p.rings) {
         end_ring(sw, r, Some("the swarm's model changed: open your private chat again"));
@@ -1161,7 +1188,7 @@ mod tests {
     #[test]
     fn failure_blames_the_cause_not_the_knock_on_effects() {
         let st = |n: &str| PipeStage { node: id(n), layer_start: 0, layer_end: 0, addr: String::new(), status: StageStatus::Loading, need_bytes: 0, device: None, ms: None, sent_max: None };
-        let mut p = Pipeline { model: "m".into(), epoch: 2, n_ctx: 8, n_layer: 4, tail_block: 4, table_on_disk: false, embedding: false, act_dtype: ActDType::F16, stages: vec![st("c"), st("a"), st("b")], first_failure: None, failure_is_cause: false, tokenizer: None, local_stats: None, tokenizer_note: None, head: None, local: None, local_exec: None, rings: Vec::new(), model_id: None, spec: None, request_settings: false, group: 2, speed_hint: 0.0, stages_stopped: false, local_path: None, request: None, blamed: None, note: None, retried: false, draft_model: None, drafting: false };
+        let mut p = Pipeline { model: "m".into(), epoch: 2, n_ctx: 8, n_layer: 4, tail_block: 4, table_on_disk: false, embedding: false, act_dtype: ActDType::F16, stages: vec![st("c"), st("a"), st("b")], first_failure: None, failure_is_cause: false, tokenizer: None, local_stats: None, tokenizer_note: None, head: None, local: None, local_exec: None, rings: Vec::new(), model_id: None, spec: None, request_settings: false, encoder: None, group: 2, speed_hint: 0.0, stages_stopped: false, local_path: None, request: None, blamed: None, note: None, retried: false, draft_model: None, drafting: false };
         p.mark_failed(2, 0, None, "ring broken: tail link closed".into(), false);
         p.mark_failed(2, 1, Some(&id("a")), "upstream link closed".into(), false);
         assert_eq!(p.failure().as_deref(), Some("stage 0 (c): ring broken: tail link closed"), "only knock-on effects so far: the first");

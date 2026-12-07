@@ -232,6 +232,21 @@ pub fn pick_files(tree: &Value) -> Vec<CatalogFile> {
         .collect()
 }
 
+/// A repository's image encoder ("mmproj" file, single file): f16 if there is one (the kind
+/// Clamor is checked with), else the shortest name.
+pub fn pick_encoder(tree: &Value) -> Option<CatalogFile> {
+    let mm: Vec<(&str, u64, &str)> = tree
+        .as_array()?
+        .iter()
+        .filter(|f| f["type"] == "file")
+        .filter_map(|f| Some((f["path"].as_str()?, f["lfs"]["size"].as_u64()?, f["lfs"]["oid"].as_str()?)))
+        .filter(|(p, _, _)| !p.contains('/') && p.to_ascii_lowercase().starts_with("mmproj") && p.to_ascii_lowercase().ends_with(".gguf"))
+        .collect();
+    let f16: Vec<_> = mm.iter().filter(|(p, _, _)| p.to_ascii_lowercase().contains("f16") && !p.to_ascii_lowercase().contains("bf16")).collect();
+    let pick = if f16.is_empty() { mm.iter().collect::<Vec<_>>() } else { f16 };
+    pick.into_iter().min_by_key(|(p, _, _)| p.len()).map(|(p, size, sha)| CatalogFile { quant: "f16".into(), file: p.to_string(), size: *size, sha256: sha.to_string() })
+}
+
 /// Why a repository offers no file Clamor can take, in plain words.
 fn no_files_reason(tree: &Value) -> String {
     let models: Vec<&str> = tree.as_array().map(|a| a.iter().filter_map(|f| f["path"].as_str()).filter(|p| p.to_ascii_lowercase().ends_with(".gguf") && !helper_file(p)).collect()).unwrap_or_default();
@@ -251,15 +266,16 @@ fn inspect(repo: &str) -> Result<CatalogModel> {
     if files.is_empty() {
         bail!("{}", no_files_reason(&tree));
     }
-    let vision = tree.as_array().is_some_and(|a| a.iter().any(|f| f["path"].as_str().is_some_and(|p| p.to_ascii_lowercase().contains("mmproj"))));
+    let encoder = pick_encoder(&tree);
     let smallest = files.iter().min_by_key(|f| f.size).unwrap();
     let url = format!("{HF}/{repo}/resolve/main/{}", smallest.file);
     let mut resp = agent().get(&url).call().with_context(|| format!("reading {url}"))?;
     let h = read_header(resp.body_mut().with_config().limit(256 << 20).reader()).with_context(|| format!("reading the header of {}", smallest.file))?;
-    Ok(model_from(repo, &h, files, vision))
+    Ok(model_from(repo, &h, files, encoder))
 }
 
-pub fn model_from(repo: &str, h: &Header, files: Vec<CatalogFile>, vision: bool) -> CatalogModel {
+pub fn model_from(repo: &str, h: &Header, files: Vec<CatalogFile>, encoder: Option<CatalogFile>) -> CatalogModel {
+    let vision = encoder.is_some();
     let arch = h.str("general.architecture").unwrap_or_default();
     let a = |k: &str| h.num(&format!("{arch}.{k}"));
     let tmpl = h.str("tokenizer.chat_template").unwrap_or_default();
@@ -297,6 +313,7 @@ pub fn model_from(repo: &str, h: &Header, files: Vec<CatalogFile>, vision: bool)
         context: a("context_length").unwrap_or(0.0) as u32,
         caps,
         files,
+        encoder,
         arch,
     }
 }
@@ -458,6 +475,13 @@ mod tests {
         let got = pick_files(&tree);
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!(got[0].file, "Qwen3.5-4B-Q4_K_M.gguf");
+        // Its image encoder, downloaded with it: f16 preferred.
+        assert_eq!(pick_encoder(&tree).unwrap().file, "mmproj-Qwen3.5-4B-Q8_0.gguf");
+        let mut both = tree.as_array().unwrap().clone();
+        both.push(f("mmproj-Qwen3.5-4B-BF16.gguf", 2));
+        both.push(f("mmproj-Qwen3.5-4B-F16.gguf", 2));
+        assert_eq!(pick_encoder(&Value::Array(both)).unwrap().file, "mmproj-Qwen3.5-4B-F16.gguf");
+        assert!(pick_encoder(&Value::Array(vec![f("Qwen3.5-4B-Q4_K_M.gguf", 3)])).is_none());
     }
 
     #[test]
@@ -482,7 +506,7 @@ mod tests {
             return;
         }
         let h = read_header(std::fs::File::open(&path).unwrap()).unwrap();
-        let m = model_from("someone/Tiny-GGUF", &h, vec![CatalogFile { quant: "Q8_0".into(), file: "tiny.gguf".into(), size: 1, sha256: "x".into() }], false);
+        let m = model_from("someone/Tiny-GGUF", &h, vec![CatalogFile { quant: "Q8_0".into(), file: "tiny.gguf".into(), size: 1, sha256: "x".into() }], None);
         let g = clamor_engine_ggml::GgufFile::open(&path.display().to_string()).unwrap();
         let hp = clamor_engine_ggml::LlamaHparams::from_gguf(&g).unwrap();
         assert_eq!((m.arch.as_str(), m.n_layers, m.hidden_dim), ("llama", 3, hp.n_embd as u32));

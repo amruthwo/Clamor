@@ -72,11 +72,14 @@ between apps and versions; their documentation names them.
   Llama 3.2 1B, for example, tends to call the tool again instead of using its result; 3B and up
   do better.
 
+- **Pictures** for models that can see (Gemma 3): `image_url` parts with `data:` URLs (base64),
+  as OpenAI takes them. Web addresses are not fetched. See [Pictures](vision.md).
+
 - `POST /v1/embeddings` with a running embedding model (Qwen3 Embedding, EmbeddingGemma): see
   [Embedding models](embeddings.md).
 
 Not yet:
-- Images, and `n` greater than 1.
+- `n` greater than 1; pictures given as web addresses.
 
 ## Good to know
 

@@ -407,6 +407,7 @@ enum Job {
     Part { request: u64, pos: u32, acts: Acts, layers: std::ops::Range<u32>, reply: std::sync::mpsc::SyncSender<Result<Acts>> },
     Release(u64),
     Params(u64, Vec<u8>),
+    Inputs(u64, Vec<clamor_transport::stage::InputRows>, std::sync::mpsc::SyncSender<Result<()>>),
     Verify { request: u64, pos: u32, input: OwnedInput, guesses: Vec<u32>, reply: std::sync::mpsc::SyncSender<Result<Vec<(u32, bool)>>> },
 }
 
@@ -462,6 +463,9 @@ impl ComputeThread {
                         }
                         Job::Release(r) => exec.release(r),
                         Job::Params(r, p) => exec.set_params(r, &p),
+                        Job::Inputs(r, rows, reply) => {
+                            let _ = reply.send(exec.set_inputs(r, rows));
+                        }
                         Job::Verify { request, pos, input, guesses, reply } => {
                             let input = match &input {
                                 OwnedInput::Tokens(t) => StageInput::Tokens(t),
@@ -493,6 +497,11 @@ impl StageExecutor for ComputeThread {
     }
     fn set_params(&mut self, request: u64, params: &[u8]) {
         let _ = self.jobs.send(Job::Params(request, params.to_vec()));
+    }
+    fn set_inputs(&mut self, request: u64, rows: Vec<clamor_transport::stage::InputRows>) -> Result<()> {
+        let (reply, answer) = std::sync::mpsc::sync_channel(1);
+        self.jobs.send(Job::Inputs(request, rows, reply)).map_err(|_| anyhow!("the compute thread has stopped"))?;
+        answer.recv().map_err(|_| anyhow!("the compute thread has stopped"))?
     }
     fn forward_verify(&mut self, request: u64, pos: u32, input: StageInput<'_>, guesses: &[u32]) -> Result<Vec<(u32, bool)>> {
         let input = match input {
@@ -537,6 +546,12 @@ impl StageExecutor for PartView {
     fn release(&mut self, request: u64) {
         if let Ok(id) = self.id(request) {
             let _ = self.exec.jobs.send(Job::Release(id));
+        }
+    }
+    // Where pictures are (the middle needs it for attention).
+    fn set_params(&mut self, request: u64, params: &[u8]) {
+        if let Ok(id) = self.id(request) {
+            let _ = self.exec.jobs.send(Job::Params(id, params.to_vec()));
         }
     }
 }

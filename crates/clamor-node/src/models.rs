@@ -40,6 +40,9 @@ pub struct CatalogModel {
     pub context: u32,
     pub caps: Vec<String>,
     pub files: Vec<CatalogFile>,
+    /// The image encoder ("mmproj" file) of a model that sees pictures, downloaded with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder: Option<CatalogFile>,
 }
 
 #[derive(Deserialize)]
@@ -123,8 +126,14 @@ pub fn delete_local(models_dir: &Path, cache_dir: &Path, name: &str, model_id: &
         if path.exists() {
             let id = crate::share::model_id(&path)?;
             if id == model_id {
+                // Its image encoder goes too, unless another model here uses it.
+                let encoder = crate::pictures::encoder_of_file(models_dir, &path).filter(|e| !crate::pictures::encoder_in_use(models_dir, e, &path));
                 freed += std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                 std::fs::remove_file(&path).with_context(|| format!("deleting {}", path.display()))?;
+                if let Some(e) = encoder {
+                    freed += std::fs::metadata(&e).map(|m| m.len()).unwrap_or(0);
+                    std::fs::remove_file(&e).with_context(|| format!("deleting {}", e.display()))?;
+                }
             }
         }
     }
@@ -174,11 +183,16 @@ pub fn cancel(file: &str) -> bool {
 
 /// Start downloading `model` (one quantization) into `dir`. Returns at once; `on_done` runs
 /// (on the download's thread) when the file is in place.
+///
+/// A model that sees pictures brings its image encoder: after the model, in the same download
+/// (one progress, as the model's file); alone when only the encoder is missing.
 pub fn start(model: &CatalogModel, quant: &str, dir: &Path, on_done: impl FnOnce() + Send + 'static) -> Result<CatalogFile> {
-    let f = model.file(quant).clone();
-    if dir.join(&f.file).exists() {
-        bail!("{} is already in the models folder", f.file);
+    let files = to_fetch(model, quant, dir);
+    if files.is_empty() {
+        bail!("{} is already in the models folder", model.file(quant).file);
     }
+    // Progress is kept under the first file's name, over all of them.
+    let f = CatalogFile { size: files.iter().map(|x| x.size).sum(), ..files[0].clone() };
     {
         let mut d = DOWNLOADS.lock().unwrap();
         if d.iter().any(|p| p.file == f.file && matches!(p.state.as_str(), "downloading" | "verifying")) {
@@ -187,7 +201,7 @@ pub fn start(model: &CatalogModel, quant: &str, dir: &Path, on_done: impl FnOnce
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let have = std::fs::metadata(part_path(dir, &f.file)).map(|m| m.len()).unwrap_or(0);
         if let Some(free) = clamor_muster::probe::free_space(dir) {
-            // Room for the rest of the file, and a little to spare.
+            // Room for the rest of the files, and a little to spare.
             let need = f.size.saturating_sub(have) + (256 << 20);
             if free < need {
                 bail!("not enough disk space on this device: {} needs {:.1} GB more, {:.1} GB free", f.file, need as f64 / 1e9, free as f64 / 1e9);
@@ -196,9 +210,17 @@ pub fn start(model: &CatalogModel, quant: &str, dir: &Path, on_done: impl FnOnce
         d.push(Progress { model: model.id.clone(), quant: f.quant.clone(), file: f.file.clone(), done: have, total: f.size, state: "downloading".into(), error: None, cancel: Arc::new(AtomicBool::new(false)) });
     }
     let cancel = DOWNLOADS.lock().unwrap().iter().rev().find(|p| p.file == f.file).unwrap().cancel.clone();
-    let (url, dir, file) = (model.url(&f), dir.to_path_buf(), f.clone());
+    let (urls, dir, file) = (files.iter().map(|x| model.url(x)).collect::<Vec<_>>(), dir.to_path_buf(), f.clone());
     std::thread::Builder::new().name("clamor-download".into()).spawn(move || {
-        match fetch(&url, &dir, &file, &cancel) {
+        let mut base = 0;
+        let mut each = || -> Result<()> {
+            for (x, url) in files.iter().zip(&urls) {
+                fetch(url, &dir, x, &cancel, &file.file, base)?;
+                base += x.size;
+            }
+            Ok(())
+        };
+        match each() {
             Ok(()) => {
                 set(&file.file, |p| p.state = "done".into());
                 println!("downloaded {} (verified)", file.file);
@@ -219,13 +241,20 @@ pub fn start(model: &CatalogModel, quant: &str, dir: &Path, on_done: impl FnOnce
     Ok(f)
 }
 
+/// The files a download of `model` needs in `dir`: the model's (one quantization) and its image
+/// encoder, those not there yet.
+fn to_fetch(model: &CatalogModel, quant: &str, dir: &Path) -> Vec<CatalogFile> {
+    [Some(model.file(quant).clone()), model.encoder.clone()].into_iter().flatten().filter(|f| !dir.join(&f.file).exists()).collect()
+}
+
 fn part_path(dir: &Path, file: &str) -> PathBuf {
     dir.join(format!(".{file}.part"))
 }
 
 /// Download `f` from `url` into `dir`, resuming a `.part` file left by an earlier try, then
 /// check its size and SHA-256 and move it into place.
-fn fetch(url: &str, dir: &Path, f: &CatalogFile, cancel: &AtomicBool) -> Result<()> {
+/// Progress shows under `key`, `base` bytes in (earlier files of the same download).
+fn fetch(url: &str, dir: &Path, f: &CatalogFile, cancel: &AtomicBool, key: &str, base: u64) -> Result<()> {
     let part = part_path(dir, &f.file);
     let mut out = std::fs::OpenOptions::new().create(true).read(true).append(true).open(&part).with_context(|| format!("opening {}", part.display()))?;
     let mut have = out.metadata()?.len();
@@ -282,12 +311,12 @@ fn fetch(url: &str, dir: &Path, f: &CatalogFile, cancel: &AtomicBool) -> Result<
                 out.flush()?;
                 since_flush = 0;
             }
-            set(&f.file, |p| p.done = have);
+            set(key, |p| p.done = base + have);
         }
         out.flush()?;
     }
     drop(out);
-    set(&f.file, |p| p.state = "verifying".into());
+    set(key, |p| p.state = "verifying".into());
     if have != f.size {
         bail!("got {have} bytes, the catalog says {} (try again: it resumes)", f.size);
     }
@@ -339,6 +368,28 @@ mod tests {
         assert_eq!(find("llama-3.2-3b").unwrap().file("q8").quant, "Q8_0");
     }
 
+    /// A model that sees pictures downloads its image encoder too; a model already there whose
+    /// encoder is missing gets only the encoder.
+    #[test]
+    fn seeing_models_bring_their_encoder() {
+        let m = find("gemma-3-4b").expect("Gemma 3 4B is in the catalog");
+        let enc = m.encoder.clone().expect("with its image encoder");
+        assert!(enc.file.starts_with("mmproj") && enc.size > 0 && enc.sha256.len() == 64);
+        assert!(m.caps.iter().any(|c| c == "vision"));
+        let dir = std::env::temp_dir().join(format!("clamor-enc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = |v: Vec<CatalogFile>| v.into_iter().map(|f| f.file).collect::<Vec<_>>();
+        assert_eq!(names(to_fetch(m, "q8", &dir)), vec![m.file("q8").file.clone(), enc.file.clone()]);
+        std::fs::write(dir.join(&m.file("q8").file), b"").unwrap();
+        assert_eq!(names(to_fetch(m, "q8", &dir)), vec![enc.file.clone()]);
+        std::fs::write(dir.join(&enc.file), b"").unwrap();
+        assert!(to_fetch(m, "q8", &dir).is_empty());
+        // Models that cannot see have no encoder.
+        assert!(find("llama-3.2-1b").unwrap().encoder.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A download is checked against the catalog: the right bytes land in place (also when
     /// resumed from a partial file); wrong bytes are refused and removed.
     #[test]
@@ -376,12 +427,12 @@ mod tests {
         // A partial file from an earlier try.
         std::fs::write(part_path(&dir, "m.gguf"), &body[..100_000]).unwrap();
         DOWNLOADS.lock().unwrap().push(Progress { model: "t".into(), quant: "Q8_0".into(), file: "m.gguf".into(), done: 0, total: f.size, state: "downloading".into(), error: None, cancel: Default::default() });
-        fetch(&url, &dir, &f, &AtomicBool::new(false)).unwrap();
+        fetch(&url, &dir, &f, &AtomicBool::new(false), &f.file, 0).unwrap();
         assert_eq!(std::fs::read(dir.join("m.gguf")).unwrap(), body);
         assert!(!part_path(&dir, "m.gguf").exists());
         // Wrong contents (the catalog expects other bytes): refused, nothing left behind.
         let bad = CatalogFile { file: "n.gguf".into(), sha256: "00".repeat(32), ..f.clone() };
-        let e = fetch(&url, &dir, &bad, &AtomicBool::new(false)).unwrap_err();
+        let e = fetch(&url, &dir, &bad, &AtomicBool::new(false), &bad.file, 0).unwrap_err();
         assert!(format!("{e:#}").contains("does not match"), "{e:#}");
         assert!(!dir.join("n.gguf").exists() && !part_path(&dir, "n.gguf").exists());
         let _ = std::fs::remove_dir_all(&dir);

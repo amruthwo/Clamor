@@ -930,3 +930,83 @@ fn traced_and_plain_passes_can_alternate() {
         assert!(max_err(&again, &f.logits) < 1e-4, "round {round}: plain after traced");
     }
 }
+
+/// Pictures: the image encoder against tools/ref_vision.py, then a Gemma 3 model with a picture
+/// in its prompt against tools/ref_forward.py: whole, split across two devices (the second knows
+/// only where the picture is), and in prefill chunks smaller than the picture.
+#[test]
+fn pictures_match_reference() {
+    if fixture().is_none() {
+        return;
+    }
+    let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+    let dir = std::env::temp_dir().join(format!("clamor-vision-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = |f: &str| dir.join(f).display().to_string();
+    let py = |args: &[String]| assert!(std::process::Command::new("python3").args(args).status().unwrap().success());
+    py(&[format!("{tools}/gen_tiny_vision.py"), p("v.gguf"), "--out-dim".into(), E.to_string()]);
+    py(&[format!("{tools}/gen_tiny_llama.py"), p("m.gguf"), "--layers".into(), "4".into(), "--arch".into(), "gemma3".into()]);
+
+    // The encoder, on pixels as Clamor prepares them.
+    let mut enc = VisionEncoder::load(&p("v.gguf"), cpu(), 0).unwrap();
+    assert_eq!((enc.hp.n_tokens, enc.hp.out_dim), (16, E as u32));
+    let img = Rgb { width: 30, height: 20, data: (0..30 * 20 * 3).map(|i| (i * 37 % 251) as u8).collect() };
+    let px = enc.pixels(&img);
+    let raw = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    std::fs::write(p("px.f32"), raw(&px)).unwrap();
+    py(&[format!("{tools}/ref_vision.py"), p("v.gguf"), p("px.f32"), p("rows.f32")]);
+    let want_rows = read_f32(dir.join("rows.f32"));
+    let rows = enc.encode(&img).unwrap();
+    let scale = want_rows.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let err = rows.iter().zip(&want_rows).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max) / scale;
+    // Attention keeps K and V in f16 (flash attention).
+    assert!(err < 5e-3, "encoder: relative err {err}");
+
+    // The model with the picture at positions 2..18 (16 image words) among words.
+    let mut toks: Vec<u32> = vec![1, 5];
+    toks.extend(std::iter::repeat_n(3u32, 16));
+    toks.extend([9, 23, 42, 7]);
+    let at = 2u32;
+    std::fs::write(p("pic.f32"), raw(&rows)).unwrap();
+    let ts = toks.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
+    py(&[format!("{tools}/ref_forward.py"), p("m.gguf"), p("r.npz"), "--tokens".into(), ts, "--raw".into(), dir.display().to_string(), "--pictures".into(), p("pic.f32"), "--picture-at".into(), at.to_string()]);
+    let want = read_f32(dir.join("logits.f32"));
+    let o = || StageOptions { device: cpu(), n_ctx: 32, ..Default::default() };
+    let pic = || vec![PictureRows { at, rows: rows.clone() }];
+    let check = |got: &[f32], what: &str| {
+        let e = max_err(got, &want);
+        assert!(e < GELU_TOL, "{what}: err {e}");
+    };
+    let mut whole = LlamaStage::load(&p("m.gguf"), 0..4, o()).unwrap();
+    whole.set_pictures(1, pic()).unwrap();
+    check(&logits(whole.forward(1, 0, LlamaInput::Tokens(&toks)).unwrap()), "whole");
+    // Without the picture the answer differs (the test would notice it missing).
+    let plain = logits(whole.forward(2, 0, LlamaInput::Tokens(&toks)).unwrap());
+    assert!(max_err(&plain, &want) > 1e-2, "the picture made no difference");
+
+    // Split: the head puts the picture in; the second device needs only its place.
+    let mut a = LlamaStage::load(&p("m.gguf"), 0..2, o()).unwrap();
+    let mut b = LlamaStage::load(&p("m.gguf"), 2..4, o()).unwrap();
+    a.set_pictures(1, pic()).unwrap();
+    b.set_spans(1, vec![at..at + 16]);
+    let h = hidden(a.forward(1, 0, LlamaInput::Tokens(&toks)).unwrap());
+    check(&logits(b.forward(1, 0, LlamaInput::Hidden(&h)).unwrap()), "split");
+    // Without its place, the second device's attention is wrong.
+    let wrong = logits(b.forward(2, 0, LlamaInput::Hidden(&h)).unwrap());
+    assert!(max_err(&wrong, &want) > 1e-3, "the picture's place made no difference");
+
+    // Prefill chunks of 4: a chunk stops before the picture, the next holds all of it.
+    let mut small = LlamaStage::load(&p("m.gguf"), 0..4, StageOptions { prefill_chunk: 4, ..o() }).unwrap();
+    small.set_pictures(1, pic()).unwrap();
+    check(&logits(small.forward(1, 0, LlamaInput::Tokens(&toks)).unwrap()), "chunks of 4");
+    // A word after the prompt (incremental decode) sees the picture in the cache.
+    let mut seq = toks.clone();
+    seq.push(11);
+    let ts = seq.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
+    py(&[format!("{tools}/ref_forward.py"), p("m.gguf"), p("r2.npz"), "--tokens".into(), ts, "--raw".into(), dir.join("next").display().to_string(), "--pictures".into(), p("pic.f32"), "--picture-at".into(), at.to_string()]);
+    let next = read_f32(dir.join("next/logits.f32"));
+    let got = logits(small.forward(1, toks.len() as u32, LlamaInput::Tokens(&[11])).unwrap());
+    let e = max_err(&got, &next[toks.len() * V..]);
+    assert!(e < GELU_TOL, "next word: err {e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

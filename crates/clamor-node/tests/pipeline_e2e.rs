@@ -2230,3 +2230,146 @@ fn long_documents_are_searched_with_an_embedding_model() {
     assert_eq!(g["messages"][0]["content"].as_str(), Some(message.as_str()));
     assert_eq!(g["messages"][1]["read"].as_str(), Some(read));
 }
+
+/// HTTP with a raw body (a picture), returning the raw reply body.
+fn http_binary(port: u16, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+    write!(s, "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+    s.write_all(body).unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).unwrap();
+    let at = out.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4).unwrap_or(out.len());
+    let status = String::from_utf8_lossy(&out[..at]).split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    (status, out[at..].to_vec())
+}
+
+/// A small PNG: a pattern from `seed`.
+fn png(seed: u32) -> Vec<u8> {
+    let img = image::RgbImage::from_fn(40, 30, |x, y| image::Rgb([((x * 7 + seed * 31) % 256) as u8, ((y * 11 + seed * 17) % 256) as u8, ((x * y + seed) % 256) as u8]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+/// Pictures across the network: a tiny Gemma 3 and its image encoder (an "mmproj" file next to
+/// it on the coordinator), split over the coordinator and a member. (Six layers: the sixth is
+/// the first that does not slide, so the reply can see the picture at all.) A question with a picture,
+/// through the API (data: URL), gets numpy's greedy reply for the same prompt with the picture's
+/// image words in place, which only holds if the member also lets the picture's words see each
+/// other both ways; through a chat (uploaded first) it is answered and kept with the message. Without the encoder the model does not see,
+/// and says so.
+#[test]
+fn pictures_reach_a_split_model() {
+    let dir = std::env::temp_dir().join(format!("clamor-node-pictures-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+    let model = dir.join("g3.gguf").display().to_string();
+    let encoder = dir.join("mmproj-g3.gguf");
+    let template = dir.join("template.jinja");
+    std::fs::write(&template, "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n").unwrap();
+    let py = |args: Vec<String>| Command::new("python3").args(&args).output().map(|o| o.status.success()).unwrap_or(false);
+    let ok = py(vec![format!("{tools}/gen_tiny_llama.py"), model.clone(), "--layers".into(), "6".into(), "--arch".into(), "gemma3".into(), "--bytes-vocab".into(), "--image-tokens".into(), "--ctx".into(), "4096".into(), "--template".into(), template.display().to_string()])
+        && py(vec![format!("{tools}/gen_tiny_vision.py"), encoder.display().to_string(), "--out-dim".into(), "64".into(), "--scale".into(), "8".into()]);
+    if !ok {
+        assert!(std::env::var("CLAMOR_REQUIRE_PY").as_deref() != Ok("1"), "python3 with numpy+gguf is required");
+        return;
+    }
+    let question = "what is it?";
+    let picture = png(1);
+    // The reference: the prompt as Clamor lays it out, the picture as the encoder sees it, then
+    // numpy's greedy reply.
+    let reference = |picture: &[u8], name: &str| -> Vec<u32> {
+        use clamor_engine_ggml::*;
+        let g = GgufFile::open_with_meta(&model).unwrap();
+        let tok = Tokenizer::from_gguf(&g).unwrap();
+        let mut enc = VisionEncoder::load(encoder.to_str().unwrap(), CPU_DEVICE, 0).unwrap();
+        let rows = enc.encode(&Rgb::decode(picture).unwrap()).unwrap();
+        let msgs = [ChatMessage { role: "user".into(), content: question.into(), pictures: vec![enc.hp.n_tokens], ..Default::default() }];
+        let (prompt, at) = encode_chat_layout(&tok, &msgs, &ChatOptions::default()).unwrap();
+        assert_eq!(at.len(), 1);
+        let raw: Vec<u8> = rows.iter().flat_map(|x| x.to_le_bytes()).collect();
+        std::fs::write(dir.join(format!("{name}.f32")), raw).unwrap();
+        let out = dir.join(name);
+        assert!(py(vec![format!("{tools}/ref_forward.py"), model.clone(), dir.join(format!("{name}.npz")).display().to_string(), "--tokens".into(), prompt.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","), "--generate".into(), "8".into(), "--raw".into(), out.display().to_string(), "--pictures".into(), dir.join(format!("{name}.f32")).display().to_string(), "--picture-at".into(), at[0].start.to_string()]));
+        std::fs::read_to_string(out.join("generated.txt")).unwrap().split(',').map(|t| t.parse().unwrap()).collect()
+    };
+    let want = reference(&picture, "one");
+    // Another picture that leads to a different reply (a tiny random model's reply leans on the
+    // picture only a little: some pictures change no greedy choice).
+    let (other_seed, other) = (2..12).map(|k| (k, reference(&png(k), &format!("p{k}")))).find(|(_, r)| *r != want).expect("some picture changes the reply");
+
+    let models = dir.display().to_string();
+    let (ctrl, portal, data) = (free_port(), free_port(), free_port_run(4));
+    let (ctrl_s, portal_s, data_s) = (format!("127.0.0.1:{ctrl}"), format!("127.0.0.1:{portal}"), data.to_string());
+    let coord = spawn(&dir, "coordinator", &["coordinator", "--swarm", "t", "--passphrase", "tiny-test-words", "--id", "coord", "--bind", &ctrl_s, "--portal", &portal_s, "--models", &models, "--data-port", &data_s, "--quick-bench", "--no-update-check", "--config-dir", &cfg_dir(&dir, "coordinator"), "--participation", "full", "--allow-battery"]);
+    wait_for("the portal", Duration::from_secs(120), &[&coord], || TcpStream::connect(("127.0.0.1", portal)).is_ok());
+    let a = spawn(&dir, "a", &["join", &ctrl_s, "--passphrase", "tiny-test-words", "--id", "a", "--models", &models, "--no-update-check", "--config-dir", &cfg_dir(&dir, "a"), "--participation", "full", "--allow-battery"]);
+    let all = [&coord, &a];
+    wait_for("a's muster", Duration::from_secs(120), &all, || {
+        let (_, r) = http(portal, "GET", "/api/roster", None);
+        r["nodes"].as_array().is_some_and(|ns| ns.iter().any(|n| n["id"] == "a" && n["state"] == "ready"))
+    });
+    let start = || {
+        let (st, r) = http(portal, "POST", "/api/pipeline", Some(json!({ "model": "g3.gguf", "ctx": 256, "stages": [{ "node": "coord", "layers": [0, 3] }, { "node": "a", "layers": [3, 6] }] })));
+        assert_eq!(st, 200, "{r}");
+        wait_for("the model", Duration::from_secs(180), &all, || {
+            let (_, r) = http(portal, "GET", "/api/pipeline", None);
+            assert!(r["failure"].is_null(), "pipeline failed: {r}");
+            r["ready"] == true
+        });
+    };
+    start();
+    let (_, o) = http(portal, "GET", "/api/overview", None);
+    assert_eq!(o["models"][0]["sees"], true, "{}", o["models"]);
+
+    // The API: the picture as a data: URL; greedy (temperature 0).
+    use base64::Engine;
+    let ask = |picture: &[u8]| {
+        let url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(picture));
+        http(portal, "POST", "/v1/chat/completions", Some(json!({ "model": "g3.gguf", "max_tokens": 8, "temperature": 0, "messages": [{ "role": "user", "content": [{ "type": "text", "text": question }, { "type": "image_url", "image_url": { "url": url } }] }] })))
+    };
+    let text_of = |ids: &[u32]| {
+        let g = clamor_engine_ggml::GgufFile::open_with_meta(&model).unwrap();
+        clamor_engine_ggml::Tokenizer::from_gguf(&g).unwrap().decode_reply(ids)
+    };
+    let (st, r) = ask(&picture);
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["choices"][0]["message"]["content"].as_str().unwrap(), text_of(&want), "API reply with the picture");
+    let (_, r) = ask(&png(other_seed));
+    assert_eq!(r["choices"][0]["message"]["content"].as_str().unwrap(), text_of(&other), "API reply with another picture");
+    // Web addresses are not fetched.
+    let (st, r) = http(portal, "POST", "/v1/chat/completions", Some(json!({ "messages": [{ "role": "user", "content": [{ "type": "image_url", "image_url": { "url": "http://127.0.0.1/x.png" } }] }] })));
+    assert_eq!(st, 400, "{r}");
+
+    // A chat: upload, then a message that refers to it; the picture is kept with the message.
+    let (st, body) = http_binary(portal, "POST", "/api/pictures?name=one.png", &picture);
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let pic: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!((pic["width"].as_u64(), pic["height"].as_u64()), (Some(40), Some(30)));
+    let (st, back) = http_binary(portal, "GET", &format!("/api/pictures/{}", pic["id"].as_str().unwrap()), b"");
+    assert_eq!((st, back.as_slice()), (200, picture.as_slice()), "kept as sent (small enough)");
+    let (_, c) = http(portal, "POST", "/api/chats", None);
+    let chat = c["id"].as_str().unwrap().to_string();
+    let (st, text) = http_raw(portal, "POST", &format!("/api/chats/{chat}/messages"), Some(json!({ "content": question, "pictures": [pic] })));
+    assert_eq!(st, 200, "{text}");
+    let lines: Vec<Value> = text.lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert!(lines.iter().any(|l| l["status"] == "Looking at the picture\u{2026}"), "{text}");
+    let done = &lines.last().unwrap()["done"];
+    assert!(done["error"].is_null(), "{done}");
+    // (Chats pick words with the person's answer style, not greedily: the API above checks the words.)
+    assert!(!done["content"].as_str().unwrap_or_default().is_empty(), "{done}");
+    let (_, conv) = http(portal, "GET", &format!("/api/chats/{chat}"), None);
+    assert_eq!(conv["messages"][0]["pictures"][0]["id"], pic["id"]);
+    assert_eq!(http(portal, "POST", &format!("/api/chats/{chat}/messages"), Some(json!({ "content": "x", "pictures": [{ "id": "0".repeat(64), "width": 1, "height": 1 }] }))).0, 400, "a picture never uploaded");
+
+    // Without its encoder the model does not see, and a picture is refused in plain words.
+    std::fs::remove_file(&encoder).unwrap();
+    start();
+    let (_, o) = http(portal, "GET", "/api/overview", None);
+    assert_eq!(o["models"][0]["sees"], false);
+    let (st, r) = ask(&picture);
+    assert_eq!(st, 400, "{r}");
+    assert!(r["error"]["message"].as_str().unwrap_or_default().contains("cannot see pictures"), "{r}");
+}

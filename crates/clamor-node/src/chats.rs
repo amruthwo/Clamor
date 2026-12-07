@@ -46,6 +46,9 @@ pub struct ChatMsg {
     /// 40 parts of report.pdf"), found by an embedding model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read: Option<String>,
+    /// Pictures with this message (kept in the pictures folder; pictures.rs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<crate::pictures::PictureRef>,
 }
 
 /// One tool call in a reply.
@@ -180,9 +183,18 @@ pub const TOPIC: &str = "topic";
 /// What the model sees for a conversation: in the group, every message is prefixed with its
 /// author's name, and a short system message explains that.
 pub fn model_messages(c: &Conversation) -> Vec<clamor_engine_ggml::ChatMessage> {
+    model_messages_with(c, None).0
+}
+
+/// `model_messages`, with the messages' pictures for a model that sees (`words`: how many image
+/// words a picture takes): the pictures of each message, in the same order as the messages.
+/// Without `words`, pictures are left out.
+pub fn model_messages_with(c: &Conversation, words: Option<&dyn Fn(&crate::pictures::PictureRef) -> u32>) -> (Vec<clamor_engine_ggml::ChatMessage>, Vec<Vec<crate::pictures::PictureRef>>) {
     let mut out = Vec::new();
+    let mut pics = Vec::new();
     if c.owner.is_none() {
         out.push(clamor_engine_ggml::ChatMessage { role: "system".into(), content: "You are Clamor, the assistant in a group chat. Each person's message starts with their name and a colon. Answer the latest message directly, without starting your reply with a name, a label or a colon.".into(), ..Default::default() });
+        pics.push(Vec::new());
     }
     // A "New topic" line: the model starts fresh after the last one (earlier messages stay
     // visible to people).
@@ -193,9 +205,14 @@ pub fn model_messages(c: &Conversation) -> Vec<clamor_engine_ggml::ChatMessage> 
             (_, _, "assistant") => without_thinking(&m.content),
             _ => m.content.clone(),
         };
-        out.push(clamor_engine_ggml::ChatMessage { role: m.role.clone(), content, ..Default::default() });
+        let (counts, these) = match words {
+            Some(w) => (m.pictures.iter().map(w).collect(), m.pictures.clone()),
+            None => (Vec::new(), Vec::new()),
+        };
+        out.push(clamor_engine_ggml::ChatMessage { role: m.role.clone(), content, pictures: counts, ..Default::default() });
+        pics.push(these);
     }
-    out
+    (out, pics)
 }
 
 /// A reply as the model should see it later: its answer, without the thinking before it. A reply

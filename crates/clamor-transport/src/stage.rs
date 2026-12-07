@@ -60,6 +60,15 @@ pub struct StageConfig {
 /// Default for `StageConfig::stall_timeout`.
 pub const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Rows that take the place of the head's word embeddings at positions `at..` (a picture's image
+/// words: the image encoder's output). They stay on the head's device; the other stages learn
+/// only where they are, from the request's settings.
+#[derive(Debug, Clone)]
+pub struct InputRows {
+    pub at: u32,
+    pub rows: Vec<f32>,
+}
+
 pub enum StageInput<'a> {
     Tokens(&'a [u32]),
     Acts(Acts),
@@ -81,6 +90,11 @@ pub trait StageExecutor: Send + 'static {
     /// A request's settings, sent by the head ahead of its first data (opaque to the ring; the
     /// tail's executor reads them: how it picks words). Stages that do not sample ignore them.
     fn set_params(&mut self, _request: u64, _params: &[u8]) {}
+    /// The head's rows for a request (pictures), before its first data. Stages that cannot take
+    /// them say so, and the request fails.
+    fn set_inputs(&mut self, _request: u64, _rows: Vec<InputRows>) -> Result<()> {
+        bail!("this model cannot take pictures")
+    }
     /// Speculative decoding, on the tail: run a batch (the last word, then the draft's
     /// `guesses`) and return the words this model keeps: the guesses it agrees with, then its
     /// own (with whether it is an end token). Stages that cannot, say so.
@@ -206,7 +220,7 @@ pub enum Event {
 }
 
 enum HeadCmd {
-    Submit { req: u64, prompt: Vec<u32>, max_new: u32, params: Option<bytes::Bytes>, out: mpsc::UnboundedSender<Event>, busy: Busy },
+    Submit { req: u64, prompt: Vec<u32>, max_new: u32, params: Option<bytes::Bytes>, rows: Vec<InputRows>, out: mpsc::UnboundedSender<Event>, busy: Busy },
     Cancel(u64),
     /// Speculative decoding on or off (the drafter stays loaded).
     Drafting(bool),
@@ -244,10 +258,16 @@ impl HeadHandle {
     /// `submit`, with settings for the tail (see `StageExecutor::set_params`). Only for rings
     /// whose stages all understand them.
     pub fn submit_with(&self, prompt: Vec<u32>, max_new: u32, params: Option<bytes::Bytes>) -> (u64, mpsc::UnboundedReceiver<Event>) {
+        self.submit_full(prompt, max_new, params, Vec::new())
+    }
+
+    /// `submit_with`, and rows for the head (pictures; see `StageExecutor::set_inputs`). Their
+    /// places must also be in `params`, for the other stages.
+    pub fn submit_full(&self, prompt: Vec<u32>, max_new: u32, params: Option<bytes::Bytes>, rows: Vec<InputRows>) -> (u64, mpsc::UnboundedReceiver<Event>) {
         let req = self.next_req.fetch_add(1, Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
         let busy = Busy::new(&self.active);
-        if let Err(e) = self.cmd.send(HeadCmd::Submit { req, prompt, max_new, params, out: tx, busy }) {
+        if let Err(e) = self.cmd.send(HeadCmd::Submit { req, prompt, max_new, params, rows, out: tx, busy }) {
             if let HeadCmd::Submit { out, .. } = e.0 {
                 let _ = out.send(Event::Done(DoneReason::Failed("pipeline stopped".into())));
             }
@@ -356,6 +376,7 @@ struct Pending {
     prompt: Vec<u32>,
     max_new: u32,
     params: Option<bytes::Bytes>,
+    rows: Vec<InputRows>,
     out: mpsc::UnboundedSender<Event>,
     busy: Busy,
 }
@@ -650,6 +671,12 @@ impl<E: StageExecutor> Head<E> {
                     d.send_ctrl(Frame::params(self.cfg.epoch, p.req, params));
                 }
             }
+            if !p.rows.is_empty() {
+                if let Err(e) = self.exec.set_inputs(p.req, p.rows) {
+                    self.fail(p.req, format!("{e:#}"));
+                    continue;
+                }
+            }
             self.forward(p.req, 0, p.prompt).await?;
         }
         Ok(())
@@ -698,13 +725,13 @@ async fn head_loop<E: StageExecutor>(cfg: StageConfig, exec: E, mut up: Option<L
                 }
                 cmd = cmd_rx.recv() => match cmd {
                     None => return Ok(()),
-                    Some(HeadCmd::Submit { req, prompt, max_new, params, out, busy }) => {
+                    Some(HeadCmd::Submit { req, prompt, max_new, params, rows, out, busy }) => {
                         if prompt.is_empty() {
                             let _ = out.send(Event::Done(DoneReason::Failed("empty prompt".into())));
                         } else if max_new == 0 {
                             let _ = out.send(Event::Done(DoneReason::MaxTokens));
                         } else {
-                            head.pending.push_back(Pending { req, prompt, max_new, params, out, busy });
+                            head.pending.push_back(Pending { req, prompt, max_new, params, rows, out, busy });
                             head.drain_pending().await?;
                         }
                     }

@@ -14,9 +14,10 @@ change as devices join, leave or pause.
   file (about half the size, so bigger models fit; should work, less tested).
 - **Filters:** *Fits this swarm*, *Runs in Clamor*, and what a model can do: **Tools** (it can
   call functions), **Thinking** (it reasons step by step before answering), **Vision**
-  (it can read pictures), **Embedding** (turns text into vectors for search; not a chat model),
-  **Code**. Several can be on at once. Clamor can't send pictures to a model or use search vectors
-  yet: those two are shown dimmed, marked "(later)".
+  (it can look at pictures; see [Pictures](vision.md)), **Embedding** (turns text into vectors
+  for search; not a chat model), **Code**. Several can be on at once. Models that can see
+  pictures in general, but not yet in Clamor (Qwen3-VL, Gemma 4, Qwen3.5), show Vision dimmed,
+  marked "(later)".
 - **Best fit** marks the biggest model that runs here at a usable speed.
 
 Tap a model for its details: maker, licence, size, context length, the exact file and where it
@@ -154,7 +155,7 @@ the CPU instead.
 | SmolLM3 | SmolLM3 3B |
 | Granite | IBM Granite 4.2 8B |
 | gpt-oss | OpenAI gpt-oss 20B and 120B (mixtures of experts) |
-| Gemma 3 | Google Gemma 3 1B, 4B, 12B, 27B (text) |
+| Gemma 3 | Google Gemma 3 1B, 4B, 12B, 27B ([pictures](vision.md) with 4B and up) |
 | Gemma 4 | Google Gemma 4 E2B, E4B, 12B, 31B, and the 26B-A4B mixture of experts (text) |
 | Qwen3-VL | Qwen3-VL 2B-32B and 30B-A3B (text only for now: pictures come later) |
 | Hunyuan | Tencent Hunyuan 0.5B-7B Instruct, Hy-MT2 7B (translation) |
@@ -165,7 +166,8 @@ the CPU instead.
 `tools/check_models.py` checks a real file of each of these before every release (header,
 tokenizer and chat template, without downloading the weights). Models with other architectures or
 tokenizers (BERT-style embedding models, Inkling-2) are listed with the reason
-they do not run yet, so you can see what is coming. Pictures (vision) need more engine work.
+they do not run yet, so you can see what is coming. Pictures work with Gemma 3 so far
+([Pictures](vision.md)); the other vision models come next.
 
 **Thinking models** (marked *Thinking*, such as DeepSeek R1) reason step by step before they
 answer. In the chat, the reasoning folds into a small "Thought it through" line above the

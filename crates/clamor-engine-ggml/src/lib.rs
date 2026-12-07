@@ -16,9 +16,10 @@ mod gguf;
 mod llama;
 mod smoke;
 mod tokenizer;
+mod vision;
 pub mod tools;
 
-pub use chat::{encode_chat, encode_chat_opts, taking_turns, encode_chat_with_tools, render as render_chat, render_opts, render_with_tools, template_can_skip_thinking, template_efforts, effort_value, EFFORTS, template_supports_tools, ChatMessage, ChatOptions, CHATML};
+pub use chat::{encode_chat, encode_chat_opts, encode_chat_layout, PictureMarks, taking_turns, encode_chat_with_tools, render as render_chat, render_opts, render_with_tools, template_can_skip_thinking, template_efforts, effort_value, EFFORTS, template_supports_tools, ChatMessage, ChatOptions, CHATML};
 pub use cpu::default_threads;
 pub use devices::{list_devices, DeviceInfo, DeviceKind};
 
@@ -27,8 +28,9 @@ pub use devices::{list_devices, DeviceInfo, DeviceKind};
 pub const CPU_DEVICE: usize = usize::MAX;
 pub use executor::{decode_acts, encode_acts, NON_FINITE, ExecutorOptions, GgmlExecutor, ModelDrafter, PartExecutor, Sampling, SharedExecutor};
 pub use gguf::{GgufFile, GgufTensorInfo, SlicePlan};
-pub use llama::{EmbedHparams, Pooling, MoeHparams, Ngram, PerLayer, Scales, SsmHparams, plan_stage_slice, stage_tensors, stage_tensors_with, DEFAULT_PREFILL_CHUNK, KvType, LlamaHparams, LlamaInput, LlamaOutput, LlamaStage, Logits, StageOptions};
+pub use llama::{EmbedHparams, Pooling, MoeHparams, Ngram, PerLayer, Scales, SsmHparams, plan_stage_slice, stage_tensors, stage_tensors_with, DEFAULT_PREFILL_CHUNK, KvType, LlamaHparams, LlamaInput, LlamaOutput, LlamaStage, Logits, PictureRows, StageOptions};
 pub use smoke::{matmul_check, matmul_gflops, mem_bandwidth_gbps, MatmulReport};
+pub use vision::{Projector, Rgb, VisionEncoder, VisionHparams};
 pub use tokenizer::{supports_pre, token_type, StreamDecoder, Tokenizer};
 
 /// Model architectures the engine runs (`general.architecture`).

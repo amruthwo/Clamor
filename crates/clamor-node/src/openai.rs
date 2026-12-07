@@ -229,6 +229,52 @@ fn text_of(v: &Option<Value>) -> String {
     }
 }
 
+/// A message's pictures: `image_url` parts with `data:` URLs (the coordinator does not fetch
+/// web addresses for callers), as their bytes.
+fn pictures_of(v: &Option<Value>) -> Result<Vec<Vec<u8>>, String> {
+    use base64::Engine;
+    let Some(Value::Array(parts)) = v else { return Ok(Vec::new()) };
+    let mut out = Vec::new();
+    for p in parts.iter().filter(|p| p.get("type").and_then(Value::as_str) == Some("image_url")) {
+        let url = p.pointer("/image_url/url").or_else(|| p.get("image_url")).and_then(Value::as_str).unwrap_or_default();
+        let Some(data) = url.strip_prefix("data:").and_then(|d| d.split_once(";base64,")).map(|(_, b)| b) else {
+            return Err("pictures must be sent as data: URLs (base64); Clamor does not fetch web addresses".into());
+        };
+        let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| format!("a picture's data: URL is not valid base64: {e}"))?;
+        if bytes.len() > crate::pictures::MAX_BYTES {
+            return Err(format!("a picture is larger than {} MB", crate::pictures::MAX_BYTES >> 20));
+        }
+        out.push(bytes);
+    }
+    Ok(out)
+}
+
+/// The pictures of a request (`raw`: each message's), kept, counted into the messages, and laid
+/// out in the prompt; then encoded. Err: a message for the caller.
+async fn see(eyes: Option<crate::pictures::Eyes>, raw: Vec<Vec<Vec<u8>>>, tok: &clamor_engine_ggml::Tokenizer, msgs: &mut [ChatMessage], opts: &clamor_engine_ggml::ChatOptions, model: &str, n_ctx: u32) -> Result<(Vec<u32>, crate::generate::Seen), String> {
+    let Some(eyes) = eyes else {
+        return Err(format!("the running model ({model}) cannot see pictures: start one that can (Models: Find a model, Vision), with its image encoder"));
+    };
+    let mut refs = Vec::new();
+    for (m, pics) in msgs.iter_mut().zip(raw) {
+        for bytes in pics {
+            let e = eyes.clone();
+            let r = tokio::task::spawn_blocking(move || e.keep(&bytes, "picture")).await.map_err(|e| e.to_string())??;
+            m.pictures.push(eyes.words(&r));
+            refs.push(r);
+        }
+    }
+    if refs.len() > 16 {
+        return Err("up to 16 pictures in a request".into());
+    }
+    let (prompt, at) = clamor_engine_ggml::encode_chat_layout(tok, msgs, opts).map_err(|e| e.to_string())?;
+    if prompt.len() as u32 >= n_ctx {
+        return Err(format!("the messages and pictures are {} tokens; the context holds {n_ctx}", prompt.len()));
+    }
+    let rows = eyes.encode(&refs).await?;
+    Ok((prompt, crate::generate::Seen { at, rows }))
+}
+
 /// OpenAI's roles in the model's chat template: "developer" is a system prompt; "tool" (and
 /// the older "function") is a tool's result.
 fn role_of(r: &str) -> &'static str {
@@ -274,7 +320,12 @@ pub async fn chat_completions(State(shared): State<Shared>, body: axum::body::By
         let history = req.messages.len();
         req.model = crate::router::choose(&shared.lock().unwrap(), &question, history).or(req.model);
     }
-    let (head, _epoch, n_ctx, tok) = match crate::portal::ready_pipeline_for(&shared, req.model.as_deref()) {
+    let raw_pictures = match req.messages.iter().map(|m| pictures_of(&m.content)).collect::<Result<Vec<_>, _>>() {
+        Ok(p) => p,
+        Err(e) => return error(StatusCode::BAD_REQUEST, &e, "invalid_request"),
+    };
+    let has_pictures = raw_pictures.iter().any(|p| !p.is_empty());
+    let (head, epoch, n_ctx, tok) = match crate::portal::ready_pipeline_for(&shared, req.model.as_deref()) {
         Ok(x) => x,
         Err((s, m)) => return error(s, &format!("{m} (start a model in Clamor: Models)"), "model_not_ready"),
     };
@@ -294,7 +345,7 @@ pub async fn chat_completions(State(shared): State<Shared>, body: axum::body::By
             }
         }
     }
-    let msgs: Vec<ChatMessage> = req.messages.iter().map(|m| chat_message(m, &call_names)).collect();
+    let mut msgs: Vec<ChatMessage> = req.messages.iter().map(|m| chat_message(m, &call_names)).collect();
     // Thinking on or off, for templates that can (chat_template_kwargs.enable_thinking).
     let enable_thinking = req.chat_template_kwargs.as_ref().and_then(|k| k.get("enable_thinking")).and_then(Value::as_bool).filter(|_| clamor_engine_ggml::template_can_skip_thinking(&tok));
     // How hard it thinks (reasoning_effort, or chat_template_kwargs.reasoning_effort).
@@ -305,9 +356,17 @@ pub async fn chat_completions(State(shared): State<Shared>, body: axum::body::By
     };
     let enable_thinking = off.or(enable_thinking);
     let sampling = sampling_of(&shared, req.model.as_deref(), &req.sampling, enable_thinking != Some(false));
-    let prompt = match clamor_engine_ggml::encode_chat_opts(&tok, &msgs, &clamor_engine_ggml::ChatOptions { tools: tools.clone(), enable_thinking, reasoning_effort }) {
-        Ok(p) => p,
-        Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string(), "invalid_request"),
+    let opts = clamor_engine_ggml::ChatOptions { tools: tools.clone(), enable_thinking, reasoning_effort };
+    let (prompt, seen) = if has_pictures {
+        match see(crate::pictures::Eyes::of(&shared, epoch), raw_pictures, &tok, &mut msgs, &opts, &model, n_ctx).await {
+            Ok(x) => x,
+            Err(e) => return error(StatusCode::BAD_REQUEST, &e, "invalid_request"),
+        }
+    } else {
+        match clamor_engine_ggml::encode_chat_opts(&tok, &msgs, &opts) {
+            Ok(p) => (p, Default::default()),
+            Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string(), "invalid_request"),
+        }
     };
     let room = n_ctx.saturating_sub(prompt.len() as u32);
     if room == 0 {
@@ -326,7 +385,7 @@ pub async fn chat_completions(State(shared): State<Shared>, body: axum::body::By
 
     if !req.stream {
         let (tok2, stops2, stop2) = (tok.clone(), stops.clone(), stop.clone());
-        let r = crate::generate::run_with(head, prompt, max_new, Some(stop.clone()), sampling, Some(tok.clone()), move |t| {
+        let r = crate::generate::run_seeing(head, prompt, seen, max_new, Some(stop.clone()), sampling, Some(tok.clone()), move |t| {
             if !stops2.is_empty() && cut(&tok2.decode_reply(t), &stops2).is_some() {
                 stop2.notify_one();
             }
@@ -370,7 +429,7 @@ pub async fn chat_completions(State(shared): State<Shared>, body: axum::body::By
         let sent = Arc::new(std::sync::Mutex::new(0usize));
         let (tok2, stops2, stop2, tx2, sent2, chunk2) = (tok.clone(), stops.clone(), stop.clone(), tx.clone(), sent.clone(), chunk.clone());
         let with_tools = tools.is_some();
-        let r = crate::generate::run_with(head, prompt, max_new, Some(stop.clone()), sampling, Some(tok.clone()), move |t| {
+        let r = crate::generate::run_seeing(head, prompt, seen, max_new, Some(stop.clone()), sampling, Some(tok.clone()), move |t| {
             let text = tok2.decode_reply(t);
             let mut end = match cut(&text, &stops2) {
                 Some(at) => {
@@ -709,6 +768,18 @@ mod tests {
     fn message_content_and_roles() {
         assert_eq!(text_of(&Some(json!("hi"))), "hi");
         assert_eq!(text_of(&Some(json!([{ "type": "text", "text": "a" }, { "type": "image_url", "image_url": {} }, { "type": "text", "text": "b" }]))), "a\nb");
+    }
+
+    #[test]
+    fn pictures_come_as_data_urls_only() {
+        let ok = Some(json!([{ "type": "text", "text": "what is it?" }, { "type": "image_url", "image_url": { "url": "data:image/png;base64,aGVsbG8=" } }]));
+        assert_eq!(pictures_of(&ok).unwrap(), vec![b"hello".to_vec()]);
+        assert!(pictures_of(&Some(json!("just text"))).unwrap().is_empty());
+        // The coordinator never fetches a web address for a caller.
+        let web = Some(json!([{ "type": "image_url", "image_url": { "url": "http://192.168.1.1/admin.png" } }]));
+        assert!(pictures_of(&web).unwrap_err().contains("data: URLs"));
+        let bad = Some(json!([{ "type": "image_url", "image_url": { "url": "data:image/png;base64,@@@" } }]));
+        assert!(pictures_of(&bad).is_err());
         assert_eq!(text_of(&None), "");
         assert_eq!((role_of("developer"), role_of("tool"), role_of("assistant"), role_of("user")), ("system", "tool", "assistant", "user"));
     }

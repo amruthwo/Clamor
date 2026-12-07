@@ -1674,37 +1674,23 @@ async fn answer(shared: Shared, id: String, caller: Caller, conv: crate::chats::
             };
             // Pictures: the model looks at them first (the coordinator runs the start of the
             // model and its image encoder), then answers without tools.
-            let mut engine: Option<crate::stage::EngineConfig> = None;
-            let (encoder, device, threads, config_dir) = {
-                let mut sw = shared.lock().unwrap();
-                let (threads, config_dir) = (sw.engine.threads, sw.auth.config_dir.clone());
-                engine = Some(sw.engine.clone());
-                let p = sw.pipeline_at(chosen_epoch);
-                (p.as_ref().and_then(|p| p.encoder.clone()), p.and_then(|p| p.stages.first()).and_then(|s| s.device.clone()), threads, config_dir)
-            };
-            let seeing: Option<(std::path::PathBuf, clamor_engine_ggml::VisionHparams)> = encoder.and_then(|enc| crate::pictures::encoder_hparams(&enc).map(|hp| (enc, hp)));
-            let with_pictures = seeing.as_ref().and_then(|(enc, hp)| {
-                let words = |p: &crate::pictures::PictureRef| crate::pictures::words(hp, p);
+            let seeing = crate::pictures::Eyes::of(&shared, chosen_epoch);
+            let with_pictures = seeing.as_ref().and_then(|eyes| {
+                let words = |p: &crate::pictures::PictureRef| eyes.words(p);
                 let (msgs, pics) = crate::chats::model_messages_with(&conv, Some(&words));
                 if pics.iter().all(|p| p.is_empty()) {
                     return None;
                 }
-                Some((enc.clone(), crate::generate::fit_prompt_seeing(&tok, msgs, pics, &think.opts(None), n_ctx)))
+                Some((eyes.clone(), crate::generate::fit_prompt_seeing(&tok, msgs, pics, &think.opts(None), n_ctx)))
             });
             match with_pictures {
                 Some((_, Err(e))) => fail_reply(&shared, &id, &tx, e),
-                Some((enc, Ok((prompt, placed)))) => {
+                Some((eyes, Ok((prompt, placed)))) => {
                     let n = placed.len();
                     let _ = tx.send(Progress { status: Some(if n == 1 { "Looking at the picture\u{2026}".into() } else { format!("Looking at the {n} pictures\u{2026}") }), ..Default::default() });
-                    // The GPU the start of the model runs on, else the one the coordinator was
-                    // told to use (--device), else the CPU.
-                    let dev = match device.as_deref() {
-                        Some(d) => clamor_engine_ggml::list_devices().into_iter().find(|x| x.name == d).map(|x| x.index).unwrap_or(clamor_engine_ggml::CPU_DEVICE),
-                        None => engine.as_ref().and_then(|e| e.device_index().ok()).unwrap_or(clamor_engine_ggml::CPU_DEVICE),
-                    };
                     let refs: Vec<crate::pictures::PictureRef> = placed.iter().map(|(_, p)| p.clone()).collect();
                     let encoded = tokio::select! {
-                        r = crate::pictures::encode(&config_dir, &enc, dev, threads, &refs) => Some(r),
+                        r = eyes.encode(&refs) => Some(r),
                         _ = stop.notified() => None,
                     };
                     match encoded {

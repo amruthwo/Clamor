@@ -226,3 +226,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// What a running model sees pictures with: its image encoder on the coordinator, and the device
+/// to run it on (the GPU the start of the model runs on, else the coordinator's --device, else
+/// the CPU).
+#[derive(Clone)]
+pub struct Eyes {
+    pub encoder: PathBuf,
+    pub hp: VisionHparams,
+    device: usize,
+    threads: usize,
+    config_dir: PathBuf,
+}
+
+impl Eyes {
+    /// The eyes of the running model `epoch`; None: it cannot see.
+    pub fn of(shared: &crate::coordinator::Shared, epoch: u32) -> Option<Eyes> {
+        let (encoder, stage_device, engine, config_dir) = {
+            let mut sw = shared.lock().unwrap();
+            let (engine, config_dir) = (sw.engine.clone(), sw.auth.config_dir.clone());
+            let p = sw.pipeline_at(epoch)?;
+            (p.encoder.clone()?, p.stages.first().and_then(|s| s.device.clone()), engine, config_dir)
+        };
+        let hp = encoder_hparams(&encoder)?;
+        let device = match stage_device {
+            Some(d) => clamor_engine_ggml::list_devices().into_iter().find(|x| x.name == d).map(|x| x.index).unwrap_or(clamor_engine_ggml::CPU_DEVICE),
+            None => engine.device_index().ok().unwrap_or(clamor_engine_ggml::CPU_DEVICE),
+        };
+        Some(Eyes { encoder, hp, device, threads: engine.threads, config_dir })
+    }
+
+    /// How many image words a picture takes.
+    pub fn words(&self, p: &PictureRef) -> u32 {
+        words(&self.hp, p)
+    }
+
+    /// Kept pictures as image words.
+    pub async fn encode(&self, pictures: &[PictureRef]) -> Result<Vec<Arc<Vec<f32>>>, String> {
+        encode(&self.config_dir, &self.encoder, self.device, self.threads, pictures).await
+    }
+
+    /// Keep a picture (as `save`).
+    pub fn keep(&self, bytes: &[u8], name: &str) -> Result<PictureRef, String> {
+        save(&self.config_dir, bytes, name)
+    }
+}

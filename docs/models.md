@@ -16,7 +16,7 @@ change as devices join, leave or pause.
   call functions), **Thinking** (it reasons step by step before answering), **Vision**
   (it can look at pictures; see [Pictures](vision.md)), **Embedding** (turns text into vectors
   for search; not a chat model), **Code**. Several can be on at once. Models that can see
-  pictures in general, but not yet in Clamor (Qwen3-VL, Gemma 4, Qwen3.5), show Vision dimmed,
+  pictures in general, but not yet in Clamor (Gemma 4, Qwen3.5/3.6), show Vision dimmed,
   marked "(later)".
 - **Best fit** marks the biggest model that runs here at a usable speed.
 
@@ -157,7 +157,7 @@ the CPU instead.
 | gpt-oss | OpenAI gpt-oss 20B and 120B (mixtures of experts) |
 | Gemma 3 | Google Gemma 3 1B, 4B, 12B, 27B ([pictures](vision.md) with 4B and up) |
 | Gemma 4 | Google Gemma 4 E2B, E4B, 12B, 31B, and the 26B-A4B mixture of experts (text) |
-| Qwen3-VL | Qwen3-VL 2B-32B and 30B-A3B (text only for now: pictures come later) |
+| Qwen3-VL | Qwen3-VL 2B-32B and 30B-A3B ([pictures](vision.md)) |
 | Hunyuan | Tencent Hunyuan 0.5B-7B Instruct, Hy-MT2 7B (translation) |
 | LFM2 | LiquidAI LFM2.5 350M, 1.2B, and the 8B-A1B and 24B-A2B mixtures of experts |
 | Qwen4 | Qwen4-35B-A3B (mixture of experts; one-file uploads such as lmstudio-community's) |

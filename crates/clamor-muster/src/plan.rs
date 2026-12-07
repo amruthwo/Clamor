@@ -123,6 +123,11 @@ pub struct ModelSpec {
     /// layers' caches, so those go with them); 0 when any split works.
     #[serde(default)]
     pub tail_layers: u32,
+    /// Layers at the start the coordinator should run itself when it has room (Qwen3-VL: the
+    /// layers a picture's deepstack rows join, which only the device with the picture has);
+    /// 0 for none. Unlike `tail_layers` a preference: a layout without it still works.
+    #[serde(default)]
+    pub head_layers: u32,
 }
 
 fn all_weights() -> f64 {
@@ -178,6 +183,7 @@ pub fn catalog(q: Quant) -> Vec<ModelSpec> {
             kv_ratio: 0.125,
             active: 1.0,
             tail_layers: 0,
+            head_layers: 0,
         })
         .collect()
 }
@@ -400,6 +406,28 @@ fn evaluate<'a>(model: &ModelSpec, ctx: u32, subset: &[&'a PlanNode], topo: Topo
         }
         stages.retain(|(_, l)| *l > 0);
     }
+    // Layers the coordinator should run itself: it takes them from the stages after it (nearest
+    // first; the last stage keeps its tail block), joining the layout if it has room.
+    if model.head_layers > 0 && !stages.first().is_some_and(|(n, l)| n.is_coordinator && *l >= model.head_layers) {
+        if let Some(i) = subset.iter().position(|n| n.is_coordinator) {
+            let want = model.head_layers.min(caps[i]);
+            if !stages.first().is_some_and(|(n, _)| n.is_coordinator) && want > 0 && stages.len() < subset.len() {
+                stages.insert(0, (subset[i], 0));
+            }
+            if stages.len() > 1 && stages[0].0.is_coordinator {
+                let mut need = want.saturating_sub(stages[0].1);
+                let last = stages.len() - 1;
+                for j in 1..stages.len() {
+                    let keep = if j == last { model.tail_layers } else { 0 };
+                    let t = need.min(stages[j].1.saturating_sub(keep));
+                    stages[j].1 -= t;
+                    stages[0].1 += t;
+                    need -= t;
+                }
+                stages.retain(|(_, l)| *l > 0);
+            }
+        }
+    }
 
     let act = model.activation_bytes();
     let decode_s: f64 = stages
@@ -435,8 +463,11 @@ pub fn plan_model_with(model: &ModelSpec, ctx: u32, nodes: &[PlanNode], topo: To
             continue;
         }
         if let Some(ev) = evaluate(model, ctx, &subset, topo) {
+            // With `head_layers`, layouts where the coordinator runs them come first.
+            let head_ok = |e: &Evaluated| model.head_layers == 0 || e.stages.first().is_some_and(|(n, l)| n.is_coordinator && *l >= model.head_layers.min(model.n_layers));
             let better = match &best {
                 None => true,
+                Some(b) if head_ok(&ev) != head_ok(b) => head_ok(&ev),
                 Some(b) => ev.decode_s < b.decode_s - 1e-12 || (ev.decode_s <= b.decode_s + 1e-12 && ev.stages.len() < b.stages.len()),
             };
             if better {
@@ -614,6 +645,24 @@ mod tests {
         let small = vec![node("coord", 12.0, 100.0, 0.0, 1000.0, true), node("member", 2.0, 30.0, 1.0, 1000.0, false)];
         let p = plan_model(&m, 2048, &small);
         assert!(!p.feasible || p.stages.len() == 1 || p.stages.last().unwrap().layer_end - p.stages.last().unwrap().layer_start >= m.tail_layers, "{:?}", p.stages);
+    }
+
+    /// Qwen3-VL with pictures: the coordinator (which has the pictures) runs the first layers
+    /// even when a faster device could hold them, joining the layout if needed.
+    #[test]
+    fn the_coordinator_keeps_the_first_layers_when_asked() {
+        let mut m = model("14b");
+        let nodes = vec![node("coord", 6.0, 20.0, 0.0, 1000.0, true), node("member", 12.0, 100.0, 1.0, 1000.0, false)];
+        m.head_layers = 3;
+        let p = plan_model(&m, 2048, &nodes);
+        assert!(p.feasible, "{:?}", p.notes);
+        let first = &p.stages[0];
+        assert!(first.node.0 == "coord" && first.layer_start == 0 && first.layer_end >= 3, "{:?}", p.stages);
+        assert_eq!(p.stages.iter().map(|s| s.layer_end - s.layer_start).sum::<u32>(), m.n_layers);
+        // No room on the coordinator: the layout stands without it.
+        let tiny = vec![node("coord", 0.01, 20.0, 0.0, 1000.0, true), node("member", 12.0, 100.0, 1.0, 1000.0, false)];
+        let p = plan_model(&m, 2048, &tiny);
+        assert!(p.feasible && p.stages.iter().all(|s| s.node.0 != "coord" || s.layer_end > s.layer_start), "{:?}", p.stages);
     }
 
     /// plan_nodes offers a measured GPU as its own option, sized by the GPU's memory (dedicated),

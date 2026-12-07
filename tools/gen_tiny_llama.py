@@ -19,7 +19,7 @@ p.add_argument("out")
 p.add_argument("--layers", type=int, default=4)
 p.add_argument("--seed", type=int, default=0)
 p.add_argument("--tied", action="store_true", help="omit output.weight (lm_head tied to token_embd)")
-p.add_argument("--arch", choices=["llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "smollm3", "granite", "phi3", "gpt-oss", "gemma3", "gemma4", "hunyuan-dense", "lfm2", "lfm2moe", "qwen4exp"], default="llama",
+p.add_argument("--arch", choices=["llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "smollm3", "granite", "phi3", "gpt-oss", "gemma3", "gemma4", "hunyuan-dense", "lfm2", "lfm2moe", "qwen4exp", "qwen3vl"], default="llama",
                help="qwen2: q/k/v biases and NEOX RoPE (as Qwen2/2.5); qwen3: per-head RMS norm on q and k, "
                     "NEOX RoPE, and a head size that is not embedding / heads (as Qwen3)")
 p.add_argument("--moe", action="store_true", help="gemma4: the 26B-A4B's shape (experts beside the dense block, fused gate/up, head counts per layer, full layers without v) instead of E2B's (per-layer embeddings, shared KV caches)")
@@ -32,7 +32,7 @@ p.add_argument("--bytes-vocab", action="store_true",
                help="add a byte-level BPE tokenizer: the 256 byte tokens + ChatML specials, no merges (vocab 259)")
 p.add_argument("--embed", action="store_true", help="an embedding model: qwen3 -> last-token pooling (as Qwen3-Embedding), gemma3 -> gemma-embedding (EmbeddingGemma: both ways, mean pooling, dense_2/dense_3); no output.weight")
 p.add_argument("--image-tokens", action="store_true",
-               help="with --bytes-vocab: also Gemma 3's picture tokens <start_of_image>, <end_of_image>, <image_soft_token> (vocab 262)")
+               help="with --bytes-vocab: also the picture tokens (vocab 262): Gemma 3's <start_of_image>, <end_of_image>, <image_soft_token>; qwen3vl's <|vision_start|>, <|vision_end|>, <|image_pad|>")
 p.add_argument("--template", help="a file holding a chat template to store as tokenizer.chat_template")
 a = p.parse_args()
 assert not a.embed or a.arch in ("qwen3", "gemma3"), "--embed is for qwen3 or gemma3"
@@ -46,7 +46,7 @@ E, H, HKV, FF, V, CTX = 64, 4, 2, 128, 128, a.ctx
 if a.bytes_vocab:
     V = 262 if a.image_tokens else 259
 HD = E // H
-if a.arch in ("qwen3", "qwen3moe", "gemma3", "hunyuan-dense"):
+if a.arch in ("qwen3", "qwen3moe", "qwen3vl", "gemma3", "hunyuan-dense"):
     HD = 24  # q is H * HD = 96 wide while the embedding is 64: the head size is stated, not derived
 # qwen35: attention heads of 32 with 8 rotated dims; delta nets with 2 key heads and 4 value heads of
 # 16 (each key head serves value heads h with h % 2 == its index), convolution over 4 tokens.
@@ -81,7 +81,7 @@ def add_bytes_vocab(wr):
             enc[b] = chr(255 + n)
     tokens = [enc[b] for b in range(256)] + ["<|endoftext|>", "<|im_start|>", "<|im_end|>"]
     if a.image_tokens:
-        tokens += ["<start_of_image>", "<end_of_image>", "<image_soft_token>"]
+        tokens += ["<|vision_start|>", "<|vision_end|>", "<|image_pad|>"] if a.arch == "qwen3vl" else ["<start_of_image>", "<end_of_image>", "<image_soft_token>"]
     wr.add_tokenizer_model("gpt2")
     wr.add_tokenizer_pre("gpt2")
     wr.add_token_list(tokens)
@@ -413,10 +413,15 @@ if a.arch in ("qwen3moe", "qwen35moe", "gpt-oss"):
 if a.arch == "qwen35moe":
     # Qwen3.6-35B-A3B also has a shared expert every token runs, scaled by sigmoid(its gate).
     wr.add_uint32("qwen35moe.expert_shared_feed_forward_length", FFE)
-if a.arch in ("qwen3", "qwen3moe", "gemma3", "hunyuan-dense"):
+if a.arch in ("qwen3", "qwen3moe", "qwen3vl", "gemma3", "hunyuan-dense"):
     wr.add_key_length(HD)
     wr.add_value_length(HD)
 wr.add_rope_freq_base(1e6 if a.arch == "gemma3" else 10000.0)
+if a.arch == "qwen3vl":
+    # Qwen3-VL: 12 rotated pairs, interleaved over time, height and width (4 each); the picture
+    # rows' two deepstack parts join the first two layers' outputs.
+    wr.add_array("qwen3vl.rope.dimension_sections", [4, 4, 4, 0])
+    wr.add_uint32("qwen3vl.n_deepstack_layers", 2)
 if a.arch == "gemma3":
     # Five of every six layers slide (window 3 here; 1024 in the 4B), with RoPE base 10000; the
     # others use the base above, scaled linearly by 1/8. Final logits soft-capped at 30.
@@ -510,7 +515,7 @@ for i in range(0 if Q35 or a.arch == "phi3" else a.layers):
     if a.arch in ("qwen2", "gpt-oss"):
         for nm, rows in (("attn_q", H * HD), ("attn_k", HKV * HD), ("attn_v", HKV * HD)):
             wr.add_tensor(f"blk.{i}.{nm}.bias", (0.5 * rng.standard_normal(rows)).astype(np.float32))
-    if a.arch in ("qwen3", "qwen3moe", "gemma3", "hunyuan-dense"):
+    if a.arch in ("qwen3", "qwen3moe", "qwen3vl", "gemma3", "hunyuan-dense"):
         wr.add_tensor(f"blk.{i}.attn_q_norm.weight", (1 + 0.2 * rng.standard_normal(HD)).astype(np.float32))
         wr.add_tensor(f"blk.{i}.attn_k_norm.weight", (1 + 0.2 * rng.standard_normal(HD)).astype(np.float32))
     wr.add_tensor(f"blk.{i}.attn_output.weight", w(E, H * HD))

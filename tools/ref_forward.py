@@ -21,7 +21,8 @@ p.add_argument("out")
 p.add_argument("--tokens", default="1,5,9,23,42,7")
 p.add_argument("--raw", help="also write raw little-endian f32 files to this directory")
 p.add_argument("--pictures", help="raw f32 file: a picture's image words (rows of n_embd), which replace the token embeddings at --picture-at")
-p.add_argument("--picture-at", type=int, default=0, help="the picture's first position; its words also see each other both ways")
+p.add_argument("--picture-at", type=int, default=0, help="the picture's first position; its words also see each other both ways (Gemma 3)")
+p.add_argument("--grid", help="Qwen3-VL: the picture's image words as NX,NY (columns, rows), for their RoPE positions")
 p.add_argument("--generate", type=int, default=0, help="also generate this many tokens greedily (written to generated.txt with --raw)")
 a = p.parse_args()
 toks = [int(t) for t in a.tokens.split(",")]
@@ -59,7 +60,7 @@ def kv(k):
 file_arch = str(kv("general.architecture"))
 # EmbeddingGemma: Gemma 3's layers attending both ways, for embeddings.
 arch = "gemma3" if file_arch == "gemma-embedding" else file_arch
-assert arch in ("llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "smollm3", "granite", "phi3", "gpt-oss", "gemma3", "gemma4", "hunyuan-dense", "lfm2", "lfm2moe", "qwen4exp"), f"unsupported architecture {arch}"
+assert arch in ("llama", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "smollm3", "granite", "phi3", "gpt-oss", "gemma3", "gemma4", "hunyuan-dense", "lfm2", "lfm2moe", "qwen4exp", "qwen3vl", "qwen3vlmoe"), f"unsupported architecture {arch}"
 P = file_arch + "."
 def kv_or(k, d):
     return kv(k) if k in r.fields else d
@@ -76,7 +77,7 @@ if (P + "rope.scaling.alpha") in r.fields:  # Hunyuan's NTK alpha: base * alpha^
 HD = int(kv(P + "attention.key_length")) if (P + "attention.key_length") in r.fields else E // H
 # Qwen2/3 rotate the two halves of each head (NEOX); llama.cpp's converter permutes Llama's q/k
 # weights so Llama rotates adjacent pairs (NORM).
-NEOX = arch in ("qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "phi3", "gpt-oss", "gemma3", "gemma4", "hunyuan-dense", "lfm2", "lfm2moe", "qwen4exp")
+NEOX = arch in ("qwen3vl", "qwen3vlmoe", "qwen2", "qwen3", "qwen35", "qwen3moe", "qwen35moe", "phi3", "gpt-oss", "gemma3", "gemma4", "hunyuan-dense", "lfm2", "lfm2moe", "qwen4exp")
 LFM2 = arch in ("lfm2", "lfm2moe")
 Q35 = arch in ("qwen35", "qwen35moe", "qwen4exp")
 # Dimensions of each head that RoPE rotates (Qwen3.5: the first quarter; the rest pass through).
@@ -117,12 +118,43 @@ if arch == "gemma3":
 POOL = int(kv_or(P + "pooling_type", 0))
 BIDIR = file_arch == "gemma-embedding"
 
+# Qwen3-VL: interleaved multi-axis RoPE (time, height, width; sections per axis) and the image
+# encoder's "deepstack" rows added to the first layers' outputs at the picture's words.
+MROPE = [int(v) for v in kv_or(P + "rope.dimension_sections", [])] if arch in ("qwen3vl", "qwen3vlmoe") else []
+MROPE = MROPE if any(MROPE) else []
+DS = int(kv_or(P + "n_deepstack_layers", 0)) if arch in ("qwen3vl", "qwen3vlmoe") else 0
+def mrope_positions(n):
+    """[n, 3] (time, height, width) as Hugging Face's get_rope_index: text goes on from the
+    picture's start plus its longer side; the picture's words keep its start in time."""
+    out, shift = np.zeros((n, 3)), 0
+    nx, ny = (int(v) for v in a.grid.split(",")) if a.grid else (0, 0)
+    for i in range(n):
+        if a.grid and a.picture_at <= i < a.picture_at + nx * ny:
+            k = i - a.picture_at
+            out[i] = [a.picture_at, a.picture_at + k // nx, a.picture_at + k % nx]
+        else:
+            if a.grid and i >= a.picture_at + nx * ny:
+                shift = nx * ny - max(nx, ny)
+            out[i] = i - shift
+    return out
+def mrope_axis():
+    """Each rotated pair's axis: Hugging Face's interleaving (height at 1, 4, 7.., width at 2,
+    5, 8.., each for its section's length; time elsewhere)."""
+    ax = np.zeros(ROT // 2, dtype=int)
+    for d, off in ((1, 1), (2, 2)):
+        ax[off : MROPE[d] * 3 : 3] = d
+    return ax
+
 def rms(x, g): return x / np.sqrt((x * x).mean(-1, keepdims=True) + eps) * g
 def rope(x, pos, b=None, scale=1.0, R=None, ff=None):  # x: [T, heads, HD]; rotates the first R (ROT) dims
     R = R or ROT
     ff = FF if ff is None else ff
     i = np.arange(R // 2)
-    ang = pos[:, None] * scale * (b or base) ** (-2.0 * i / R) / ff
+    if pos.ndim == 2:  # multi-axis positions [T, 3]: each pair turns with its axis
+        pos_i = pos[:, mrope_axis()]
+        ang = pos_i * scale * (b or base) ** (-2.0 * i / R) / ff
+    else:
+        ang = pos[:, None] * scale * (b or base) ** (-2.0 * i / R) / ff
     mscale = ROPE_ATTN
     if YARN > 1:
         corr = lambda n_rot: R * np.log(YARN_ORIG / (n_rot * 2 * np.pi)) / (2 * np.log(base))
@@ -261,14 +293,14 @@ def delta_net(l, h):
 
 def forward(toks):
     """Full forward pass (no cache). Returns per-layer hidden states and logits for every token."""
-    n = len(toks); pos = np.arange(n)
+    n = len(toks); pos = mrope_positions(n) if MROPE else np.arange(n)
     x = T["token_embd.weight"][toks] * EMB_SCALE
     span = None
     if a.pictures:  # the picture's rows, unscaled (already in the model's embedding space)
-        rows = np.fromfile(a.pictures, dtype="<f4").reshape(-1, x.shape[1])
+        rows = np.fromfile(a.pictures, dtype="<f4").reshape(-1, x.shape[1] * (1 + DS))
         span = (a.picture_at, a.picture_at + len(rows))
         x = x.copy()
-        x[span[0]:span[1]] = rows
+        x[span[0]:span[1]] = rows[:, : x.shape[1]]
     hidden = []
     mask = np.triu(np.full((n, n), -np.inf, dtype=np.float32), 1)
     if BIDIR:
@@ -321,7 +353,7 @@ def forward(toks):
             m = mask + np.where(np.abs(np.arange(n)[:, None] - np.arange(n)[None, :]) > SWA // 2, -np.inf, 0).astype(np.float32)
         elif sliding(l):  # sliding-window layers see only the last SWA positions
             m = mask + np.where(np.arange(n)[:, None] - np.arange(n)[None, :] >= SWA, -np.inf, 0).astype(np.float32)
-        if span:  # a picture's words see the whole picture (also past the window, as Hugging Face's Gemma 3)
+        if span and arch == "gemma3":  # a picture's words see the whole picture (also past the window, as Hugging Face's Gemma 3)
             m = m.copy()
             m[span[0]:span[1], span[0]:span[1]] = 0
         sc = np.einsum("qhd,khd->hqk", q, k) * (ATT_SCALE if ATT_SCALE else 1 / np.sqrt(HD)) + m
@@ -352,6 +384,8 @@ def forward(toks):
         if arch == "gemma3":
             f = rms(f, g("post_ffw_norm"))
         x = x + f * RES_SCALE
+        if span and l < DS:  # Qwen3-VL: the picture's deepstack rows join this layer's output
+            x[span[0]:span[1]] += rows[:, (l + 1) * E : (l + 2) * E]
         hidden.append(x.copy())
     if POOL:
         # An embedding model: the normed states pooled into one vector, projected, length 1.

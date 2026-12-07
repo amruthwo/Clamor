@@ -43,6 +43,9 @@ pub struct ChatMessage {
 pub enum PictureMarks {
     /// Gemma 3: "\n\n<start_of_image>" words "<end_of_image>\n\n".
     Gemma3 { start: u32, end: u32, pad: u32 },
+    /// Qwen3-VL: "<|vision_start|>" words "<|vision_end|>", as its template writes a picture
+    /// (before the message's text).
+    Qwen { start: u32, end: u32, pad: u32 },
 }
 
 impl PictureMarks {
@@ -50,6 +53,9 @@ impl PictureMarks {
         if let (Some(start), Some(end)) = (tok.token_id("<start_of_image>"), tok.token_id("<end_of_image>")) {
             let pad = tok.token_id("<image_soft_token>").unwrap_or(0);
             return Some(PictureMarks::Gemma3 { start, end, pad });
+        }
+        if let (Some(start), Some(end), Some(pad)) = (tok.token_id("<|vision_start|>"), tok.token_id("<|vision_end|>"), tok.token_id("<|image_pad|>")) {
+            return Some(PictureMarks::Qwen { start, end, pad });
         }
         None
     }
@@ -66,6 +72,12 @@ impl PictureMarks {
                 t.push(end);
                 t.extend(nl);
                 (t, at..at + n as usize)
+            }
+            PictureMarks::Qwen { start, end, pad } => {
+                let mut t = vec![start];
+                t.extend(std::iter::repeat_n(pad, n as usize));
+                t.push(end);
+                (t, 1..1 + n as usize)
             }
         }
     }

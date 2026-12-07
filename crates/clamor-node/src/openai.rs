@@ -272,7 +272,8 @@ async fn see(eyes: Option<crate::pictures::Eyes>, raw: Vec<Vec<Vec<u8>>>, tok: &
         return Err(format!("the messages and pictures are {} tokens; the context holds {n_ctx}", prompt.len()));
     }
     let rows = eyes.encode(&refs).await?;
-    Ok((prompt, crate::generate::Seen { at, rows }))
+    let grids = refs.iter().map(|r| eyes.grid(r)).collect();
+    Ok((prompt, crate::generate::Seen { at, rows, grids }))
 }
 
 /// OpenAI's roles in the model's chat template: "developer" is a system prompt; "tool" (and

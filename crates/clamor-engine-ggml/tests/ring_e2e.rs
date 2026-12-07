@@ -732,21 +732,38 @@ async fn rings_return_an_embedding_models_vector() {
 /// from the request's settings; 1-3 stages write what the whole model writes in-process.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn rings_carry_pictures() {
+    rings_carry_pictures_of("gemma3").await;
+}
+
+/// Qwen3-VL: the other stages also need the picture's grid (its words' RoPE positions); the head
+/// holds the deepstack layers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn rings_carry_qwen_pictures() {
+    rings_carry_pictures_of("qwen3vl").await;
+}
+
+async fn rings_carry_pictures_of(arch: &str) {
     if fixture().is_none() {
         return;
     }
+    let qwen = arch == "qwen3vl";
     let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
-    let dir = std::env::temp_dir().join(format!("clamor-ring-vision-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("clamor-ring-vision-{arch}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p = |f: &str| dir.join(f).display().to_string();
     let py = |args: &[String]| assert!(std::process::Command::new("python3").args(args).status().unwrap().success());
-    py(&[format!("{tools}/gen_tiny_llama.py"), p("m.gguf"), "--layers".into(), "4".into(), "--arch".into(), "gemma3".into()]);
-    py(&[format!("{tools}/gen_tiny_vision.py"), p("v.gguf"), "--out-dim".into(), "64".into()]);
+    py(&[format!("{tools}/gen_tiny_llama.py"), p("m.gguf"), "--layers".into(), "4".into(), "--arch".into(), arch.into()]);
+    let proj = if qwen { "qwen3vl" } else { "gemma3" };
+    py(&[format!("{tools}/gen_tiny_vision.py"), p("v.gguf"), "--out-dim".into(), "64".into(), "--proj".into(), proj.into()]);
     let mut enc = VisionEncoder::load(&p("v.gguf"), cpu(), 0).unwrap();
     // Scaled up: the tiny model's own words (Gemma scales them by sqrt(width)) would drown it.
-    let rows: Vec<f32> = enc.encode(&Rgb { width: 8, height: 8, data: (0..8 * 8 * 3).map(|i| (i * 53 % 256) as u8).collect() }).unwrap().iter().map(|v| v * 20.0).collect();
+    let (w, h) = if qwen { (70, 40) } else { (8, 8) };
+    let rows: Vec<f32> = enc.encode(&Rgb { width: w, height: h, data: (0..w * h * 3).map(|i| (i * 53 % 256) as u8).collect() }).unwrap().iter().map(|v| v * 20.0).collect();
+    let (nx, ny) = enc.hp.grid(w, h);
+    let n_pic = nx * ny;
+    assert_eq!(rows.len(), (n_pic * enc.hp.row_width()) as usize);
     let mut prompt: Vec<u32> = vec![1, 5];
-    prompt.extend(std::iter::repeat_n(3u32, 16));
+    prompt.extend(std::iter::repeat_n(3u32, n_pic as usize));
     prompt.extend([9, 23]);
     let (at, n_new) = (2u32, 8usize);
 
@@ -763,12 +780,16 @@ async fn rings_carry_pictures() {
         }
         out
     };
+    whole.set_grids(1, vec![(at, nx, ny)]);
     whole.set_pictures(1, vec![PictureRows { at, rows: rows.clone() }]).unwrap();
     let want = greedy(&mut whole, 1);
     assert_ne!(want, greedy(&mut whole, 2), "the picture made no difference");
 
-    let params = bytes::Bytes::from(serde_json::to_vec(&serde_json::json!({ "pictures": [[at, at + 16]] })).unwrap());
-    for bounds in [&[0u32, 4][..], &[0, 2, 4], &[0, 1, 3, 4]] {
+    let place = if qwen { serde_json::json!([at, at + n_pic, nx, ny]) } else { serde_json::json!([at, at + n_pic]) };
+    let params = bytes::Bytes::from(serde_json::to_vec(&serde_json::json!({ "pictures": [place] })).unwrap());
+    // Qwen3-VL's head holds the two deepstack layers.
+    let splits: &[&[u32]] = if qwen { &[&[0, 4], &[0, 2, 4], &[0, 2, 3, 4]] } else { &[&[0, 4], &[0, 2, 4], &[0, 1, 3, 4]] };
+    for bounds in splits {
         let o = opts(DType::F16, 64);
         let execs: Vec<GgmlExecutor> = bounds.windows(2).map(|w| GgmlExecutor::load(&p("m.gguf"), w[0]..w[1], o.clone()).unwrap()).collect();
         let ring = spawn_ring(execs, 4).await;

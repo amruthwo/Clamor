@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
 """Numpy reference for Clamor's image encoders (crates/clamor-engine-ggml/src/vision.rs).
 
-    ref_vision.py MMPROJ.gguf PIXELS.f32 OUT.f32
+    ref_vision.py MMPROJ.gguf PIXELS.f32 OUT.f32 [WIDTH HEIGHT]
 
 PIXELS.f32: the encoder's input as Clamor prepares it (raw little-endian f32, channel-planar
-[3][size][size], already normalized). OUT.f32: the image words, [n_tokens][out_dim].
+[3][height][width], already normalized; Gemma 3's are square). OUT.f32: the image words, one row
+each ([n_tokens][out_dim]; Qwen3-VL: [out_dim * (1 + deepstack layers)]).
 
 Gemma 3 (SigLIP): 14x14 patches, learned positions, pre-norm transformer blocks (LayerNorm,
 attention both ways, GELU-tanh MLP), post LayerNorm, 4x4 average pooling, RMS norm, projection.
+
+Qwen3-VL (as Hugging Face's Qwen3VLVisionModel): a still picture through both frames' patch
+kernels, learned positions stretched bilinearly (corners aligned) to the patch grid, 2-D rotary
+(the first half of each head's pairs by the patch's row, the second by its column), patches in
+2x2 merge order, GELU-tanh MLPs; the merger (LayerNorm, 2x2 concatenated, exact GELU MLP) and,
+after the deepstack layers, their own mergers (LayerNorm after concatenating).
 """
 import sys
 
@@ -54,8 +61,82 @@ def gelu_tanh(x):
     return 0.5 * x * (1 + np.tanh(np.sqrt(2 / np.pi) * (x + 0.044715 * x ** 3)))
 
 
-def encode(meta, w, px):
+def gelu_erf(x):
+    from math import erf
+    return 0.5 * x * (1 + np.vectorize(erf)(x / np.sqrt(2)))
+
+
+def attention(q, k, v):
+    nh, dh = q.shape[1], q.shape[2]
+    out = np.empty_like(q)
+    for hd in range(nh):
+        s = q[:, hd] @ k[:, hd].T / np.sqrt(dh)
+        s = np.exp(s - s.max(-1, keepdims=True))
+        out[:, hd] = (s / s.sum(-1, keepdims=True)) @ v[:, hd]
+    return out
+
+
+def bilinear_corners(grid, h, w):
+    """grid [side, side, e] stretched to [h, w, e], corners aligned (torch linspace indices)."""
+    side = grid.shape[0]
+    ys = np.linspace(0, side - 1, h)
+    xs = np.linspace(0, side - 1, w)
+    y0 = np.floor(ys).astype(int); y1 = np.minimum(y0 + 1, side - 1); fy = (ys - y0)[:, None, None]
+    x0 = np.floor(xs).astype(int); x1 = np.minimum(x0 + 1, side - 1); fx = (xs - x0)[None, :, None]
+    g = lambda yy, xx: grid[yy][:, xx]
+    return g(y0, x0) * (1 - fy) * (1 - fx) + g(y0, x1) * (1 - fy) * fx + g(y1, x0) * fy * (1 - fx) + g(y1, x1) * fy * fx
+
+
+def encode_qwen3vl(meta, w, px, width, height):
+    patch = int(scalar(meta, "clip.vision.patch_size"))
+    e = int(scalar(meta, "clip.vision.embedding_length"))
+    nh = int(scalar(meta, "clip.vision.attention.head_count"))
+    nl = int(scalar(meta, "clip.vision.block_count"))
+    eps = float(scalar(meta, "clip.vision.attention.layer_norm_epsilon", 1e-6))
+    deep = [i for i, d in enumerate(meta["clip.vision.is_deepstack_layers"]) if d]
+    dh = e // nh
+    pw, ph = width // patch, height // patch
+    # Patches in row order, then each 2x2 square's four together (the squares in row order).
+    order = [(ty * 2 + dy) * pw + tx * 2 + dx for ty in range(ph // 2) for tx in range(pw // 2) for dy in range(2) for dx in range(2)]
+    cols = px.reshape(3, ph, patch, pw, patch).transpose(1, 3, 0, 2, 4).reshape(ph * pw, -1).astype(np.float64)
+    kern = (w["v.patch_embd.weight"] + w["v.patch_embd.weight.1"]).reshape(e, -1).astype(np.float64)
+    x = (cols @ kern.T)[order] + w["v.patch_embd.bias"]
+    side = int(round(np.sqrt(w["v.position_embd.weight"].shape[0])))
+    pos = bilinear_corners(w["v.position_embd.weight"].reshape(side, side, e).astype(np.float64), ph, pw).reshape(ph * pw, e)
+    x = x + pos[order]
+    rows_ = np.array([o // pw for o in order]); cols_ = np.array([o % pw for o in order])
+    inv = 10000.0 ** (-np.arange(dh // 4) * 4.0 / dh)
+    ang = np.concatenate([rows_[:, None] * inv, cols_[:, None] * inv], axis=1)  # [n, dh/2]
+    c, s = np.cos(ang)[:, None, :], np.sin(ang)[:, None, :]
+
+    def rot(t):  # pairs (j, j + dh/2)
+        a, b = t[..., : dh // 2], t[..., dh // 2 :]
+        return np.concatenate([a * c - b * s, a * s + b * c], axis=-1)
+
+    n = len(order)
+    deep_out = []
+    for l in range(nl):
+        g = lambda s_: w[f"v.blk.{l}.{s_}"]
+        h = layer_norm(x, g("ln1.weight"), g("ln1.bias"), eps)
+        qkv = h @ g("attn_qkv.weight").T + g("attn_qkv.bias")
+        q, k, v = (qkv[:, i * e : (i + 1) * e].reshape(n, nh, dh) for i in range(3))
+        out = attention(rot(q), rot(k), v)
+        x = x + out.reshape(n, e) @ g("attn_out.weight").T + g("attn_out.bias")
+        h = layer_norm(x, g("ln2.weight"), g("ln2.bias"), eps)
+        x = x + gelu_tanh(h @ g("ffn_up.weight").T + g("ffn_up.bias")) @ g("ffn_down.weight").T + g("ffn_down.bias")
+        if l in deep:
+            d = lambda s_: w[f"v.deepstack.{l}.{s_}"]
+            f = layer_norm(x.reshape(n // 4, 4 * e), d("norm.weight"), d("norm.bias"), eps)
+            deep_out.append(gelu_erf(f @ d("fc1.weight").T + d("fc1.bias")) @ d("fc2.weight").T + d("fc2.bias"))
+    y = layer_norm(x, w["v.post_ln.weight"], w["v.post_ln.bias"], eps).reshape(n // 4, 4 * e)
+    y = gelu_erf(y @ w["mm.0.weight"].T + w["mm.0.bias"]) @ w["mm.2.weight"].T + w["mm.2.bias"]
+    return np.concatenate([y] + deep_out, axis=1)
+
+
+def encode(meta, w, px, width=None, height=None):
     proj = meta["clip.projector_type"]
+    if proj == "qwen3vl_merger":
+        return encode_qwen3vl(meta, w, px, width, height)
     assert proj == "gemma3", proj
     size = int(scalar(meta, "clip.vision.image_size"))
     patch = int(scalar(meta, "clip.vision.patch_size"))
@@ -96,7 +177,8 @@ def encode(meta, w, px):
 def main():
     meta, w = load(sys.argv[1])
     px = np.fromfile(sys.argv[2], dtype="<f4")
-    out = encode(meta, w, px).astype("<f4")
+    wh = [int(v) for v in sys.argv[4:6]] or [None, None]
+    out = encode(meta, w, px, *wh).astype("<f4")
     out.tofile(sys.argv[3])
     print(f"{out.shape[0]} image words of {out.shape[1]}")
 

@@ -265,6 +265,8 @@ pub fn fit_prompt_seeing(tok: &Tokenizer, mut msgs: Vec<ChatMessage>, mut pics: 
 pub struct Seen {
     pub at: Vec<std::ops::Range<u32>>,
     pub rows: Vec<Arc<Vec<f32>>>,
+    /// Each picture's grid of image words (columns, rows), when the model needs it (Qwen3-VL).
+    pub grids: Vec<Option<(u32, u32)>>,
 }
 
 impl Seen {
@@ -274,7 +276,11 @@ impl Seen {
             return sampling.map(|s| s.to_params());
         }
         let mut v = sampling.map(|s| serde_json::to_value(s).unwrap_or_default()).unwrap_or_else(|| serde_json::json!({}));
-        v["pictures"] = serde_json::json!(self.at.iter().map(|r| [r.start, r.end]).collect::<Vec<_>>());
+        let place = |(i, r): (usize, &std::ops::Range<u32>)| match self.grids.get(i).copied().flatten() {
+            Some((nx, ny)) => serde_json::json!([r.start, r.end, nx, ny]),
+            None => serde_json::json!([r.start, r.end]),
+        };
+        v["pictures"] = serde_json::json!(self.at.iter().enumerate().map(place).collect::<Vec<_>>());
         Some(serde_json::to_vec(&v).unwrap_or_default().into())
     }
     fn inputs(&self) -> Vec<clamor_transport::stage::InputRows> {

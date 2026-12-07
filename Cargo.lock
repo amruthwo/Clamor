@@ -412,6 +412,7 @@ dependencies = [
  "flate2",
  "getrandom 0.3.4",
  "hex",
+ "image",
  "libc",
  "mdns-sd",
  "pdf-extract",

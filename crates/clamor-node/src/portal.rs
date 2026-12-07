@@ -89,6 +89,8 @@ pub async fn serve(bind: String, tls_bind: String, shared: Shared) -> anyhow::Re
         .route("/api/chats/{id}/topic", post(new_topic))
         .route("/api/chats/{id}/model", post(set_chat_model))
         .route("/api/docsearch/read", post(read_document))
+        .route("/api/pictures", post(upload_picture).layer(axum::extract::DefaultBodyLimit::max(crate::pictures::MAX_BYTES + (1 << 20))))
+        .route("/api/pictures/{id}", get(get_picture))
         .route("/api/chats/group/clear", post(clear_group))
         .route("/api/me/prefs", post(set_prefs))
         .route("/api/update/check", post(update_check))
@@ -1504,6 +1506,31 @@ async fn delete_chat(State(shared): State<Shared>, Extension(caller): Extension<
 #[derive(Deserialize)]
 struct SendReq {
     content: String,
+    /// Pictures sent first (POST /api/pictures).
+    #[serde(default)]
+    pictures: Vec<crate::pictures::PictureRef>,
+}
+
+/// Most pictures in one message.
+const MAX_PICTURES: usize = 8;
+
+/// POST /api/pictures?name=<file name>, the picture's bytes as the body: keep it (shrunk to
+/// pictures::MAX_SIDE), for a message to refer to.
+async fn upload_picture(State(shared): State<Shared>, Query(q): Query<std::collections::HashMap<String, String>>, body: axum::body::Bytes) -> ApiResult {
+    let dir = shared.lock().unwrap().auth.config_dir.clone();
+    let name = q.get("name").cloned().unwrap_or_default();
+    let p = tokio::task::spawn_blocking(move || crate::pictures::save(&dir, &body, &name)).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?.map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!(p)))
+}
+
+/// GET /api/pictures/<id>: a picture kept with a chat.
+async fn get_picture(State(shared): State<Shared>, Path(id): Path<String>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let dir = shared.lock().unwrap().auth.config_dir.clone();
+    match crate::pictures::load(&dir, &id) {
+        Some((bytes, mime)) => ([(axum::http::header::CONTENT_TYPE, mime), (axum::http::header::CACHE_CONTROL, "private, max-age=31536000, immutable")], bytes).into_response(),
+        None => (StatusCode::NOT_FOUND, "no such picture").into_response(),
+    }
 }
 
 
@@ -1515,9 +1542,17 @@ struct SendReq {
 async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Caller>, Path(id): Path<String>, Json(req): Json<SendReq>) -> Result<axum::response::Response, (StatusCode, String)> {
     use crate::generate::{progress_body, Generation, Progress};
     let content = req.content.trim().to_string();
-    if content.is_empty() {
+    if content.is_empty() && req.pictures.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "say something".into()));
     }
+    if req.pictures.len() > MAX_PICTURES {
+        return Err((StatusCode::BAD_REQUEST, format!("up to {MAX_PICTURES} pictures in a message")));
+    }
+    let dir = shared.lock().unwrap().auth.config_dir.clone();
+    if let Some(p) = req.pictures.iter().find(|p| crate::pictures::load(&dir, &p.id).is_none()) {
+        return Err((StatusCode::BAD_REQUEST, format!("picture {} was not uploaded", p.id)));
+    }
+    let pictures = req.pictures;
     let (tx, rx) = tokio::sync::watch::channel(Progress::default());
     let stop = Arc::new(tokio::sync::Notify::new());
     let approval: crate::generate::Approval = Default::default();
@@ -1527,7 +1562,7 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
         if sw.generating.contains_key(&id) {
             return Err((StatusCode::CONFLICT, "the model is still answering the last message".into()));
         }
-        sw.chats.append(&id, crate::chats::ChatMsg { role: "user".into(), content, by: Some(caller.name.clone()), at: unix_now(), tok_s: None, error: None, stopped: false, ..Default::default() });
+        sw.chats.append(&id, crate::chats::ChatMsg { role: "user".into(), content, by: Some(caller.name.clone()), at: unix_now(), tok_s: None, error: None, stopped: false, pictures, ..Default::default() });
         // Answering from now on (reading long documents first can take a while): Stop works,
         // and a second message waits.
         sw.generating.insert(id.clone(), Generation { asker: caller.person.clone(), stop: stop.clone(), progress: rx.clone(), approval: approval.clone() });
@@ -1545,8 +1580,12 @@ async fn answer(shared: Shared, id: String, caller: Caller, conv: crate::chats::
     // Auto: the one that suits this question (router.rs).
     let mut want = conv.model.clone().or_else(|| shared.lock().unwrap().auth.profile.person(&caller.person).and_then(|p| p.last_model.clone()));
     if want.as_deref().is_some_and(crate::router::is_auto) {
-        let question = conv.messages.iter().rev().find(|m| m.role == "user").map(|m| m.content.clone()).unwrap_or_default();
-        want = crate::router::choose(&shared.lock().unwrap(), &question, crate::chats::model_messages(&conv).len());
+        let last = conv.messages.iter().rev().find(|m| m.role == "user");
+        let question = last.map(|m| m.content.clone()).unwrap_or_default();
+        let sw = shared.lock().unwrap();
+        // A question with a picture goes to a model that can see it.
+        let seeing = last.is_some_and(|m| !m.pictures.is_empty()).then(|| sw.text_models().into_iter().find(|p| p.encoder.is_some() && p.ready()).map(|p| p.model.clone())).flatten();
+        want = seeing.or_else(|| crate::router::choose(&sw, &question, crate::chats::model_messages(&conv).len()));
     }
     // Documents too long for the model: keep the parts that match the question (when an
     // embedding model is running; docsearch.rs).
@@ -1633,13 +1672,70 @@ async fn answer(shared: Shared, id: String, caller: Caller, conv: crate::chats::
                 sw.chats.append(&id2, msg.clone());
                 sw.generating.remove(&id2);
             };
-            if online {
-                spawn_reply_online(head, tok, n_ctx, conv, stop, rt, sampling, think, tx, finish);
-            } else {
-                spawn_reply(head, tok, n_ctx, prompt, conv, stop, sampling, tx, finish);
+            // Pictures: the model looks at them first (the coordinator runs the start of the
+            // model and its image encoder), then answers without tools.
+            let mut engine: Option<crate::stage::EngineConfig> = None;
+            let (encoder, device, threads, config_dir) = {
+                let mut sw = shared.lock().unwrap();
+                let (threads, config_dir) = (sw.engine.threads, sw.auth.config_dir.clone());
+                engine = Some(sw.engine.clone());
+                let p = sw.pipeline_at(chosen_epoch);
+                (p.as_ref().and_then(|p| p.encoder.clone()), p.and_then(|p| p.stages.first()).and_then(|s| s.device.clone()), threads, config_dir)
+            };
+            let seeing: Option<(std::path::PathBuf, clamor_engine_ggml::VisionHparams)> = encoder.and_then(|enc| crate::pictures::encoder_hparams(&enc).map(|hp| (enc, hp)));
+            let with_pictures = seeing.as_ref().and_then(|(enc, hp)| {
+                let words = |p: &crate::pictures::PictureRef| crate::pictures::words(hp, p);
+                let (msgs, pics) = crate::chats::model_messages_with(&conv, Some(&words));
+                if pics.iter().all(|p| p.is_empty()) {
+                    return None;
+                }
+                Some((enc.clone(), crate::generate::fit_prompt_seeing(&tok, msgs, pics, &think.opts(None), n_ctx)))
+            });
+            match with_pictures {
+                Some((_, Err(e))) => fail_reply(&shared, &id, &tx, e),
+                Some((enc, Ok((prompt, placed)))) => {
+                    let n = placed.len();
+                    let _ = tx.send(Progress { status: Some(if n == 1 { "Looking at the picture\u{2026}".into() } else { format!("Looking at the {n} pictures\u{2026}") }), ..Default::default() });
+                    // The GPU the start of the model runs on, else the one the coordinator was
+                    // told to use (--device), else the CPU.
+                    let dev = match device.as_deref() {
+                        Some(d) => clamor_engine_ggml::list_devices().into_iter().find(|x| x.name == d).map(|x| x.index).unwrap_or(clamor_engine_ggml::CPU_DEVICE),
+                        None => engine.as_ref().and_then(|e| e.device_index().ok()).unwrap_or(clamor_engine_ggml::CPU_DEVICE),
+                    };
+                    let refs: Vec<crate::pictures::PictureRef> = placed.iter().map(|(_, p)| p.clone()).collect();
+                    let encoded = tokio::select! {
+                        r = crate::pictures::encode(&config_dir, &enc, dev, threads, &refs) => Some(r),
+                        _ = stop.notified() => None,
+                    };
+                    match encoded {
+                        None => {
+                            let msg = crate::chats::ChatMsg { role: "assistant".into(), at: unix_now(), stopped: true, ..Default::default() };
+                            let mut sw = shared.lock().unwrap();
+                            sw.chats.append(&id, msg.clone());
+                            sw.generating.remove(&id);
+                            let _ = tx.send(Progress { done: Some(msg), ..Default::default() });
+                        }
+                        Some(Err(e)) => fail_reply(&shared, &id, &tx, e),
+                        Some(Ok(rows)) => {
+                            let seen = crate::generate::Seen { at: placed.into_iter().map(|(r, _)| r).collect(), rows };
+                            spawn_reply(head, tok, n_ctx, prompt, seen, conv, stop, sampling, tx, finish);
+                        }
+                    }
+                }
+                None if online => spawn_reply_online(head, tok, n_ctx, conv, stop, rt, sampling, think, tx, finish),
+                None => spawn_reply(head, tok, n_ctx, prompt, Default::default(), conv, stop, sampling, tx, finish),
             }
         }
     }
+}
+
+/// End a reply that could not be written, with why.
+fn fail_reply(shared: &Shared, id: &str, tx: &tokio::sync::watch::Sender<crate::generate::Progress>, why: String) {
+    let msg = crate::generate::failed(why);
+    let mut sw = shared.lock().unwrap();
+    sw.chats.append(id, msg.clone());
+    sw.generating.remove(id);
+    let _ = tx.send(crate::generate::Progress { done: Some(msg), ..Default::default() });
 }
 
 /// A document was just attached (`{"text": ...}`, as the message will hold it): start reading it
@@ -1994,6 +2090,7 @@ async fn overview(State(shared): State<Shared>, Extension(caller): Extension<Cal
             "thinks": tok.is_some_and(|t| t.chat_template.as_deref().is_some_and(|c| c.contains("<think>") || c.contains("reasoning_effort"))),
             "has_effort": tok.is_some_and(|t| clamor_engine_ggml::template_efforts(t).is_some()),
             "uses_tools": tok.is_some_and(clamor_engine_ggml::template_supports_tools),
+            "sees": p.encoder.is_some(),
             "embedding": p.embedding,
             "request_settings": p.request_settings,
             // Devices running a copy of it (each answers its own requests), and how many requests
@@ -2040,6 +2137,8 @@ async fn overview(State(shared): State<Shared>, Extension(caller): Extension<Cal
             "thinks": p.tokenizer.as_deref().is_some_and(|t| t.chat_template.as_deref().is_some_and(|c| c.contains("<think>") || c.contains("reasoning_effort"))),
             "has_effort": p.tokenizer.as_deref().is_some_and(|t| clamor_engine_ggml::template_efforts(t).is_some()),
             "uses_tools": p.tokenizer.as_deref().is_some_and(clamor_engine_ggml::template_supports_tools),
+            // Can look at pictures (its image encoder is on the coordinator).
+            "sees": p.encoder.is_some(),
             // Makes vectors for search, cannot write: not offered for chats.
             "embedding": p.embedding,
             "request_settings": p.request_settings,

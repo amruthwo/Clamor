@@ -10,7 +10,9 @@ pub use clamor_proto::BuildInfo;
 /// "multislot": runs stages of several models at once (ShardAssign.keep_others).
 /// "cacheclear": deletes its downloaded model parts when asked (Message::ClearCache).
 /// "specdec": its stages understand Draft and Tokens frames (speculative decoding).
-pub const FEATURES: &[&str] = &["handover", "params", "ringwait", "multislot", "cacheclear", "specdec"];
+/// "pictures": its stages read where a request's pictures are from its settings (a picture's
+/// image words attend to each other both ways).
+pub const FEATURES: &[&str] = &["handover", "params", "ringwait", "multislot", "cacheclear", "specdec", "pictures"];
 
 pub fn current() -> BuildInfo {
     BuildInfo {

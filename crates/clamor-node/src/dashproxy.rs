@@ -262,7 +262,7 @@ async fn private_send(State(p): P, axum::extract::Path(id): axum::extract::Path<
             shared.lock().unwrap().generating.insert(id.clone(), Generation { asker: crate::private::ME.into(), stop: stop.clone(), progress: rx.clone(), approval: Default::default() });
             let (s2, id2) = (shared.clone(), id.clone());
             // Private rings keep the pipeline's settings (their middles may be older devices).
-            spawn_reply(head, tok, n_ctx, prompt, conv, stop, None, tx, move |msg| {
+            spawn_reply(head, tok, n_ctx, prompt, Default::default(), conv, stop, None, tx, move |msg| {
                 let mut p = s2.lock().unwrap();
                 if let Some(c) = p.chats.as_mut() {
                     c.append(&id2, msg.clone());

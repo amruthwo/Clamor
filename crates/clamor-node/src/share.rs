@@ -55,7 +55,8 @@ pub fn scan(dir: &Path) -> Vec<ModelInfo> {
     for e in entries.flatten() {
         let p = e.path();
         let Some(name) = p.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
-        if crate::stage::resolve_model(dir, &name).is_err() {
+        // Image encoders belong to a model (pictures.rs), they are not models themselves.
+        if crate::stage::resolve_model(dir, &name).is_err() || crate::pictures::is_encoder_name(&name) {
             continue;
         }
         // The file itself, also when the folder holds a link to it (a model kept elsewhere, by

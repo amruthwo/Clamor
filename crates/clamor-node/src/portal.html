@@ -273,6 +273,13 @@ details.think summary::-webkit-details-marker { display:none; }
 .file-chip { display:inline-flex; align-items:center; gap:6px; height:32px; padding:0 4px 0 10px; border-radius:8px; background:var(--surface-container-high); font-size:13px; max-width:100%; }
 .file-chip span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .file-chip .icon-btn { width:28px; height:28px; }
+.pic-chip { position:relative; width:64px; height:64px; border-radius:12px; overflow:hidden; background:var(--surface-container-high); flex:none; }
+.pic-chip img { width:100%; height:100%; object-fit:cover; display:block; }
+.pic-chip .icon-btn { position:absolute; top:2px; right:2px; width:24px; height:24px; background:var(--surface-container-highest); }
+.pics { display:flex; flex-wrap:wrap; gap:6px; justify-content:flex-end; }
+.m.other .pics { justify-content:flex-start; }
+.pics a { display:block; border-radius:16px; overflow:hidden; background:var(--surface-container-high); }
+.pics img { display:block; max-width:min(240px, 60vw); max-height:240px; object-fit:cover; }
 .m .files { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:6px; justify-content:flex-end; }
 .m .files .file-chip { background:var(--surface-container-highest); padding-right:10px; }
 .conv.dropping .msgs { outline:2px dashed var(--primary); outline-offset:-8px; border-radius:16px; }
@@ -434,7 +441,7 @@ pre.log { margin:0; padding:12px 14px; border-radius:12px; background:var(--surf
           <form class="composer" id="composer">
             <div class="attach-row" id="attach-row" hidden></div>
             <div class="box">
-              <button type="button" class="icon-btn st" id="attach" title="Add a document"><svg class="i"><use href="#i-add_circle"/></svg></button>
+              <button type="button" class="icon-btn st" id="attach" title="Add a document or picture"><svg class="i"><use href="#i-add_circle"/></svg></button>
               <input type="file" id="attach-input" multiple hidden>
               <button type="button" class="icon-btn st think-btn" id="think-btn" hidden onclick="toggleThinking()" aria-pressed="true"><svg class="i"><use href="#i-psychology"/></svg></button>
               <textarea id="say" rows="1" placeholder="Message Clamor" aria-label="Message"></textarea>
@@ -1660,9 +1667,10 @@ function msgHtml(m, i) {
   const mine = chatId !== 'group' || !m.by || m.by === me.name;
   const f = splitFiles(m.content);
   const files = f.files.length ? `<div class="files">${f.files.map(x => `<span class="file-chip" title="${esc(x.name)}">${ic('description', 's18')}<span>${esc(x.name)}</span><span class="muted">${kb(x.text.length)}</span></span>`).join('')}</div>` : '';
+  const pics = (m.pictures || []).length ? `<div class="pics">${m.pictures.map(p => { const src = p.local || '/api/pictures/' + encodeURIComponent(p.id); return `<a href="${esc(src)}" target="_blank" rel="noopener" title="${esc(p.name || 'Picture')}"><img src="${esc(src)}" alt="${esc(p.name || 'Picture')}" loading="lazy"${p.width ? ` width="${Math.min(240, p.width)}"` : ''}></a>`; }).join('')}</div>` : '';
   const bubble = f.text ? `<div class="bubble">${esc(f.text)}</div>` : '';
-  if (mine) return `<div class="m me"><div class="col">${files}${bubble}</div></div>`;
-  return `<div class="m other">${avatar(m.by, 'sm')}<div class="col"><div class="who">${esc(m.by)}</div>${files.replace('justify-content:flex-end', '')}${bubble}</div></div>`;
+  if (mine) return `<div class="m me"><div class="col">${pics}${files}${bubble}</div></div>`;
+  return `<div class="m other">${avatar(m.by, 'sm')}<div class="col"><div class="who">${esc(m.by)}</div>${pics}${files.replace('justify-content:flex-end', '')}${bubble}</div></div>`;
 }
 // Documents in a message: "--- file: NAME ---" ... "--- end of NAME ---" (the model reads them
 // as they are; the chat shows a chip).
@@ -1672,7 +1680,37 @@ function splitFiles(content) {
   return { text, files };
 }
 const kb = n => n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
-let attached = [];
+let attached = [], pictures = [];
+const PICTURE_TYPES = /\.(png|jpe?g|webp|gif|bmp|heic|heif|avif)$/i;
+// Longest side of a picture as sent (shrunk here first, so phones send little; the coordinator
+// keeps at most this). Raise both together to send pictures in full.
+const PICTURE_SIDE = 1536;
+// A picture shrunk to PICTURE_SIDE on this device, as JPEG (or the file itself when it is small
+// enough and of a kind the coordinator reads).
+async function shrinkPicture(file) {
+  const bmp = await createImageBitmap(file);
+  const k = Math.min(1, PICTURE_SIDE / Math.max(bmp.width, bmp.height));
+  if (k === 1 && /^image\/(png|jpeg|webp)$/.test(file.type) && file.size < 4 * 1048576) return file;
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(bmp.width * k)); c.height = Math.max(1, Math.round(bmp.height * k));
+  const g = c.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+  g.drawImage(bmp, 0, 0, c.width, c.height);
+  return await new Promise(res => c.toBlob(res, 'image/jpeg', 0.9));
+}
+async function addPicture(file) {
+  if (isPrivate(chatId)) { snack('Pictures in private chats come later'); return; }
+  const m = chatModel();
+  if (!m || m.auto ? !(o.models || []).some(x => x.sees) : !m.sees) { snack('The model in this chat can\'t see pictures. Start one that can (Models → Find a model → Vision).'); return; }
+  if (pictures.length >= 8) { snack('Up to 8 pictures in a message'); return; }
+  try {
+    const blob = await shrinkPicture(file);
+    const r = await fetch('/api/pictures?name=' + encodeURIComponent(file.name), { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: blob });
+    if (!r.ok) { snack(await r.text()); return; }
+    const ref = await r.json();
+    pictures.push({ ref, local: URL.createObjectURL(blob) });
+  } catch (e) { snack(`Couldn't read ${file.name} as a picture`); }
+}
 const TEXT_TYPES = /\.(txt|md|markdown|csv|tsv|json|jsonl|yaml|yml|toml|ini|cfg|conf|log|xml|css|js|mjs|ts|tsx|jsx|py|rs|go|java|kt|c|h|cc|cpp|hpp|cs|rb|php|swift|sh|bash|zsh|ps1|sql|r|lua|pl|tex|rst|org|srt|vtt)$/i;
 // Documents whose text Clamor reads out (on this device in the app): Word, LibreOffice, Excel,
 // PowerPoint, EPUB, web pages, RTF and PDF.
@@ -1680,6 +1718,7 @@ const DOC_TYPES = /\.(docx|docm|odt|xlsx|xlsm|ods|pptx|odp|epub|html?|xhtml|rtf|
 async function addFiles(list) {
   const before = attached.length;
   for (const file of list) {
+    if (file.type.startsWith('image/') || PICTURE_TYPES.test(file.name)) { await addPicture(file); continue; }
     if (DOC_TYPES.test(file.name)) {
       if (file.size > 20 * 1048576) { snack(`${file.name} is too big (${kb(file.size)}; up to 20 MB)`); continue; }
       snack(`Reading ${file.name}…`);
@@ -1708,8 +1747,8 @@ function readAhead(f) {
   api('/api/docsearch/read', 'POST', { text: f.text.replace(/\s+$/, '') }).catch(() => {});
 }
 function renderAttached() {
-  $('attach-row').hidden = !attached.length;
-  $('attach-row').innerHTML = attached.map((f, i) => `<span class="file-chip">${ic('description', 's18')}<span>${esc(f.name)}</span><span class="muted">${kb(f.text.length)}</span><button type="button" class="icon-btn st" title="Remove" onclick="attached.splice(${i},1);renderAttached()">${ic('close', 's18')}</button></span>`).join('');
+  $('attach-row').hidden = !attached.length && !pictures.length;
+  $('attach-row').innerHTML = pictures.map((p, i) => `<span class="pic-chip" title="${esc(p.ref.name || 'Picture')}"><img src="${esc(p.local)}" alt=""><button type="button" class="icon-btn st" title="Remove" onclick="URL.revokeObjectURL(pictures[${i}].local);pictures.splice(${i},1);renderAttached()">${ic('close', 's16')}</button></span>`).join('') + attached.map((f, i) => `<span class="file-chip">${ic('description', 's18')}<span>${esc(f.name)}</span><span class="muted">${kb(f.text.length)}</span><button type="button" class="icon-btn st" title="Remove" onclick="attached.splice(${i},1);renderAttached()">${ic('close', 's18')}</button></span>`).join('');
 }
 $('attach').onclick = () => $('attach-input').click();
 $('attach-input').onchange = e => { addFiles([...e.target.files]); e.target.value = ''; };
@@ -1877,19 +1916,20 @@ $('send').onclick = e => { if (sending) { e.preventDefault(); fetch(chatUrl(chat
 $('composer').onsubmit = async e => {
   e.preventDefault();
   const typed = $('say').value.trim();
-  if ((!typed && !attached.length) || sending) return;
+  if ((!typed && !attached.length && !pictures.length) || sending) return;
   const text = typed + attached.map(f => `\n\n--- file: ${f.name} ---\n${f.text.replace(/\s+$/, '')}\n--- end of ${f.name} ---`).join('');
-  attached = []; renderAttached();
+  const pics = pictures;
+  attached = []; pictures = []; renderAttached();
   const asked = chatId;
   sendMode(true); $('say').value = ''; grow();
   if (!$('msgs-inner').querySelector('.m')) $('msgs-inner').innerHTML = '';
-  $('msgs-inner').insertAdjacentHTML('beforeend', msgHtml({ role: 'user', content: text, by: me.name }));
+  $('msgs-inner').insertAdjacentHTML('beforeend', msgHtml({ role: 'user', content: text, by: me.name, pictures: pics.map(p => ({ ...p.ref, local: p.local })) }));
   toEnd();
   thinkOpen = false;
   setLive('');
   toEnd();
   try {
-    const r = await fetch(chatUrl(asked) + '/messages', { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({ content: text }) });
+    const r = await fetch(chatUrl(asked) + '/messages', { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({ content: text, pictures: pics.map(p => p.ref) }) });
     if (!r.ok) throw new Error(await r.text());
     // One JSON object per line: the reply so far, then {"done": message}.
     const reader = r.body.getReader(), dec = new TextDecoder();

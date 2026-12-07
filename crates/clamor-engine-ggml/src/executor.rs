@@ -11,7 +11,7 @@ use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use clamor_transport::codec;
 use clamor_transport::frame::{Acts, DType};
-use clamor_transport::stage::{StageExecutor, StageInput, StageOutput};
+use clamor_transport::stage::{InputRows, StageExecutor, StageInput, StageOutput};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -358,10 +358,31 @@ impl StageExecutor for GgmlExecutor {
     }
 
     fn set_params(&mut self, request: u64, params: &[u8]) {
-        if let Some(s) = Sampling::from_params(params) {
-            self.per_request.insert(request, s);
+        // How words are picked (when the settings say), and where pictures are.
+        let Ok(serde_json::Value::Object(o)) = serde_json::from_slice::<serde_json::Value>(params) else { return };
+        if o.keys().any(|k| SAMPLING_KEYS.contains(&k.as_str())) {
+            if let Some(s) = Sampling::from_params(params) {
+                self.per_request.insert(request, s);
+            }
+        }
+        let spans = picture_spans(&o);
+        if !spans.is_empty() {
+            self.stage.set_spans(request, spans);
         }
     }
+
+    fn set_inputs(&mut self, request: u64, rows: Vec<InputRows>) -> Result<()> {
+        let pictures = rows.into_iter().map(|r| crate::llama::PictureRows { at: r.at, rows: r.rows }).collect();
+        self.stage.set_pictures(request, pictures).map_err(|e| anyhow!("{e}"))
+    }
+}
+
+/// The settings that are `Sampling`'s (a request's settings may hold only other things).
+const SAMPLING_KEYS: [&str; 6] = ["temperature", "top_k", "seed", "top_p", "presence_penalty", "frequency_penalty"];
+
+/// Where a request's pictures are, from its settings: `"pictures": [[start, end], ...]`.
+pub fn picture_spans(o: &serde_json::Map<String, serde_json::Value>) -> Vec<Range<u32>> {
+    o.get("pictures").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|p| Some(p.get(0)?.as_u64()? as u32..p.get(1)?.as_u64()? as u32)).filter(|r| r.start < r.end).collect()).unwrap_or_default()
 }
 
 /// One loaded stage used by several rings at once: its own ring (this, as a `StageExecutor`), and
@@ -400,6 +421,9 @@ impl StageExecutor for SharedExecutor {
     fn set_params(&mut self, request: u64, params: &[u8]) {
         self.0.lock().unwrap().set_params(request, params)
     }
+    fn set_inputs(&mut self, request: u64, rows: Vec<InputRows>) -> Result<()> {
+        self.0.lock().unwrap().set_inputs(request, rows)
+    }
     fn forward_verify(&mut self, request: u64, pos: u32, input: StageInput<'_>, guesses: &[u32]) -> Result<Vec<(u32, bool)>> {
         self.0.lock().unwrap().verify_batch(request, pos, input, guesses)
     }
@@ -432,6 +456,15 @@ impl StageExecutor for PartExecutor {
     fn release(&mut self, request: u64) {
         if let Ok(id) = self.id(request) {
             self.inner.lock().unwrap().release(id);
+        }
+    }
+    // Only where pictures are matters in the middle of a ring.
+    fn set_params(&mut self, request: u64, params: &[u8]) {
+        if let (Ok(id), Ok(serde_json::Value::Object(o))) = (self.id(request), serde_json::from_slice::<serde_json::Value>(params)) {
+            let spans = picture_spans(&o);
+            if !spans.is_empty() {
+                self.inner.lock().unwrap().stage.set_spans(id, spans);
+            }
         }
     }
 }

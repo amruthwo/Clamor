@@ -199,7 +199,7 @@ fn chat_message(m: &Message, names: &std::collections::HashMap<String, String>) 
     });
     // A tool result's name: given, or the name of the call it answers.
     let name = m.name.clone().or_else(|| m.tool_call_id.as_ref().and_then(|id| names.get(id).cloned()));
-    ChatMessage { role: role_of(&m.role).into(), content: text_of(&m.content), tool_calls, tool_call_id: m.tool_call_id.clone(), name: if m.role == "tool" { name } else { None }, tools: None }
+    ChatMessage { role: role_of(&m.role).into(), content: text_of(&m.content), tool_calls, tool_call_id: m.tool_call_id.clone(), name: if m.role == "tool" { name } else { None }, tools: None, pictures: Vec::new() }
 }
 
 /// Calls as OpenAI returns them: ids, and arguments as a JSON string.

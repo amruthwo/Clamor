@@ -126,6 +126,13 @@ impl StageExecutor for AnyExec {
             AnyExec::Part(e) => e.set_params(request, params),
         }
     }
+    fn set_inputs(&mut self, request: u64, rows: Vec<clamor_transport::stage::InputRows>) -> anyhow::Result<()> {
+        match self {
+            AnyExec::Plain(e) => e.set_inputs(request, rows),
+            AnyExec::Shared(e) => e.set_inputs(request, rows),
+            AnyExec::Part(e) => e.set_inputs(request, rows),
+        }
+    }
     fn forward_verify(&mut self, request: u64, pos: u32, input: StageInput<'_>, guesses: &[u32]) -> anyhow::Result<Vec<(u32, bool)>> {
         match self {
             AnyExec::Plain(e) => e.forward_verify(request, pos, input, guesses),
@@ -716,6 +723,60 @@ async fn rings_return_an_embedding_models_vector() {
             }
             assert_eq!(tokio::time::timeout(Duration::from_secs(60), rx.recv()).await.expect("timed out"), Some(Event::Done(DoneReason::Eos)), "{bounds:?}");
         }
+        ring.assert_all_released().await;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Pictures over real rings: the head keeps the picture's rows, the other stages get its place
+/// from the request's settings; 1-3 stages write what the whole model writes in-process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn rings_carry_pictures() {
+    if fixture().is_none() {
+        return;
+    }
+    let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+    let dir = std::env::temp_dir().join(format!("clamor-ring-vision-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = |f: &str| dir.join(f).display().to_string();
+    let py = |args: &[String]| assert!(std::process::Command::new("python3").args(args).status().unwrap().success());
+    py(&[format!("{tools}/gen_tiny_llama.py"), p("m.gguf"), "--layers".into(), "4".into(), "--arch".into(), "gemma3".into()]);
+    py(&[format!("{tools}/gen_tiny_vision.py"), p("v.gguf"), "--out-dim".into(), "64".into()]);
+    let mut enc = VisionEncoder::load(&p("v.gguf"), cpu(), 0).unwrap();
+    // Scaled up: the tiny model's own words (Gemma scales them by sqrt(width)) would drown it.
+    let rows: Vec<f32> = enc.encode(&Rgb { width: 8, height: 8, data: (0..8 * 8 * 3).map(|i| (i * 53 % 256) as u8).collect() }).unwrap().iter().map(|v| v * 20.0).collect();
+    let mut prompt: Vec<u32> = vec![1, 5];
+    prompt.extend(std::iter::repeat_n(3u32, 16));
+    prompt.extend([9, 23]);
+    let (at, n_new) = (2u32, 8usize);
+
+    // In-process, the whole model, greedy.
+    let mut whole = LlamaStage::load(&p("m.gguf"), 0..4, StageOptions { device: cpu(), n_ctx: 64, ..Default::default() }).unwrap();
+    let greedy = |s: &mut LlamaStage, req: u64| {
+        let (mut out, mut input, mut pos) = (Vec::new(), prompt.clone(), 0u32);
+        for _ in 0..n_new {
+            let LlamaOutput::Logits(l) = s.forward_logits(req, pos, LlamaInput::Tokens(&input), Logits::Last).unwrap() else { panic!() };
+            pos += input.len() as u32;
+            let next = l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+            out.push(next);
+            input = vec![next];
+        }
+        out
+    };
+    whole.set_pictures(1, vec![PictureRows { at, rows: rows.clone() }]).unwrap();
+    let want = greedy(&mut whole, 1);
+    assert_ne!(want, greedy(&mut whole, 2), "the picture made no difference");
+
+    let params = bytes::Bytes::from(serde_json::to_vec(&serde_json::json!({ "pictures": [[at, at + 16]] })).unwrap());
+    for bounds in [&[0u32, 4][..], &[0, 2, 4], &[0, 1, 3, 4]] {
+        let o = opts(DType::F16, 64);
+        let execs: Vec<GgmlExecutor> = bounds.windows(2).map(|w| GgmlExecutor::load(&p("m.gguf"), w[0]..w[1], o.clone()).unwrap()).collect();
+        let ring = spawn_ring(execs, 4).await;
+        let rows_in = vec![clamor_transport::stage::InputRows { at, rows: rows.clone() }];
+        let (_, rx) = ring.head().submit_full(prompt.clone(), n_new as u32, Some(params.clone()), rows_in);
+        let (got, why) = collect(rx).await;
+        assert_eq!(why, DoneReason::MaxTokens, "{bounds:?}");
+        assert_eq!(got, want, "{bounds:?}");
         ring.assert_all_released().await;
     }
     let _ = std::fs::remove_dir_all(&dir);

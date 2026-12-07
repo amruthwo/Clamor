@@ -107,6 +107,7 @@ impl CatalogModel {
             kv_ratio: self.kv_ratio,
             active: 1.0,
             tail_layers: 0,
+            head_layers: 0,
         }
     }
 

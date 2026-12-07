@@ -1010,3 +1010,92 @@ fn pictures_match_reference() {
     assert!(e < GELU_TOL, "next word: err {e}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn qwen3vl_pictures_match_reference() {
+    if fixture().is_none() {
+        return;
+    }
+    let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+    let dir = std::env::temp_dir().join(format!("clamor-qwen-vision-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = |f: &str| dir.join(f).display().to_string();
+    let py = |args: &[String]| assert!(std::process::Command::new("python3").args(args).status().unwrap().success());
+    py(&[format!("{tools}/gen_tiny_vision.py"), p("v.gguf"), "--proj".into(), "qwen3vl".into(), "--out-dim".into(), E.to_string()]);
+    py(&[format!("{tools}/gen_tiny_llama.py"), p("m.gguf"), "--layers".into(), "4".into(), "--arch".into(), "qwen3vl".into()]);
+
+    // The encoder: a 50 x 30 picture keeps its shape, grown to the fewest words allowed (8): 64 x
+    // 48 pixels, 8 x 6 patches (the learned positions stretched from 8 x 8), 4 x 3 image words.
+    let mut enc = VisionEncoder::load(&p("v.gguf"), cpu(), 0).unwrap();
+    assert_eq!((enc.hp.row_width(), enc.hp.deepstack.clone()), (3 * E as u32, vec![0, 2]));
+    let img = Rgb { width: 50, height: 30, data: (0..50 * 30 * 3).map(|i| (i * 37 % 251) as u8).collect() };
+    assert_eq!((enc.hp.input_size(50, 30), enc.hp.grid(50, 30)), ((64, 48), (4, 3)));
+    // A 4K photo: shrunk to at most 1024 words, keeping its shape (as Hugging Face's smart_resize).
+    assert_eq!((enc.hp.input_size(3840, 2160), enc.hp.words(3840, 2160)), ((672, 384), 1008));
+    let (px, w, h) = enc.pixels_sized(&img);
+    let raw = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    std::fs::write(p("px.f32"), raw(&px)).unwrap();
+    py(&[format!("{tools}/ref_vision.py"), p("v.gguf"), p("px.f32"), p("rows.f32"), w.to_string(), h.to_string()]);
+    let want_rows = read_f32(dir.join("rows.f32"));
+    let rows = enc.encode(&img).unwrap();
+    assert_eq!(rows.len(), want_rows.len());
+    let scale = want_rows.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let err = rows.iter().zip(&want_rows).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max) / scale;
+    // Attention keeps K and V in f16 (flash attention); ggml's CPU GELU reads an f16 table.
+    assert!(err < 5e-3, "encoder: relative err {err}");
+
+    // The model with the picture at positions 2..14 (12 image words) among words: text after
+    // it goes on from position 2 + 4 (its longer side), not 14.
+    let (at, grid) = (2u32, (4u32, 3u32));
+    let mut toks: Vec<u32> = vec![1, 5];
+    toks.extend(std::iter::repeat_n(3u32, 12));
+    toks.extend([9, 23, 42, 7]);
+    std::fs::write(p("pic.f32"), raw(&rows)).unwrap();
+    let reference = |toks: &[u32], out: &str| {
+        let ts = toks.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
+        py(&[format!("{tools}/ref_forward.py"), p("m.gguf"), p("r.npz"), "--tokens".into(), ts, "--raw".into(), p(out), "--pictures".into(), p("pic.f32"), "--picture-at".into(), at.to_string(), "--grid".into(), format!("{},{}", grid.0, grid.1)]);
+        read_f32(dir.join(out).join("logits.f32"))
+    };
+    let want = reference(&toks, "first");
+    let o = || StageOptions { device: cpu(), n_ctx: 32, ..Default::default() };
+    let pic = || vec![PictureRows { at, rows: rows.clone() }];
+    let grids = || vec![(at, grid.0, grid.1)];
+    let check = |got: &[f32], what: &str| {
+        let e = max_err(got, &want);
+        assert!(e < GELU_TOL, "{what}: err {e}");
+    };
+    let mut whole = LlamaStage::load(&p("m.gguf"), 0..4, o()).unwrap();
+    whole.set_grids(1, grids());
+    whole.set_pictures(1, pic()).unwrap();
+    check(&logits(whole.forward(1, 0, LlamaInput::Tokens(&toks)).unwrap()), "whole");
+    // Without the grid (plain positions) the answer differs.
+    whole.set_pictures(2, pic()).unwrap();
+    let plain = logits(whole.forward(2, 0, LlamaInput::Tokens(&toks)).unwrap());
+    assert!(max_err(&plain, &want) > 1e-3, "the grid made no difference");
+
+    // Split: the head (holding the deepstack layers) puts the picture in; the second device
+    // needs only the grid.
+    let mut a = LlamaStage::load(&p("m.gguf"), 0..2, o()).unwrap();
+    let mut b = LlamaStage::load(&p("m.gguf"), 2..4, o()).unwrap();
+    a.set_grids(1, grids());
+    a.set_pictures(1, pic()).unwrap();
+    b.set_grids(1, grids());
+    let h = hidden(a.forward(1, 0, LlamaInput::Tokens(&toks)).unwrap());
+    check(&logits(b.forward(1, 0, LlamaInput::Hidden(&h)).unwrap()), "split");
+    // A head without all the deepstack layers can't take pictures.
+    let mut short = LlamaStage::load(&p("m.gguf"), 0..1, o()).unwrap();
+    assert!(short.set_pictures(1, pic()).is_err());
+
+    // Prefill chunks of 4, then a word after the prompt: its position follows the picture's grid.
+    let mut small = LlamaStage::load(&p("m.gguf"), 0..4, StageOptions { prefill_chunk: 4, ..o() }).unwrap();
+    small.set_grids(1, grids());
+    small.set_pictures(1, pic()).unwrap();
+    check(&logits(small.forward(1, 0, LlamaInput::Tokens(&toks)).unwrap()), "chunks of 4");
+    let mut seq = toks.clone();
+    seq.push(11);
+    let next = reference(&seq, "next");
+    let got = logits(small.forward(1, toks.len() as u32, LlamaInput::Tokens(&[11])).unwrap());
+    let e = max_err(&got, &next[toks.len() * V..]);
+    assert!(e < GELU_TOL, "next word: err {e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

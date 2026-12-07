@@ -189,6 +189,45 @@
    ]
   },
   {
+   "id": "qwen3-vl-2b",
+   "name": "Qwen3-VL 2B Instruct",
+   "maker": "Alibaba Qwen",
+   "license": "Apache-2.0",
+   "about": "Small and quick; looks at pictures and reads text in them.",
+   "repo": "Qwen/Qwen3-VL-2B-Instruct-GGUF",
+   "arch": "qwen3vl",
+   "tokenizer_pre": "qwen2",
+   "params_b": 1.72,
+   "n_layers": 28,
+   "hidden_dim": 2048,
+   "kv_ratio": 0.5,
+   "context": 262144,
+   "caps": [
+    "tools",
+    "vision"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "Qwen3VL-2B-Instruct-Q8_0.gguf",
+     "size": 1834427424,
+     "sha256": "1e8db19207c8ce0733ddd78c2eff8a9e22c27c82f4443df94c25792ed8fe04f2"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "Qwen3VL-2B-Instruct-Q4_K_M.gguf",
+     "size": 1107409952,
+     "sha256": "089d75c52f4b7ffc56ba998ffc50aae89fcafc755f9e7208aacca281dca6c2ae"
+    }
+   ],
+   "encoder": {
+    "quant": "f16",
+    "file": "mmproj-Qwen3VL-2B-Instruct-F16.gguf",
+    "size": 819394848,
+    "sha256": "c3d5afbef5287953acd57b4043d2269456e5761a4eaccb3b71b062996970aea5"
+   }
+  },
+  {
    "id": "gemma-4-e2b",
    "name": "Gemma 4 E2B",
    "maker": "Google",
@@ -385,6 +424,45 @@
    ]
   },
   {
+   "id": "qwen3-vl-4b",
+   "name": "Qwen3-VL 4B Instruct",
+   "maker": "Alibaba Qwen",
+   "license": "Apache-2.0",
+   "about": "Looks at pictures, screenshots and documents; uses tools.",
+   "repo": "Qwen/Qwen3-VL-4B-Instruct-GGUF",
+   "arch": "qwen3vl",
+   "tokenizer_pre": "qwen2",
+   "params_b": 4.02,
+   "n_layers": 36,
+   "hidden_dim": 2560,
+   "kv_ratio": 0.25,
+   "context": 262144,
+   "caps": [
+    "tools",
+    "vision"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "Qwen3VL-4B-Instruct-Q8_0.gguf",
+     "size": 4280406144,
+     "sha256": "054721f478bc5fa6beffb7f38eae575d45298f88cbb8d2f83ef675a727863eb1"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "Qwen3VL-4B-Instruct-Q4_K_M.gguf",
+     "size": 2497281664,
+     "sha256": "66358cb18bb6b3b1b6675aa412c7a88ef01d228f481184d13668e5201c730a0a"
+    }
+   ],
+   "encoder": {
+    "quant": "f16",
+    "file": "mmproj-Qwen3VL-4B-Instruct-F16.gguf",
+    "size": 836180256,
+    "sha256": "256f3a43bd4205ffef48d6b92715e1e70b5b0e9aef06522584967513a9985331"
+   }
+  },
+  {
    "id": "gemma-4-e4b",
    "name": "Gemma 4 E4B",
    "maker": "Google",
@@ -514,6 +592,45 @@
      "sha256": "7b064f5842bf9532c91456deda288a1b672397a54fa729aa665952863033557c"
     }
    ]
+  },
+  {
+   "id": "qwen3-vl-8b",
+   "name": "Qwen3-VL 8B Instruct",
+   "maker": "Alibaba Qwen",
+   "license": "Apache-2.0",
+   "about": "Strong at pictures, charts and documents; uses tools.",
+   "repo": "Qwen/Qwen3-VL-8B-Instruct-GGUF",
+   "arch": "qwen3vl",
+   "tokenizer_pre": "qwen2",
+   "params_b": 8.19,
+   "n_layers": 36,
+   "hidden_dim": 4096,
+   "kv_ratio": 0.25,
+   "context": 262144,
+   "caps": [
+    "tools",
+    "vision"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "Qwen3VL-8B-Instruct-Q8_0.gguf",
+     "size": 8709519456,
+     "sha256": "0d264b3941185d00a74f75c4245521dae088ff1efc90ab8d1754e83f5844adb0"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+     "size": 5027784800,
+     "sha256": "67d1659bfe71b89d50b45a4ad1a9e5b997e5bb16ce5da66a6a6167abd569e9e2"
+    }
+   ],
+   "encoder": {
+    "quant": "f16",
+    "file": "mmproj-Qwen3VL-8B-Instruct-F16.gguf",
+    "size": 1159029824,
+    "sha256": "ca524100ebf825c9a870db1c580d03879e0da0ab2541697e2458e64891cf9d38"
+   }
   },
   {
    "id": "granite-4.2-8b",
@@ -1037,6 +1154,45 @@
      "sha256": "fadc3e5f8d42bf7e894a785b05082e47daee4df26680389817e2093056f088ad"
     }
    ]
+  },
+  {
+   "id": "qwen3-vl-30b-a3b",
+   "name": "Qwen3-VL 30B-A3B Instruct",
+   "maker": "Alibaba Qwen",
+   "license": "Apache-2.0",
+   "about": "Mixture of experts: sees pictures, strong and quick once split.",
+   "repo": "Qwen/Qwen3-VL-30B-A3B-Instruct-GGUF",
+   "arch": "qwen3vlmoe",
+   "tokenizer_pre": "qwen2",
+   "params_b": 30.53,
+   "n_layers": 48,
+   "hidden_dim": 2048,
+   "kv_ratio": 0.125,
+   "context": 262144,
+   "caps": [
+    "tools",
+    "vision"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "Qwen3VL-30B-A3B-Instruct-Q8_0.gguf",
+     "size": 32483932992,
+     "sha256": "b9d01be012619d717c8a1e1cd5284c753ea66d56c24089461a58295fb17c1e64"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "Qwen3VL-30B-A3B-Instruct-Q4_K_M.gguf",
+     "size": 18556687168,
+     "sha256": "87bb374d849f80ebdfabb304189fac9e0bd35a0f74506e6a59c51b206cbe863b"
+    }
+   ],
+   "encoder": {
+    "quant": "f16",
+    "file": "mmproj-Qwen3VL-30B-A3B-Instruct-F16.gguf",
+    "size": 1083499584,
+    "sha256": "cae72cf123cc9e08d553cd5a5055d6d3cf0f82652aa41c3e4aa424cda9a26f7f"
+   }
   },
   {
    "id": "gemma-4-31b",

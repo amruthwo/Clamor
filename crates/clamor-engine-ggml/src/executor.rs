@@ -368,6 +368,7 @@ impl StageExecutor for GgmlExecutor {
         let spans = picture_spans(&o);
         if !spans.is_empty() {
             self.stage.set_spans(request, spans);
+            self.stage.set_grids(request, picture_grids(&o));
         }
     }
 
@@ -380,9 +381,26 @@ impl StageExecutor for GgmlExecutor {
 /// The settings that are `Sampling`'s (a request's settings may hold only other things).
 const SAMPLING_KEYS: [&str; 6] = ["temperature", "top_k", "seed", "top_p", "presence_penalty", "frequency_penalty"];
 
-/// Where a request's pictures are, from its settings: `"pictures": [[start, end], ...]`.
+/// Where a request's pictures are, from its settings: `"pictures": [[start, end], ...]` (Qwen3-VL:
+/// `[start, end, columns, rows]`).
 pub fn picture_spans(o: &serde_json::Map<String, serde_json::Value>) -> Vec<Range<u32>> {
     o.get("pictures").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|p| Some(p.get(0)?.as_u64()? as u32..p.get(1)?.as_u64()? as u32)).filter(|r| r.start < r.end).collect()).unwrap_or_default()
+}
+
+/// The pictures' grids of image words (first position, columns, rows), for the ones that state
+/// one whose size matches their span.
+pub fn picture_grids(o: &serde_json::Map<String, serde_json::Value>) -> Vec<(u32, u32, u32)> {
+    let num = |p: &serde_json::Value, i: usize| p.get(i).and_then(|v| v.as_u64()).and_then(|v| u32::try_from(v).ok());
+    o.get("pictures")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|p| Some((num(p, 0)?, num(p, 1)?, num(p, 2)?, num(p, 3)?)))
+                .filter(|&(s, e, nx, ny)| nx > 0 && ny > 0 && e > s && (nx as u64 * ny as u64) == (e - s) as u64)
+                .map(|(s, _, nx, ny)| (s, nx, ny))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// One loaded stage used by several rings at once: its own ring (this, as a `StageExecutor`), and
@@ -463,7 +481,9 @@ impl StageExecutor for PartExecutor {
         if let (Ok(id), Ok(serde_json::Value::Object(o))) = (self.id(request), serde_json::from_slice::<serde_json::Value>(params)) {
             let spans = picture_spans(&o);
             if !spans.is_empty() {
-                self.inner.lock().unwrap().stage.set_spans(id, spans);
+                let mut inner = self.inner.lock().unwrap();
+                inner.stage.set_spans(id, spans);
+                inner.stage.set_grids(id, picture_grids(&o));
             }
         }
     }

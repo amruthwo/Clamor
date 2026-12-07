@@ -1705,7 +1705,8 @@ async fn answer(shared: Shared, id: String, caller: Caller, conv: crate::chats::
                         }
                         Some(Err(e)) => fail_reply(&shared, &id, &tx, e),
                         Some(Ok(rows)) => {
-                            let seen = crate::generate::Seen { at: placed.into_iter().map(|(r, _)| r).collect(), rows };
+                            let grids = placed.iter().map(|(_, p)| eyes.grid(p)).collect();
+                            let seen = crate::generate::Seen { at: placed.into_iter().map(|(r, _)| r).collect(), rows, grids };
                             spawn_reply(head, tok, n_ctx, prompt, seen, conv, stop, sampling, tx, finish);
                         }
                     }

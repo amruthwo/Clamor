@@ -15,11 +15,11 @@ fn main() -> anyhow::Result<()> {
     let device = std::env::var("CLAMOR_DEVICE").ok().and_then(|d| d.parse().ok()).unwrap_or(CPU_DEVICE);
     let mut enc = VisionEncoder::load(&args[1], device, 0)?;
     let img = Rgb::decode(&std::fs::read(&args[2])?)?;
-    let px = enc.pixels(&img);
+    let (px, w, h) = enc.pixels_sized(&img);
     let t = std::time::Instant::now();
-    let rows = enc.encode_pixels(&px)?;
-    let n = rows.len() / enc.hp.out_dim as usize;
-    println!("{}x{} picture -> {n} image words of {} in {} ms ({} MB working memory)", img.width, img.height, enc.hp.out_dim, t.elapsed().as_millis(), enc.working_bytes() >> 20);
+    let rows = enc.encode_pixels_sized(&px, w, h)?;
+    let n = rows.len() / enc.hp.row_width() as usize;
+    println!("{}x{} picture ({w}x{h}) -> {n} image words of {} in {} ms ({} MB working memory)", img.width, img.height, enc.hp.out_dim, t.elapsed().as_millis(), enc.working_bytes() >> 20);
     if let Some(prefix) = args.get(3) {
         let raw = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         std::fs::write(format!("{prefix}.pixels.f32"), raw(&px))?;

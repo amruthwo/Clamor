@@ -12,7 +12,9 @@ pub use clamor_proto::BuildInfo;
 /// "specdec": its stages understand Draft and Tokens frames (speculative decoding).
 /// "pictures": its stages read where a request's pictures are from its settings (a picture's
 /// image words attend to each other both ways).
-pub const FEATURES: &[&str] = &["handover", "params", "ringwait", "multislot", "cacheclear", "specdec", "pictures"];
+/// "grids": its stages read each picture's grid of image words from its settings (Qwen3-VL's
+/// RoPE positions by row and column).
+pub const FEATURES: &[&str] = &["handover", "params", "ringwait", "multislot", "cacheclear", "specdec", "pictures", "grids"];
 
 pub fn current() -> BuildInfo {
     BuildInfo {

@@ -196,11 +196,18 @@ pub struct Scales {
     pub rope_scale: f32,
     /// Gemma: final logits soft-capped as cap * tanh(logits / cap); 0 for none.
     pub final_softcap: f32,
+    /// Qwen3-VL: interleaved multi-axis RoPE (time, height, width, extra), frequencies per axis
+    /// (`rope.dimension_sections`); all zero for plain RoPE. Text has the same position on every
+    /// axis (plain RoPE); a picture's words have their row and column.
+    pub mrope: [i32; 4],
+    /// Qwen3-VL: the image encoder's extra ("deepstack") rows a picture's words add to the
+    /// output of the first `deepstack` layers.
+    pub deepstack: u32,
 }
 
 impl Default for Scales {
     fn default() -> Self {
-        Scales { attention: None, embedding: 1.0, residual: 1.0, logit: 1.0, rope_attn: 1.0, rope_orig_ctx: 0, yarn_factor: 0.0, swa_window: 0, swa_pattern: 2, rope_base_swa: 10000.0, rope_scale: 1.0, final_softcap: 0.0 }
+        Scales { attention: None, embedding: 1.0, residual: 1.0, logit: 1.0, rope_attn: 1.0, rope_orig_ctx: 0, yarn_factor: 0.0, swa_window: 0, swa_pattern: 2, rope_base_swa: 10000.0, rope_scale: 1.0, final_softcap: 0.0, mrope: [0; 4], deepstack: 0 }
     }
 }
 
@@ -315,6 +322,11 @@ impl LlamaHparams {
             rope_base_swa: if arch == "gpt-oss" { g.get_f32(&key("rope.freq_base")).unwrap_or(10000.0) } else { g.get_f32(&key("rope.freq_base_swa")).unwrap_or(10000.0) },
             rope_scale: if g.get_str(&key("rope.scaling.type")).as_deref() == Some("linear") { 1.0 / g.get_f32(&key("rope.scaling.factor")).filter(|f| *f > 0.0).unwrap_or(1.0) } else { 1.0 },
             final_softcap: g.get_f32(&key("final_logit_softcapping")).unwrap_or(0.0),
+            mrope: match g.get_arr_i32(&key("rope.dimension_sections")) {
+                Some(v) if (arch == "qwen3vl" || arch == "qwen3vlmoe") && v.len() == 4 && v.iter().any(|x| *x > 0) => [v[0], v[1], v[2], v[3]],
+                _ => [0; 4],
+            },
+            deepstack: if arch == "qwen3vl" || arch == "qwen3vlmoe" { g.get_u32(&key("n_deepstack_layers")).unwrap_or(0) } else { 0 },
         };
         let mut scales = scales;
         if arch == "gemma4" {
@@ -419,6 +431,16 @@ impl LlamaHparams {
                 _ => None,
             },
         })
+    }
+    /// Whether a picture's words attend to each other both ways (Gemma 3), or only to earlier
+    /// words as text does (Qwen3-VL).
+    pub fn pictures_both_ways(&self) -> bool {
+        self.arch == "gemma3"
+    }
+    /// Width of a picture's rows from the image encoder: the word's embedding, then one more
+    /// embedding per deepstack layer (Qwen3-VL).
+    pub fn picture_row_width(&self) -> u32 {
+        self.n_embd * (1 + self.scales.deepstack)
     }
     /// Layer `l`'s head size (Gemma 4: smaller on sliding layers).
     pub fn layer_head_dim(&self, l: u32) -> u32 {
@@ -614,6 +636,28 @@ pub struct PictureRows {
 struct Layout {
     spans: Vec<Range<u32>>,
     pictures: Vec<PictureRows>,
+    /// Qwen3-VL: each picture's first position and its grid of image words (columns, rows).
+    grids: Vec<(u32, u32, u32)>,
+}
+
+/// The RoPE positions (time, height, width, extra) of the word in cache cell `i`. Text
+/// after a picture goes on from the picture's start plus its longer side (Qwen3-VL), not
+/// plus its number of words; a picture's words share its start in time and add their row
+/// and column. The extra axis takes the time position (as Hugging Face's interleaved
+/// M-RoPE, which uses time for the frequencies ggml gives the extra axis).
+fn rope_pos(grids: &[(u32, u32, u32)], i: u32) -> [i32; 4] {
+    let mut shift = 0i64;
+    for &(start, nx, ny) in grids {
+        let len = nx * ny;
+        if i >= start + len {
+            shift += len as i64 - nx.max(ny) as i64;
+        } else if i >= start {
+            let k = i - start;
+            let p0 = start as i64 - shift;
+            return [p0, p0 + (k / nx) as i64, p0 + (k % nx) as i64, p0].map(|x| x as i32);
+        }
+    }
+    [(i as i64 - shift) as i32; 4]
 }
 
 pub enum LlamaInput<'a> {
@@ -1388,14 +1432,25 @@ impl LlamaStage {
         self.layouts.entry(request).or_default().spans = spans;
     }
 
+    /// Qwen3-VL: each picture's first position and grid of image words (columns, rows), for
+    /// their RoPE positions. Every stage needs this before the request's data.
+    pub fn set_grids(&mut self, request: u64, mut grids: Vec<(u32, u32, u32)>) {
+        grids.sort();
+        self.layouts.entry(request).or_default().grids = grids;
+    }
+
     /// The head's pictures for a request (the image encoder's rows). Their positions become
     /// spans too.
     pub fn set_pictures(&mut self, request: u64, pictures: Vec<PictureRows>) -> Result<()> {
-        let e = self.hp.n_embd as usize;
+        let e = self.hp.picture_row_width() as usize;
         for p in &pictures {
             if p.rows.is_empty() || p.rows.len() % e != 0 {
                 return Err(Error::Ggml(format!("a picture's rows ({} values) are not whole rows of {e}", p.rows.len())));
             }
+        }
+        let ds = self.hp.scales.deepstack;
+        if ds > 0 && !pictures.is_empty() && self.layers.end < ds {
+            return Err(Error::Ggml(format!("pictures need the model's first {ds} layers on the device that starts it (this one runs {:?})", self.layers)));
         }
         let l = self.layouts.entry(request).or_default();
         for p in &pictures {
@@ -1663,17 +1718,21 @@ impl LlamaStage {
 
         // Pictures in this batch (head): which rows keep their word's embedding (1) and which
         // take a picture's row instead (0, the row in `pic`).
+        let (rw, ds) = (self.hp.picture_row_width() as usize, self.hp.scales.deepstack as usize);
         let pictures = match (&input, self.layouts.get(&request)) {
-            (LlamaInput::Tokens(_), Some(l)) if l.pictures.iter().any(|p| p.at < pos + n && p.at + (p.rows.len() / e as usize) as u32 > pos) => {
+            (LlamaInput::Tokens(_), Some(l)) if l.pictures.iter().any(|p| p.at < pos + n && p.at + (p.rows.len() / rw) as u32 > pos) => {
                 let (eu, n) = (e as usize, n as usize);
-                let (mut keep, mut pic) = (vec![1f32; n], vec![0f32; n * eu]);
+                // `pic`: the words' rows, then each deepstack layer's rows ([1 + ds][n][e]).
+                let (mut keep, mut pic) = (vec![1f32; n], vec![0f32; (1 + ds) * n * eu]);
                 for p in &l.pictures {
-                    for (k, row) in p.rows.chunks(eu).enumerate() {
+                    for (k, row) in p.rows.chunks(rw).enumerate() {
                         let at = p.at as usize + k;
                         if at >= pos as usize && at < pos as usize + n {
                             let i = at - pos as usize;
                             keep[i] = 0.0;
-                            pic[i * eu..(i + 1) * eu].copy_from_slice(row);
+                            for d in 0..=ds {
+                                pic[(d * n + i) * eu..(d * n + i + 1) * eu].copy_from_slice(&row[d * eu..(d + 1) * eu]);
+                            }
                         }
                     }
                 }
@@ -1721,9 +1780,10 @@ impl LlamaStage {
                     // the model's embedding space).
                     let x = if pictures.is_some() {
                         let keep = input_t(sys::ggml_type::GGML_TYPE_F32, 1, n64);
-                        let pic = input_t(sys::ggml_type::GGML_TYPE_F32, e, n64);
+                        let pic = input_t(sys::ggml_type::GGML_TYPE_F32, e, n64 * (1 + ds as i64));
                         pic_in = Some((keep, pic));
-                        sys::ggml_add(ctx, sys::ggml_mul(ctx, x, keep), pic)
+                        let rows = sys::ggml_view_2d(ctx, pic, e, n64, (*pic).nb[1], 0);
+                        sys::ggml_add(ctx, sys::ggml_mul(ctx, x, keep), rows)
                     } else {
                         x
                     };
@@ -1764,7 +1824,9 @@ impl LlamaStage {
                     }
                 }
             };
-            let in_pos = input_t(sys::ggml_type::GGML_TYPE_I32, n64, 1);
+            // Positions: one per word, or four (time, height, width, extra) with multi-axis RoPE.
+            let mrope = hp.scales.mrope.iter().any(|x| *x > 0);
+            let in_pos = input_t(sys::ggml_type::GGML_TYPE_I32, if mrope { 4 * n64 } else { n64 }, 1);
             let in_rows = input_t(sys::ggml_type::GGML_TYPE_I64, n64, 1);
             let in_mask = input_t(sys::ggml_type::GGML_TYPE_F32, n_kv, n64);
             // gpt-oss: the sliding-window layers' mask (only made when such a layer runs).
@@ -1781,7 +1843,12 @@ impl LlamaStage {
                 let (scale, ext, orig) = if hp.scales.yarn_factor > 1.0 { (1.0 / hp.scales.yarn_factor, 1.0, hp.scales.rope_orig_ctx as i32) } else { (1.0, 0.0, hp.n_ctx_train as i32) };
                 // Sliding-window layers: their own base, no linear scaling (Gemma 3).
                 let (base, scale) = if sliding && hp.scales.yarn_factor <= 1.0 { (hp.scales.rope_base_swa, scale) } else if hp.scales.yarn_factor <= 1.0 { (hp.rope_freq_base, hp.scales.rope_scale) } else { (hp.rope_freq_base, scale) };
-                let r = sys::ggml_rope_ext(ctx, t, in_pos, freqs, n_rot, rope_mode, orig, base, scale, ext, hp.scales.rope_attn, 32.0, 1.0);
+                let r = if mrope {
+                    let mut sections = hp.scales.mrope;
+                    sys::ggml_rope_multi(ctx, t, in_pos, freqs, n_rot, sections.as_mut_ptr(), sys::GGML_ROPE_TYPE_IMROPE as i32, orig, base, scale, ext, hp.scales.rope_attn, 32.0, 1.0)
+                } else {
+                    sys::ggml_rope_ext(ctx, t, in_pos, freqs, n_rot, rope_mode, orig, base, scale, ext, hp.scales.rope_attn, 32.0, 1.0)
+                };
                 // gpt-oss's own config says "truncate": false (YaRN's correction bounds are not
                 // rounded); ggml rounds them by default (and llama.cpp leaves it so).
                 if hp.scales.yarn_factor > 1.0 && hp.arch == "gpt-oss" {
@@ -2159,6 +2226,13 @@ impl LlamaStage {
                         None => sys::ggml_add(ctx, x, residual(f)),
                     };
                 }
+                // Qwen3-VL: the picture's deepstack rows join the first layers' outputs (zero
+                // rows for words).
+                if let Some((_, pic)) = pic_in {
+                    if (l as usize) < ds {
+                        x = sys::ggml_add(ctx, x, sys::ggml_view_2d(ctx, pic, e, n64, (*pic).nb[1], (l as usize + 1) * n as usize * (*pic).nb[1]));
+                    }
+                }
                 if trace {
                     sys::ggml_set_output(x);
                     sys::ggml_build_forward_expand(gf, x);
@@ -2257,7 +2331,14 @@ impl LlamaStage {
             }
             // Without attention layers these inputs are not in the graph and have no memory.
             if any_attention {
-                let positions: Vec<i32> = (pos..pos + n).map(|p| p as i32).collect();
+                // Multi-axis RoPE: all times, then all heights, widths, extras.
+                let positions: Vec<i32> = if mrope {
+                    let grids = self.layouts.get(&request).map(|l| l.grids.clone()).unwrap_or_default();
+                    let at: Vec<[i32; 4]> = (pos..pos + n).map(|p| rope_pos(&grids, p)).collect();
+                    (0..4).flat_map(|a| at.iter().map(move |p| p[a])).collect()
+                } else {
+                    (pos..pos + n).map(|p| p as i32).collect()
+                };
                 sys::ggml_backend_tensor_set(in_pos, positions.as_ptr().cast(), 0, positions.len() * 4);
                 let rows: Vec<i64> = (pos..pos + n).map(|p| p as i64).collect();
                 sys::ggml_backend_tensor_set(in_rows, rows.as_ptr().cast(), 0, rows.len() * 8);
@@ -2274,6 +2355,9 @@ impl LlamaStage {
                 // A picture's words see the whole picture, also past a sliding window (as Hugging
                 // Face's Gemma 3). Chunks never split a picture, so all of it is in this batch.
                 let see_pictures = |mask: &mut [f32]| {
+                    if !hp.pictures_both_ways() {
+                        return;
+                    }
                     for sp in &spans {
                         for i in 0..n as usize {
                             if sp.contains(&(pos + i as u32)) {

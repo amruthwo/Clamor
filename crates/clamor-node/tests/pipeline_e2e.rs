@@ -2373,3 +2373,85 @@ fn pictures_reach_a_split_model() {
     assert_eq!(st, 400, "{r}");
     assert!(r["error"]["message"].as_str().unwrap_or_default().contains("cannot see pictures"), "{r}");
 }
+
+/// Qwen3-VL pictures across the network: the member needs each picture's grid (its words' RoPE
+/// positions by row and column) from the request's settings, and the coordinator must run the
+/// layers the picture's deepstack rows join. The API's greedy reply matches numpy's; with the
+/// coordinator running only one layer (fewer than the two deepstack layers) the model does not see.
+#[test]
+fn qwen_pictures_reach_a_split_model() {
+    let dir = std::env::temp_dir().join(format!("clamor-node-qwen-pictures-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+    let model = dir.join("q3vl.gguf").display().to_string();
+    let encoder = dir.join("mmproj-q3vl.gguf");
+    let template = dir.join("template.jinja");
+    std::fs::write(&template, "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n").unwrap();
+    let py = |args: Vec<String>| Command::new("python3").args(&args).output().map(|o| o.status.success()).unwrap_or(false);
+    let ok = py(vec![format!("{tools}/gen_tiny_llama.py"), model.clone(), "--layers".into(), "4".into(), "--arch".into(), "qwen3vl".into(), "--bytes-vocab".into(), "--image-tokens".into(), "--ctx".into(), "4096".into(), "--template".into(), template.display().to_string()])
+        && py(vec![format!("{tools}/gen_tiny_vision.py"), encoder.display().to_string(), "--proj".into(), "qwen3vl".into(), "--out-dim".into(), "64".into(), "--scale".into(), "8".into()]);
+    if !ok {
+        assert!(std::env::var("CLAMOR_REQUIRE_PY").as_deref() != Ok("1"), "python3 with numpy+gguf is required");
+        return;
+    }
+    let question = "what is it?";
+    let reference = |picture: &[u8], name: &str| -> Vec<u32> {
+        use clamor_engine_ggml::*;
+        let g = GgufFile::open_with_meta(&model).unwrap();
+        let tok = Tokenizer::from_gguf(&g).unwrap();
+        let mut enc = VisionEncoder::load(encoder.to_str().unwrap(), CPU_DEVICE, 0).unwrap();
+        let img = Rgb::decode(picture).unwrap();
+        let rows = enc.encode(&img).unwrap();
+        let (nx, ny) = enc.hp.grid(img.width, img.height);
+        let msgs = [ChatMessage { role: "user".into(), content: question.into(), pictures: vec![nx * ny], ..Default::default() }];
+        let (prompt, at) = encode_chat_layout(&tok, &msgs, &ChatOptions::default()).unwrap();
+        let raw: Vec<u8> = rows.iter().flat_map(|x| x.to_le_bytes()).collect();
+        std::fs::write(dir.join(format!("{name}.f32")), raw).unwrap();
+        let out = dir.join(name);
+        assert!(py(vec![format!("{tools}/ref_forward.py"), model.clone(), dir.join(format!("{name}.npz")).display().to_string(), "--tokens".into(), prompt.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","), "--generate".into(), "8".into(), "--raw".into(), out.display().to_string(), "--pictures".into(), dir.join(format!("{name}.f32")).display().to_string(), "--picture-at".into(), at[0].start.to_string(), "--grid".into(), format!("{nx},{ny}")]));
+        std::fs::read_to_string(out.join("generated.txt")).unwrap().split(',').map(|t| t.parse().unwrap()).collect()
+    };
+    let picture = png(1);
+    let want = reference(&picture, "one");
+
+    let models = dir.display().to_string();
+    let (ctrl, portal, data) = (free_port(), free_port(), free_port_run(4));
+    let (ctrl_s, portal_s, data_s) = (format!("127.0.0.1:{ctrl}"), format!("127.0.0.1:{portal}"), data.to_string());
+    let coord = spawn(&dir, "coordinator", &["coordinator", "--swarm", "t", "--passphrase", "tiny-test-words", "--id", "coord", "--bind", &ctrl_s, "--portal", &portal_s, "--models", &models, "--data-port", &data_s, "--quick-bench", "--no-update-check", "--config-dir", &cfg_dir(&dir, "coordinator"), "--participation", "full", "--allow-battery"]);
+    wait_for("the portal", Duration::from_secs(120), &[&coord], || TcpStream::connect(("127.0.0.1", portal)).is_ok());
+    let a = spawn(&dir, "a", &["join", &ctrl_s, "--passphrase", "tiny-test-words", "--id", "a", "--models", &models, "--no-update-check", "--config-dir", &cfg_dir(&dir, "a"), "--participation", "full", "--allow-battery"]);
+    let all = [&coord, &a];
+    wait_for("a's muster", Duration::from_secs(120), &all, || {
+        let (_, r) = http(portal, "GET", "/api/roster", None);
+        r["nodes"].as_array().is_some_and(|ns| ns.iter().any(|n| n["id"] == "a" && n["state"] == "ready"))
+    });
+    let start = |head: u32| {
+        let (st, r) = http(portal, "POST", "/api/pipeline", Some(json!({ "model": "q3vl.gguf", "ctx": 256, "stages": [{ "node": "coord", "layers": [0, head] }, { "node": "a", "layers": [head, 4] }] })));
+        assert_eq!(st, 200, "{r}");
+        wait_for("the model", Duration::from_secs(180), &all, || {
+            let (_, r) = http(portal, "GET", "/api/pipeline", None);
+            assert!(r["failure"].is_null(), "pipeline failed: {r}");
+            r["ready"] == true
+        });
+        let (_, o) = http(portal, "GET", "/api/overview", None);
+        o["models"][0]["sees"] == true
+    };
+    assert!(start(2), "the coordinator holds both deepstack layers");
+
+    use base64::Engine;
+    let ask = |picture: &[u8]| {
+        let url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(picture));
+        http(portal, "POST", "/v1/chat/completions", Some(json!({ "model": "q3vl.gguf", "max_tokens": 8, "temperature": 0, "messages": [{ "role": "user", "content": [{ "image_url": { "url": url }, "type": "image_url" }, { "type": "text", "text": question }] }] })))
+    };
+    let g = clamor_engine_ggml::GgufFile::open_with_meta(&model).unwrap();
+    let tok = clamor_engine_ggml::Tokenizer::from_gguf(&g).unwrap();
+    let (st, r) = ask(&picture);
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["choices"][0]["message"]["content"].as_str().unwrap(), tok.decode_reply(&want), "API reply with the picture");
+
+    // The coordinator runs one layer: the picture's second deepstack rows would have nowhere to go.
+    assert!(!start(1), "a coordinator without the deepstack layers must not take pictures");
+    let (st, r) = ask(&picture);
+    assert_eq!(st, 400, "{r}");
+}

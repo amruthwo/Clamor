@@ -99,13 +99,14 @@ pub fn is_encoder_name(name: &str) -> bool {
 
 /// Whether Clamor can show pictures to a model family (with an image encoder file).
 pub fn family_sees(arch: &str) -> bool {
-    [Projector::Gemma3].into_iter().any(|p| fits(p, arch))
+    [Projector::Gemma3, Projector::Qwen3VL].into_iter().any(|p| fits(p, arch))
 }
 
 /// Which model families an encoder type serves.
 fn fits(p: Projector, arch: &str) -> bool {
     match p {
         Projector::Gemma3 => arch == "gemma3",
+        Projector::Qwen3VL => arch == "qwen3vl" || arch == "qwen3vlmoe",
     }
 }
 
@@ -122,7 +123,8 @@ pub fn encoder_for(models_dir: &Path, model: &str, hp: &LlamaHparams) -> Option<
         }
         let Some(p) = e.path().to_str().map(str::to_string) else { continue };
         let Ok(vh) = GgufFile::open_with_meta(&p).and_then(|g| VisionHparams::from_gguf(&g)) else { continue };
-        if vh.out_dim != hp.n_embd || !fits(vh.projector, &hp.arch) {
+        // Qwen3-VL: the encoder's deepstack layers must be as many as the model adds.
+        if vh.out_dim != hp.n_embd || !fits(vh.projector, &hp.arch) || vh.deepstack.len() as u32 != hp.scales.deepstack {
             continue;
         }
         let have = stem(&name);
@@ -152,9 +154,9 @@ pub fn encoder_hparams(path: &Path) -> Option<VisionHparams> {
     GgufFile::open_with_meta(path.to_str()?).and_then(|g| VisionHparams::from_gguf(&g)).ok()
 }
 
-/// How many image words `p` takes with this encoder.
-pub fn words(hp: &VisionHparams, _p: &PictureRef) -> u32 {
-    hp.n_tokens
+/// How many image words `p` takes with this encoder (Qwen3-VL: by its size).
+pub fn words(hp: &VisionHparams, p: &PictureRef) -> u32 {
+    hp.words(p.width, p.height)
 }
 
 type Loaded = Arc<Mutex<VisionEncoder>>;
@@ -280,6 +282,12 @@ impl Eyes {
     /// How many image words a picture takes.
     pub fn words(&self, p: &PictureRef) -> u32 {
         words(&self.hp, p)
+    }
+
+    /// The picture's image words as a grid (columns, rows), when the model places them by row
+    /// and column (Qwen3-VL); None when only where they are matters (Gemma 3).
+    pub fn grid(&self, p: &PictureRef) -> Option<(u32, u32)> {
+        (self.hp.projector == clamor_engine_ggml::Projector::Qwen3VL).then(|| self.hp.grid(p.width, p.height))
     }
 
     /// Kept pictures as image words.

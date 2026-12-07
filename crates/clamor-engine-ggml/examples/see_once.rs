@@ -18,13 +18,17 @@ fn main() {
     let img = Rgb::decode(&std::fs::read(picture).expect("picture")).expect("decode");
     let t = std::time::Instant::now();
     let rows = enc.encode(&img).expect("encode");
-    let n_words = (rows.len() / enc.hp.out_dim as usize) as u32;
+    let n_words = (rows.len() / enc.hp.row_width() as usize) as u32;
     eprintln!("picture: {n_words} image words in {:.1} s", t.elapsed().as_secs_f64());
     let msg = ChatMessage { pictures: vec![n_words], ..ChatMessage::new("user", question) };
     let (prompt, spans) = encode_chat_layout(&tok, &[msg], &ChatOptions::default()).expect("chat template");
     let n_ctx = (prompt.len() + max + 8) as u32;
     let so = StageOptions { device: CPU_DEVICE, n_ctx, kv_type: KvType::F16, ..Default::default() };
     let mut s = LlamaStage::load(path, 0..hp.n_layer, so).expect("load");
+    if hp.scales.mrope.iter().any(|x| *x > 0) {
+        let (nx, ny) = enc.hp.grid(img.width, img.height);
+        s.set_grids(1, vec![(spans[0].start, nx, ny)]);
+    }
     s.set_pictures(1, vec![PictureRows { at: spans[0].start, rows }]).expect("pictures");
     let mut eos: Vec<u32> = [tok.eos, tok.eot].into_iter().flatten().collect();
     for name in ["<|im_end|>", "<end_of_turn>", "<|endoftext|>", "<turn|>"] {

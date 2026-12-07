@@ -417,6 +417,7 @@ fn model_spec(name: &str, file_size: u64, hp: &LlamaHparams) -> plan::ModelSpec 
         kv_ratio: 2.0 * hp.kv_bytes_per_pos(0..hp.n_layer, 2) as f64 / (4.0 * hp.n_layer.max(1) as f64 * hp.hidden_width() as f64),
         active: active_share(hp),
         tail_layers: hp.n_layer - hp.tail_block_start(),
+        head_layers: 0,
     }
 }
 
@@ -612,7 +613,12 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
                     }
                     planner_nodes = Some(nodes);
                 }
-                let p = plan::plan_model_with(&model_spec(&req.model, info.size.saturating_sub(off_disk), &hp), n_ctx, planner_nodes.as_ref().unwrap(), plan::Topology::Ring);
+                let mut spec = model_spec(&req.model, info.size.saturating_sub(off_disk), &hp);
+                // Qwen3-VL: pictures' deepstack rows join the first layers, on the coordinator.
+                if with_encoder {
+                    spec.head_layers = hp.scales.deepstack;
+                }
+                let p = plan::plan_model_with(&spec, n_ctx, planner_nodes.as_ref().unwrap(), plan::Topology::Ring);
                 if !p.feasible {
                     bail!("the planner found no layout that fits: {}", p.notes.join("; "));
                 }
@@ -621,6 +627,10 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
             }
         };
         let layout = normalize(layout, &coordinator, hp.n_layer)?;
+        if with_encoder && layout[0].2 < hp.scales.deepstack {
+            println!("{}: the coordinator runs fewer than the first {} layers: it will not see pictures", req.model, hp.scales.deepstack);
+            with_encoder = false;
+        }
         let Some(sizes) = &sizes else {
             let n = layout.len();
             break (layout, 8, vec![None; n]);
@@ -798,7 +808,9 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
         let has = |feature: &str| layout.iter().all(|(n, _, _)| *n == sw.coordinator || sw.nodes.get(n).is_some_and(|e| e.build.as_ref().is_some_and(|b| b.features.iter().any(|f| f == feature))));
         let request_settings = has("params");
         // Pictures: the coordinator runs the start of the model, so the encoder must be there.
-        let encoder = encoder_file.filter(|_| with_encoder && request_settings && has("pictures"));
+        // Qwen3-VL's pictures also need every stage to place their words by row and column.
+        let grids = !hp.scales.mrope.iter().any(|x| *x > 0) || has("grids");
+        let encoder = encoder_file.filter(|_| with_encoder && request_settings && has("pictures") && grids);
         sw.pipelines.push(Pipeline {
             model: req.model.clone(),
             epoch,

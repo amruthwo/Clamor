@@ -6,11 +6,11 @@ text").
 
 ## Which models
 
-Today: **Gemma 3** 4B, 12B and 27B. (Gemma 3 1B has no picture side.) Qwen3-VL, Gemma 4 and
-Qwen3.5/3.6 come next: they run in Clamor now, but only with text.
+Today: **Gemma 3** 4B, 12B and 27B (Gemma 3 1B has no picture side), and **Qwen3-VL** 2B, 4B, 8B,
+32B and 30B-A3B. Gemma 4 and Qwen3.5/3.6 come next: they run in Clamor now, but only with text.
 
-A model sees pictures with its **image encoder**, a second, smaller file (about 0.85 GB for Gemma 3)
-whose name starts with `mmproj`. In **Models → Find a model**, models marked **Vision** download
+A model sees pictures with its **image encoder**, a second, smaller file (0.8-1.2 GB) whose name
+starts with `mmproj`. In **Models → Find a model**, models marked **Vision** download
 their encoder with them, in the same download. If you add model files by hand, put the matching
 `mmproj-....gguf` file in the coordinator's models folder too (from the same Hugging Face page).
 A running model that can see shows in the chat's model list. If it can't (no encoder, or no room
@@ -27,12 +27,14 @@ them when you ask follow-up questions, as long as they fit its memory of the con
 - **Where they go:** pictures are kept on the **coordinator** with the chat (in the Clamor settings
   folder, under `pictures/`), like documents. Everyone who can open the chat can see them.
 - **Size:** your device shrinks a picture to 1536 pixels on its longest side before sending it,
-  so phones send little; the model itself looks at 896 × 896 (Gemma 3), so nothing it could use
-  is lost. Full-size keeping may come later.
+  so phones send little. Gemma 3 looks at every picture as 896 × 896. Qwen3-VL keeps the
+  picture's shape and looks at up to about a megapixel (1024 image words, e.g. 1344 × 768 for a
+  wide photo; small pictures take fewer words), which is why it reads small text well. Full-size
+  keeping may come later.
 - **Time:** the coordinator looks at each picture once ("Looking at the picture…") and remembers
   the result, so follow-up questions are quick. On a GPU this takes a few seconds; on a CPU it can
-  take a few minutes (Gemma 3's encoder is big: on an M1's CPU about two and a half minutes, on its
-  GPU about 12 seconds).
+  take a few minutes (on an M1's CPU about two minutes for Gemma 3 or a large picture with
+  Qwen3-VL 2B; on its GPU about 12 seconds).
 - **Auto:** with **Auto** chosen as the chat's model, a question with a picture goes to a running
   model that can see.
 - **Private chats:** not yet. Their words never leave your device, and the image encoder would
@@ -55,11 +57,20 @@ pictures per request, 20 MB each. A model that can't see answers `400` saying so
 ## How it works
 
 The coordinator runs the start of every model (the words' embeddings), so it also runs the image
-encoder, on the same GPU when it has one. The encoder turns a picture into 256 "image words" in the
-model's own embedding space; they take the place of 256 placeholder words in the prompt, and the
-rest of the swarm sees only hidden states, as for any text. A picture's words see each other both
-ways, as Gemma 3 was trained (every device in the ring needs Clamor 1.0 or later for that; with an
-older device in the ring the model runs without pictures).
+encoder, on the same GPU when it has one. The encoder turns a picture into "image words" in the
+model's own embedding space (256 for Gemma 3; for Qwen3-VL one per 32 × 32 pixels); they take the
+place of placeholder words in the prompt, and the rest of the swarm sees only hidden states, as for
+any text. Every device in the ring needs Clamor 1.0 or later; with an older device in the ring the
+model runs without pictures.
+
+- **Gemma 3:** a picture's words see each other both ways, as Gemma 3 was trained, so every
+  device is told where each picture is.
+- **Qwen3-VL:** a picture's words are placed by row and column (its multi-axis rotary positions),
+  and the text after a picture goes on from the picture's start plus its longer side, so every
+  device is told each picture's grid. The encoder also gives extra rows ("deepstack") that are
+  added after the model's first three layers; only the coordinator has them, so it runs those
+  layers itself. The planner puts them there when the coordinator has room; if a layout gives it
+  fewer, the model runs without pictures.
 
 The model's memory plan includes the encoder on the coordinator (its file plus about 256 MB to
 work in). If that doesn't fit, the model still runs, without seeing.

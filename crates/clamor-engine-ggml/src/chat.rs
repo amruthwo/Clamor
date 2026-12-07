@@ -46,6 +46,8 @@ pub enum PictureMarks {
     /// Qwen3-VL: "<|vision_start|>" words "<|vision_end|>", as its template writes a picture
     /// (before the message's text).
     Qwen { start: u32, end: u32, pad: u32 },
+    /// Gemma 4: "<|image>" words "<image|>".
+    Gemma4 { start: u32, end: u32, pad: u32 },
 }
 
 impl PictureMarks {
@@ -56,6 +58,9 @@ impl PictureMarks {
         }
         if let (Some(start), Some(end), Some(pad)) = (tok.token_id("<|vision_start|>"), tok.token_id("<|vision_end|>"), tok.token_id("<|image_pad|>")) {
             return Some(PictureMarks::Qwen { start, end, pad });
+        }
+        if let (Some(start), Some(end), Some(pad)) = (tok.token_id("<|image>"), tok.token_id("<image|>"), tok.token_id("<|image|>")) {
+            return Some(PictureMarks::Gemma4 { start, end, pad });
         }
         None
     }
@@ -73,7 +78,7 @@ impl PictureMarks {
                 t.extend(nl);
                 (t, at..at + n as usize)
             }
-            PictureMarks::Qwen { start, end, pad } => {
+            PictureMarks::Qwen { start, end, pad } | PictureMarks::Gemma4 { start, end, pad } => {
                 let mut t = vec![start];
                 t.extend(std::iter::repeat_n(pad, n as usize));
                 t.push(end);

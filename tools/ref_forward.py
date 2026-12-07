@@ -120,7 +120,7 @@ BIDIR = file_arch == "gemma-embedding"
 
 # Qwen3-VL: interleaved multi-axis RoPE (time, height, width; sections per axis) and the image
 # encoder's "deepstack" rows added to the first layers' outputs at the picture's words.
-MROPE = [int(v) for v in kv_or(P + "rope.dimension_sections", [])] if arch in ("qwen3vl", "qwen3vlmoe") else []
+MROPE = [int(v) for v in kv_or(P + "rope.dimension_sections", [])] if arch in ("qwen3vl", "qwen3vlmoe", "qwen35", "qwen35moe") else []
 MROPE = MROPE if any(MROPE) else []
 DS = int(kv_or(P + "n_deepstack_layers", 0)) if arch in ("qwen3vl", "qwen3vlmoe") else 0
 def mrope_positions(n):
@@ -413,10 +413,24 @@ def forward_gemma4(toks):
     i.e. with Gemma's +1 already added)."""
     n = len(toks); pos = np.arange(n)
     HS = int(kv_or(P + "attention.key_length_swa", HD)); ROT_S = int(kv_or(P + "rope.dimension_count_swa", HS))
+    # Pictures: their rows (unscaled) replace the words' embeddings; the per-layer table reads
+    # padding (word 0) there. Gemma 4 E2B/E4B (widths 1536, 2560) keep text's order; bigger ones
+    # let a picture's words see each other both ways on sliding layers, within the window.
+    span = None
+    toks = list(toks)
+    if a.pictures:
+        rows = np.fromfile(a.pictures, dtype="<f4").reshape(-1, E)
+        span = (a.picture_at, a.picture_at + len(rows))
+        for i in range(*span):
+            toks[i] = 0
+    both_ways = span is not None and E not in (1536, 2560)
     shared = int(kv_or(P + "attention.shared_kv_layers", 0)); first_shared = n_layer - shared
     PD = int(kv_or(P + "embedding_length_per_layer_input", 0))
     unit = lambda x: x / np.sqrt((x * x).mean(-1, keepdims=True) + eps)
     x = T["token_embd.weight"][toks] * np.sqrt(E)
+    if span:
+        x = x.copy()
+        x[span[0]:span[1]] = rows
     if PD:
         # Per-layer inputs: the table's rows scaled by sqrt(PD), plus the embedding projected to
         # every layer (scaled by 1/sqrt(E), RMS-normed per layer); the sum scaled by 1/sqrt(2).
@@ -445,6 +459,12 @@ def forward_gemma4(toks):
         m = mask
         if sl:
             m = mask + np.where(np.arange(n)[:, None] - np.arange(n)[None, :] >= SWA, -np.inf, 0).astype(np.float32)
+            if both_ways:
+                m = m.copy()
+                for i in range(*span):
+                    for j in range(*span):
+                        if j > i - SWA:
+                            m[i, j] = 0
         sc = np.einsum("qhd,khd->hqk", q, k) + m  # no 1/sqrt(head size)
         sc = np.exp(sc - sc.max(-1, keepdims=True)); sc /= sc.sum(-1, keepdims=True)
         att = np.einsum("hqk,khd->qhd", sc, v).reshape(n, H * hd)

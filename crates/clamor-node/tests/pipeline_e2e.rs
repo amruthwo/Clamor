@@ -2455,3 +2455,89 @@ fn qwen_pictures_reach_a_split_model() {
     let (st, r) = ask(&picture);
     assert_eq!(st, 400, "{r}");
 }
+
+/// Gemma 4 pictures through the swarm: the coordinator finds its encoder (gemma4v) in the models
+/// folder, the prompt gets Gemma 4's marks, the picture's words see each other both ways on the
+/// member's sliding layers. The API's greedy reply matches numpy's.
+#[test]
+fn gemma4_pictures_reach_a_split_model() {
+    let dir = std::env::temp_dir().join(format!("clamor-node-gemma4-pictures-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+    let model = dir.join("g4.gguf").display().to_string();
+    let encoder = dir.join("mmproj-g4.gguf");
+    let template = dir.join("template.jinja");
+    std::fs::write(&template, "{% for m in messages %}<|turn>{{ m.role }}\n{{ m.content }}<turn|>\n{% endfor %}<|turn>model\n").unwrap();
+    let py = |args: Vec<String>| Command::new("python3").args(&args).output().map(|o| o.status.success()).unwrap_or(false);
+    let ok = py(vec![format!("{tools}/gen_tiny_llama.py"), model.clone(), "--layers".into(), "6".into(), "--arch".into(), "gemma4".into(), "--bytes-vocab".into(), "--image-tokens".into(), "--ctx".into(), "4096".into(), "--template".into(), template.display().to_string()])
+        && py(vec![format!("{tools}/gen_tiny_vision.py"), encoder.display().to_string(), "--proj".into(), "gemma4".into(), "--out-dim".into(), "64".into(), "--scale".into(), "8".into()]);
+    if !ok {
+        assert!(std::env::var("CLAMOR_REQUIRE_PY").as_deref() != Ok("1"), "python3 with numpy+gguf is required");
+        return;
+    }
+    let question = "what is it?";
+    let picture = png(1);
+    let want: Vec<u32> = {
+        use clamor_engine_ggml::*;
+        let g = GgufFile::open_with_meta(&model).unwrap();
+        let tok = Tokenizer::from_gguf(&g).unwrap();
+        let mut enc = VisionEncoder::load(encoder.to_str().unwrap(), CPU_DEVICE, 0).unwrap();
+        let img = Rgb::decode(&picture).unwrap();
+        let rows = enc.encode(&img).unwrap();
+        let (nx, ny) = enc.hp.grid(img.width, img.height);
+        let msgs = [ChatMessage { role: "user".into(), content: question.into(), pictures: vec![nx * ny], ..Default::default() }];
+        let (prompt, at) = encode_chat_layout(&tok, &msgs, &ChatOptions::default()).unwrap();
+        assert_eq!(prompt[at[0].start as usize - 1], tok.token_id("<|image>").unwrap(), "Gemma 4's marks");
+        assert_eq!(prompt[at[0].end as usize], tok.token_id("<image|>").unwrap());
+        let raw: Vec<u8> = rows.iter().flat_map(|x| x.to_le_bytes()).collect();
+        std::fs::write(dir.join("one.f32"), raw).unwrap();
+        let out = dir.join("one");
+        assert!(py(vec![format!("{tools}/ref_forward.py"), model.clone(), dir.join("one.npz").display().to_string(), "--tokens".into(), prompt.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","), "--generate".into(), "8".into(), "--raw".into(), out.display().to_string(), "--pictures".into(), dir.join("one.f32").display().to_string(), "--picture-at".into(), at[0].start.to_string()]));
+        std::fs::read_to_string(out.join("generated.txt")).unwrap().split(',').map(|t| t.parse().unwrap()).collect()
+    };
+
+    let models = dir.display().to_string();
+    let (ctrl, portal, data) = (free_port(), free_port(), free_port_run(4));
+    let (ctrl_s, portal_s, data_s) = (format!("127.0.0.1:{ctrl}"), format!("127.0.0.1:{portal}"), data.to_string());
+    let coord = spawn(&dir, "coordinator", &["coordinator", "--swarm", "t", "--passphrase", "tiny-test-words", "--id", "coord", "--bind", &ctrl_s, "--portal", &portal_s, "--models", &models, "--data-port", &data_s, "--quick-bench", "--no-update-check", "--config-dir", &cfg_dir(&dir, "coordinator"), "--participation", "full", "--allow-battery"]);
+    wait_for("the portal", Duration::from_secs(120), &[&coord], || TcpStream::connect(("127.0.0.1", portal)).is_ok());
+    let a = spawn(&dir, "a", &["join", &ctrl_s, "--passphrase", "tiny-test-words", "--id", "a", "--models", &models, "--no-update-check", "--config-dir", &cfg_dir(&dir, "a"), "--participation", "full", "--allow-battery"]);
+    let all = [&coord, &a];
+    wait_for("a's muster", Duration::from_secs(120), &all, || {
+        let (_, r) = http(portal, "GET", "/api/roster", None);
+        r["nodes"].as_array().is_some_and(|ns| ns.iter().any(|n| n["id"] == "a" && n["state"] == "ready"))
+    });
+    // The last layers read earlier layers' caches: they stay on the member.
+    let (st, r) = http(portal, "POST", "/api/pipeline", Some(json!({ "model": "g4.gguf", "ctx": 512, "stages": [{ "node": "coord", "layers": [0, 1] }, { "node": "a", "layers": [1, 6] }] })));
+    assert_eq!(st, 200, "{r}");
+    wait_for("the model", Duration::from_secs(180), &all, || {
+        let (_, r) = http(portal, "GET", "/api/pipeline", None);
+        assert!(r["failure"].is_null(), "pipeline failed: {r}");
+        r["ready"] == true
+    });
+    let (_, o) = http(portal, "GET", "/api/overview", None);
+    assert_eq!(o["models"][0]["sees"], true, "{o}");
+
+    use base64::Engine;
+    let url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&picture));
+    let (st, r) = http(portal, "POST", "/v1/chat/completions", Some(json!({ "model": "g4.gguf", "max_tokens": 8, "temperature": 0, "messages": [{ "role": "user", "content": [{ "image_url": { "url": url }, "type": "image_url" }, { "type": "text", "text": question }] }] })));
+    assert_eq!(st, 200, "{r}");
+    let g = clamor_engine_ggml::GgufFile::open_with_meta(&model).unwrap();
+    let tok = clamor_engine_ggml::Tokenizer::from_gguf(&g).unwrap();
+    assert_eq!(r["choices"][0]["message"]["content"].as_str().unwrap(), tok.decode_reply(&want), "API reply with the picture");
+
+    // A phone-photo-sized picture (over the 2 MB servers allow by default) is taken.
+    let mut seed = 12345u32;
+    let noisy = image::RgbImage::from_fn(1100, 900, |_, _| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        image::Rgb([(seed >> 24) as u8, (seed >> 16) as u8, (seed >> 8) as u8])
+    });
+    let mut big = std::io::Cursor::new(Vec::new());
+    noisy.write_to(&mut big, image::ImageFormat::Png).unwrap();
+    let big = big.into_inner();
+    assert!(big.len() > 2 << 20, "{} bytes", big.len());
+    let url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&big));
+    let (st, r) = http(portal, "POST", "/v1/chat/completions", Some(json!({ "model": "g4.gguf", "max_tokens": 2, "temperature": 0, "messages": [{ "role": "user", "content": [{ "image_url": { "url": url }, "type": "image_url" }, { "type": "text", "text": question }] }] })));
+    assert_eq!(st, 200, "{r}");
+}

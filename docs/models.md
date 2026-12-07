@@ -16,8 +16,7 @@ change as devices join, leave or pause.
   call functions), **Thinking** (it reasons step by step before answering), **Vision**
   (it can look at pictures; see [Pictures](vision.md)), **Embedding** (turns text into vectors
   for search; not a chat model), **Code**. Several can be on at once. Models that can see
-  pictures in general, but not yet in Clamor (Gemma 4, Qwen3.5/3.6), show Vision dimmed,
-  marked "(later)".
+  pictures in general, but not yet in Clamor, show Vision dimmed, marked "(later)".
 - **Best fit** marks the biggest model that runs here at a usable speed.
 
 Tap a model for its details: maker, licence, size, context length, the exact file and where it
@@ -148,15 +147,15 @@ the CPU instead.
 | Llama 3.x | Llama 3.1 8B, 3.2 1B/3B, 3.3 70B, SmolLM2, DeepSeek R1 distills of Llama |
 | Qwen2.5 | Qwen2.5 0.5B-72B, Qwen2.5-Coder, DeepSeek R1 distills of Qwen |
 | Qwen3 | Qwen3 0.6B-32B and its 2507 updates |
-| Qwen3.5 / 3.8 | Qwen3.5 0.8B-9B, Qwen3.8-27B |
-| Mixtures of experts | Qwen3-30B-A3B, Qwen3-Coder-30B-A3B, Qwen3.6-35B-A3B |
+| Qwen3.5 / 3.8 | Qwen3.5 0.8B-9B, Qwen3.8-27B ([pictures](vision.md)) |
+| Mixtures of experts | Qwen3-30B-A3B, Qwen3-Coder-30B-A3B, Qwen3.6-35B-A3B ([pictures](vision.md)) |
 | Mistral (tekken) | Mistral Small 3.2 24B, Devstral Small |
 | Phi-4 | Phi-4 14B, Phi-4-mini 3.8B |
 | SmolLM3 | SmolLM3 3B |
 | Granite | IBM Granite 4.2 8B |
 | gpt-oss | OpenAI gpt-oss 20B and 120B (mixtures of experts) |
 | Gemma 3 | Google Gemma 3 1B, 4B, 12B, 27B ([pictures](vision.md) with 4B and up) |
-| Gemma 4 | Google Gemma 4 E2B, E4B, 12B, 31B, and the 26B-A4B mixture of experts (text) |
+| Gemma 4 | Google Gemma 4 E2B, E4B, 12B, 31B, and the 26B-A4B mixture of experts ([pictures](vision.md), except 12B) |
 | Qwen3-VL | Qwen3-VL 2B-32B and 30B-A3B ([pictures](vision.md)) |
 | Hunyuan | Tencent Hunyuan 0.5B-7B Instruct, Hy-MT2 7B (translation) |
 | LFM2 | LiquidAI LFM2.5 350M, 1.2B, and the 8B-A1B and 24B-A2B mixtures of experts |
@@ -166,8 +165,8 @@ the CPU instead.
 `tools/check_models.py` checks a real file of each of these before every release (header,
 tokenizer and chat template, without downloading the weights). Models with other architectures or
 tokenizers (BERT-style embedding models, Inkling-2) are listed with the reason
-they do not run yet, so you can see what is coming. Pictures work with Gemma 3 so far
-([Pictures](vision.md)); the other vision models come next.
+they do not run yet, so you can see what is coming. Pictures work with Gemma 3, Gemma 4,
+Qwen3-VL and Qwen3.5/3.6/3.8 ([Pictures](vision.md)).
 
 **Thinking models** (marked *Thinking*, such as DeepSeek R1) reason step by step before they
 answer. In the chat, the reasoning folds into a small "Thought it through" line above the

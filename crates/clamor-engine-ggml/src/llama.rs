@@ -323,7 +323,7 @@ impl LlamaHparams {
             rope_scale: if g.get_str(&key("rope.scaling.type")).as_deref() == Some("linear") { 1.0 / g.get_f32(&key("rope.scaling.factor")).filter(|f| *f > 0.0).unwrap_or(1.0) } else { 1.0 },
             final_softcap: g.get_f32(&key("final_logit_softcapping")).unwrap_or(0.0),
             mrope: match g.get_arr_i32(&key("rope.dimension_sections")) {
-                Some(v) if (arch == "qwen3vl" || arch == "qwen3vlmoe") && v.len() == 4 && v.iter().any(|x| *x > 0) => [v[0], v[1], v[2], v[3]],
+                Some(v) if matches!(arch.as_str(), "qwen3vl" | "qwen3vlmoe" | "qwen35" | "qwen35moe") && v.len() == 4 && v.iter().any(|x| *x > 0) => [v[0], v[1], v[2], v[3]],
                 _ => [0; 4],
             },
             deepstack: if arch == "qwen3vl" || arch == "qwen3vlmoe" { g.get_u32(&key("n_deepstack_layers")).unwrap_or(0) } else { 0 },
@@ -432,10 +432,16 @@ impl LlamaHparams {
             },
         })
     }
-    /// Whether a picture's words attend to each other both ways (Gemma 3), or only to earlier
-    /// words as text does (Qwen3-VL).
-    pub fn pictures_both_ways(&self) -> bool {
-        self.arch == "gemma3"
+    /// How a picture's words attend to each other.
+    pub fn picture_attention(&self) -> PictureAttention {
+        match self.arch.as_str() {
+            "gemma3" => PictureAttention::BothWays,
+            // As llama.cpp: Gemma 4 E2B and E4B (widths 1536 and 2560) keep text's order; the
+            // bigger ones ("use_bidirectional_attention": "vision") see both ways on their
+            // sliding-window layers.
+            "gemma4" if self.n_embd != 1536 && self.n_embd != 2560 => PictureAttention::BothWaysSliding,
+            _ => PictureAttention::Causal,
+        }
     }
     /// Width of a picture's rows from the image encoder: the word's embedding, then one more
     /// embedding per deepstack layer (Qwen3-VL).
@@ -638,6 +644,18 @@ struct Layout {
     pictures: Vec<PictureRows>,
     /// Qwen3-VL: each picture's first position and its grid of image words (columns, rows).
     grids: Vec<(u32, u32, u32)>,
+}
+
+/// How a picture's words attend to each other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PictureAttention {
+    /// Only earlier words, as text (Qwen3-VL, Qwen3.5, Gemma 4 E2B/E4B).
+    Causal,
+    /// The whole picture, on every layer, also past a sliding window (Gemma 3).
+    BothWays,
+    /// The whole picture on sliding-window layers, within the window; full layers keep text's
+    /// order (Gemma 4 12B and up).
+    BothWaysSliding,
 }
 
 /// The RoPE positions (time, height, width, extra) of the word in cache cell `i`. Text
@@ -2315,7 +2333,16 @@ impl LlamaStage {
 
             match &input {
                 LlamaInput::Tokens(t) => {
-                    let ids: Vec<i32> = t.iter().map(|&x| x as i32).collect();
+                    // A picture's places read word 0 (Gemma's padding): its embedding is replaced by
+                    // the picture's, and Gemma 4's per-layer table gives padding's row there.
+                    let mut ids: Vec<i32> = t.iter().map(|&x| x as i32).collect();
+                    if let Some((keep, _)) = &pictures {
+                        for (id, k) in ids.iter_mut().zip(keep) {
+                            if *k == 0.0 {
+                                *id = 0;
+                            }
+                        }
+                    }
                     sys::ggml_backend_tensor_set(in_x, ids.as_ptr().cast(), 0, ids.len() * 4);
                     if let (Some((raw_t, ids_t)), Some(raw)) = (ngram_in, &ngram_raw) {
                         sys::ggml_backend_tensor_set(raw_t, raw.as_ptr().cast(), 0, raw.len());
@@ -2354,21 +2381,25 @@ impl LlamaStage {
                 }
                 // A picture's words see the whole picture, also past a sliding window (as Hugging
                 // Face's Gemma 3). Chunks never split a picture, so all of it is in this batch.
-                let see_pictures = |mask: &mut [f32]| {
-                    if !hp.pictures_both_ways() {
-                        return;
-                    }
+                // `window`: only cells less than this far behind (Gemma 4's sliding layers).
+                let see_pictures = |mask: &mut [f32], window: Option<u32>| {
                     for sp in &spans {
                         for i in 0..n as usize {
-                            if sp.contains(&(pos + i as u32)) {
+                            let p = pos + i as u32;
+                            if sp.contains(&p) {
                                 for j in sp.start..sp.end.min(n_kv as u32) {
-                                    mask[i * n_kv as usize + j as usize] = 0.0;
+                                    if window.is_none_or(|w| j + w > p) {
+                                        mask[i * n_kv as usize + j as usize] = 0.0;
+                                    }
                                 }
                             }
                         }
                     }
                 };
-                see_pictures(&mut mask);
+                let pa = hp.picture_attention();
+                if pa == PictureAttention::BothWays {
+                    see_pictures(&mut mask, None);
+                }
                 // Each mask is a graph input only when a layer that uses it runs (a stage of only
                 // sliding-window layers has no full mask).
                 if any_full {
@@ -2387,7 +2418,11 @@ impl LlamaStage {
                             }
                         }
                     }
-                    see_pictures(&mut mask);
+                    match pa {
+                        PictureAttention::BothWays => see_pictures(&mut mask, None),
+                        PictureAttention::BothWaysSliding => see_pictures(&mut mask, Some(wnd as u32)),
+                        PictureAttention::Causal => {}
+                    }
                     sys::ggml_backend_tensor_set(in_mask_swa, mask.as_ptr().cast(), 0, mask.len() * 4);
                 }
             }

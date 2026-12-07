@@ -233,7 +233,7 @@ pub fn pick_files(tree: &Value) -> Vec<CatalogFile> {
 }
 
 /// A repository's image encoder ("mmproj" file, single file): f16 if there is one (the kind
-/// Clamor is checked with), else the shortest name.
+/// Clamor is checked with), else bf16 (also checked), else the shortest name.
 pub fn pick_encoder(tree: &Value) -> Option<CatalogFile> {
     let mm: Vec<(&str, u64, &str)> = tree
         .as_array()?
@@ -242,9 +242,14 @@ pub fn pick_encoder(tree: &Value) -> Option<CatalogFile> {
         .filter_map(|f| Some((f["path"].as_str()?, f["lfs"]["size"].as_u64()?, f["lfs"]["oid"].as_str()?)))
         .filter(|(p, _, _)| !p.contains('/') && p.to_ascii_lowercase().starts_with("mmproj") && p.to_ascii_lowercase().ends_with(".gguf"))
         .collect();
-    let f16: Vec<_> = mm.iter().filter(|(p, _, _)| p.to_ascii_lowercase().contains("f16") && !p.to_ascii_lowercase().contains("bf16")).collect();
-    let pick = if f16.is_empty() { mm.iter().collect::<Vec<_>>() } else { f16 };
-    pick.into_iter().min_by_key(|(p, _, _)| p.len()).map(|(p, size, sha)| CatalogFile { quant: "f16".into(), file: p.to_string(), size: *size, sha256: sha.to_string() })
+    let low = |p: &str| p.to_ascii_lowercase();
+    let f16: Vec<_> = mm.iter().filter(|(p, _, _)| low(p).contains("f16") && !low(p).contains("bf16")).collect();
+    let bf16: Vec<_> = mm.iter().filter(|(p, _, _)| low(p).contains("bf16")).collect();
+    let pick = if !f16.is_empty() { f16 } else if !bf16.is_empty() { bf16 } else { mm.iter().collect() };
+    pick.into_iter().min_by_key(|(p, _, _)| p.len()).map(|(p, size, sha)| {
+        let quant = ["bf16", "f16", "f32", "q8_0"].into_iter().find(|q| low(p).contains(q)).unwrap_or("f16");
+        CatalogFile { quant: quant.into(), file: p.to_string(), size: *size, sha256: sha.to_string() }
+    })
 }
 
 /// Why a repository offers no file Clamor can take, in plain words.
@@ -271,6 +276,15 @@ fn inspect(repo: &str) -> Result<CatalogModel> {
     let url = format!("{HF}/{repo}/resolve/main/{}", smallest.file);
     let mut resp = agent().get(&url).call().with_context(|| format!("reading {url}"))?;
     let h = read_header(resp.body_mut().with_config().limit(256 << 20).reader()).with_context(|| format!("reading the header of {}", smallest.file))?;
+    // Only an encoder Clamor can run for this family (Gemma 4 12B's is of another kind).
+    let arch = h.str("general.architecture").unwrap_or_default();
+    let encoder = encoder.filter(|e| {
+        let url = format!("{HF}/{repo}/resolve/main/{}", e.file);
+        let Ok(mut resp) = agent().get(&url).call() else { return false };
+        let Ok(eh) = read_header(resp.body_mut().with_config().limit(64 << 20).reader()) else { return false };
+        let kind = eh.str("clip.vision.projector_type").or_else(|| eh.str("clip.projector_type")).unwrap_or_default();
+        crate::pictures::encoder_serves(&kind, &arch)
+    });
     Ok(model_from(repo, &h, files, encoder))
 }
 
@@ -481,6 +495,10 @@ mod tests {
         both.push(f("mmproj-Qwen3.5-4B-BF16.gguf", 2));
         both.push(f("mmproj-Qwen3.5-4B-F16.gguf", 2));
         assert_eq!(pick_encoder(&Value::Array(both)).unwrap().file, "mmproj-Qwen3.5-4B-F16.gguf");
+        // No f16: bf16 before Q8_0, labelled as what it is (ggml-org's Qwen3.6-35B-A3B).
+        let other = vec![f("mmproj-Qwen3.6-35B-A3B-Q8_0.gguf", 1), f("mmproj-Qwen3.6-35B-A3B-BF16.gguf", 2)];
+        let e = pick_encoder(&Value::Array(other)).unwrap();
+        assert_eq!((e.file.as_str(), e.quant.as_str()), ("mmproj-Qwen3.6-35B-A3B-BF16.gguf", "bf16"));
         assert!(pick_encoder(&Value::Array(vec![f("Qwen3.5-4B-Q4_K_M.gguf", 3)])).is_none());
     }
 

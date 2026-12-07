@@ -107,7 +107,7 @@ Tried by hand: Linux on an Apple M1 (Fedora Asahi, including GPU inference with 
 Ultra. The macOS and Windows apps are built by CI but not yet tried on real machines. CUDA builds are
 compile-checked only.
 
-**Coming next:** pictures for Gemma 4 and Qwen3.5/3.6 (Gemma 3 and Qwen3-VL already see), scanned PDFs, using your
+**Coming next:** scanned PDFs, using your
 swarm away from home, and Clamor improving itself ("Molt").
 
 ## Try it

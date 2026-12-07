@@ -62,7 +62,7 @@ pub async fn serve(bind: String, tls_bind: String, shared: Shared) -> anyhow::Re
         .route("/api/generate", post(generate))
         .route("/api/chat", post(chat))
         .route("/v1/models", get(crate::openai::models))
-        .route("/v1/chat/completions", post(crate::openai::chat_completions))
+        .route("/v1/chat/completions", post(crate::openai::chat_completions).layer(axum::extract::DefaultBodyLimit::max(crate::openai::MAX_REQUEST)))
         .route("/v1/completions", post(crate::openai::completions))
         .route("/v1/embeddings", post(crate::openai::embeddings))
         .route("/api/me/keys", get(list_keys).post(new_key))

@@ -24,7 +24,8 @@ pub struct Target {
 
 pub type Shared = Arc<RwLock<Option<Target>>>;
 
-const MAX_BODY: usize = 8 << 20;
+/// As the coordinator's largest (API requests with pictures).
+const MAX_BODY: usize = crate::openai::MAX_REQUEST;
 
 /// Listen on `bind` (normally 127.0.0.1:7421). Returns false if the port is taken (e.g. the
 /// coordinator runs on this machine too, and its own dashboard is there).

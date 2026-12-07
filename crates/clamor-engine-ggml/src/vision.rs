@@ -9,7 +9,12 @@
 //! `max_words` image words), 16x16 patches with 2-D RoPE and learned positions (interpolated to
 //! the picture's grid), each 2x2 square of patches merged into one image word. Three of its
 //! layers ("deepstack") also give rows, which the language model adds to its first layers'
-//! outputs: each image word's row is its embedding, then those (`row_width`).
+//! outputs: each image word's row is its embedding, then those (`row_width`). Qwen3.5/3.6 use the
+//! same encoder without deepstack layers.
+//!
+//! Gemma 4: pictures keep their shape (at most `max_words` image words, each side a multiple
+//! of 48 pixels), 16x16 patches with learned row and column positions and 2-D RoPE, RMS-normed
+//! blocks with clamped linear layers, each 3x3 square of patches averaged into one image word.
 
 use crate::{gguf::GgufFile, sys, Error, Result};
 use std::collections::HashMap;
@@ -56,6 +61,7 @@ impl Rgb {
 pub enum Projector {
     Gemma3,
     Qwen3VL,
+    Gemma4,
 }
 
 /// The encoder's sizes, from the file.
@@ -84,6 +90,8 @@ pub struct VisionHparams {
 
 /// Qwen3-VL pictures: at most this many image words (about 1024 x 1024 pixels).
 pub const QWEN_MAX_WORDS: u32 = 1024;
+/// Gemma 4 pictures: at most this many image words (its processor's default, "max_soft_tokens").
+pub const GEMMA4_MAX_WORDS: u32 = 280;
 
 impl VisionHparams {
     pub fn from_gguf(g: &GgufFile) -> Result<Self> {
@@ -91,10 +99,12 @@ impl VisionHparams {
         if arch != "clip" {
             return Err(Error::Gguf(format!("not an image encoder (architecture {arch:?})")));
         }
-        let proj = g.get_str("clip.projector_type").unwrap_or_default();
+        // Files with sound and pictures (Gemma 4) name each side's type.
+        let proj = g.get_str("clip.vision.projector_type").or_else(|| g.get_str("clip.projector_type")).unwrap_or_default();
         let projector = match proj.as_str() {
             "gemma3" => Projector::Gemma3,
             "qwen3vl_merger" => Projector::Qwen3VL,
+            "gemma4v" => Projector::Gemma4,
             other => return Err(Error::Gguf(format!("image encoder type {other:?} is not supported yet"))),
         };
         let u = |k: &str| g.get_u32(&format!("clip.vision.{k}")).ok_or_else(|| Error::Gguf(format!("image encoder without clip.vision.{k}")));
@@ -116,13 +126,18 @@ impl VisionHparams {
             // Gemma 3: 256 image words (64x64 patches pooled 4x4), unless the file says how much
             // to pool.
             n_tokens: match (projector, g.get_u32("clip.vision.projector.scale_factor")) {
-                (Projector::Qwen3VL, _) => 0,
+                (Projector::Qwen3VL | Projector::Gemma4, _) => 0,
                 (_, Some(k)) if k > 0 => (u("image_size")? / u("patch_size")? / k).pow(2),
                 _ => 256,
             },
-            merge: if projector == Projector::Qwen3VL { g.get_u32("clip.vision.spatial_merge_size").unwrap_or(2) } else { 1 },
+            merge: match projector {
+                Projector::Qwen3VL => g.get_u32("clip.vision.spatial_merge_size").unwrap_or(2),
+                // Gemma 4 averages 3x3 squares of patches.
+                Projector::Gemma4 => g.get_u32("clip.vision.projector.scale_factor").filter(|k| *k > 0).unwrap_or(3),
+                Projector::Gemma3 => 1,
+            },
             deepstack: g.get_arr_bool("clip.vision.is_deepstack_layers").map(|v| v.iter().enumerate().filter(|(_, d)| **d).map(|(i, _)| i as u32).collect()).unwrap_or_default(),
-            max_words: QWEN_MAX_WORDS,
+            max_words: if projector == Projector::Gemma4 { GEMMA4_MAX_WORDS } else { QWEN_MAX_WORDS },
         })
     }
 
@@ -156,6 +171,27 @@ impl VisionHparams {
                 }
                 (wb.max(f) as u32, hb.max(f) as u32)
             }
+            // As Hugging Face's get_aspect_ratio_preserving_size: the largest size with at most
+            // max_words x merge^2 patches, each side a multiple of patch x merge.
+            Projector::Gemma4 => {
+                let (p, m) = (self.patch_size as f64, self.merge as f64);
+                let side = p * m;
+                let target = self.max_words as f64 * m * m * p * p;
+                let (wd, hd) = (w.max(1) as f64, h.max(1) as f64);
+                let k = (target / (wd * hd)).sqrt();
+                let (mut tw, mut th) = ((k * wd / side).floor() * side, (k * hd / side).floor() * side);
+                let longest = (self.max_words as f64).floor() * side;
+                if th == 0.0 && tw == 0.0 {
+                    (tw, th) = (side, side);
+                } else if th == 0.0 {
+                    th = side;
+                    tw = ((wd / hd).floor() * side).min(longest).max(side);
+                } else if tw == 0.0 {
+                    tw = side;
+                    th = ((hd / wd).floor() * side).min(longest).max(side);
+                }
+                (tw as u32, th as u32)
+            }
         }
     }
 
@@ -166,7 +202,7 @@ impl VisionHparams {
                 let side = (self.n_tokens as f64).sqrt() as u32;
                 (side, side)
             }
-            Projector::Qwen3VL => {
+            Projector::Qwen3VL | Projector::Gemma4 => {
                 let (iw, ih) = self.input_size(w, h);
                 let k = self.patch_size * self.merge;
                 (iw / k, ih / k)
@@ -184,6 +220,20 @@ impl VisionHparams {
     fn side(&self) -> u32 {
         self.image_size / self.patch_size
     }
+}
+
+/// A Gemma 4 block: RMS norms (weights only), q/k normed per head, norms after attention and
+/// the feed-forward block, a gated GELU; every linear layer clamps its input and output
+/// (`clamp`: input min, max, output min, max, for q, k, v, o, gate, up, down).
+struct G4Block {
+    ln1: T,
+    ln2: T,
+    q_norm: T,
+    k_norm: T,
+    post_attn: T,
+    post_ffn: T,
+    lin: [T; 7],
+    clamp: [[f32; 4]; 7],
 }
 
 struct Block {
@@ -219,6 +269,11 @@ pub struct VisionEncoder {
     /// Qwen3-VL: the merger's two layers (after merging 2x2 patches).
     merger: [[T; 2]; 2],
     blocks: Vec<Block>,
+    /// Gemma 4's blocks; its x and y position tables; standardization after pooling (bias,
+    /// scale), when the file has it.
+    g4: Vec<G4Block>,
+    pos_xy: [T; 2],
+    std: Option<[T; 2]>,
 }
 
 // The ggml handles are only used from one thread at a time (callers hold it behind a lock).
@@ -245,7 +300,7 @@ impl VisionEncoder {
     pub fn load(path: &str, device: usize, n_threads: usize) -> Result<Self> {
         let g = GgufFile::open_with_meta(path)?;
         let hp = VisionHparams::from_gguf(&g)?;
-        let names: Vec<String> = g.tensors().into_iter().map(|t| t.name).filter(|n| n.starts_with("v.") || n.starts_with("mm.")).collect();
+        let names: Vec<String> = g.tensors().into_iter().map(|t| t.name).filter(|n| (n.starts_with("v.") || n.starts_with("mm.")) && !n.starts_with("mm.a.")).collect();
         unsafe {
             let dev = if device == crate::CPU_DEVICE { sys::ggml_backend_reg_dev_get(sys::ggml_backend_cpu_reg(), 0) } else { sys::ggml_backend_dev_get(device) };
             if dev.is_null() {
@@ -259,7 +314,8 @@ impl VisionEncoder {
                 let n = if n_threads == 0 { crate::cpu::default_threads() } else { n_threads };
                 sys::ggml_backend_cpu_set_n_threads(backend, n as i32);
             }
-            let w_ctx = sys::ggml_init(sys::ggml_init_params { mem_size: sys::ggml_tensor_overhead() * (names.len() + 1), mem_buffer: null_mut(), no_alloc: true });
+            // (+ room for views: Gemma 4's two position tables.)
+            let w_ctx = sys::ggml_init(sys::ggml_init_params { mem_size: sys::ggml_tensor_overhead() * (names.len() + 4), mem_buffer: null_mut(), no_alloc: true });
             let mut by_name: HashMap<String, T> = HashMap::new();
             let mut sources = Vec::new();
             for n in &names {
@@ -272,7 +328,7 @@ impl VisionEncoder {
             let w_buf = sys::ggml_backend_alloc_ctx_tensors(w_ctx, backend);
             let galloc = sys::ggml_gallocr_new(sys::ggml_backend_get_default_buffer_type(backend));
             // From here on the encoder owns everything (Drop frees it on an early return).
-            let mut enc = VisionEncoder { hp: hp.clone(), backend, w_ctx, w_buf, galloc, patch: [null_mut(); 2], patch1: null_mut(), pos: null_mut(), post_ln: [null_mut(); 2], soft_norm: null_mut(), proj: null_mut(), merger: [[null_mut(); 2]; 2], blocks: Vec::new() };
+            let mut enc = VisionEncoder { hp: hp.clone(), backend, w_ctx, w_buf, galloc, patch: [null_mut(); 2], patch1: null_mut(), pos: null_mut(), post_ln: [null_mut(); 2], soft_norm: null_mut(), proj: null_mut(), merger: [[null_mut(); 2]; 2], blocks: Vec::new(), g4: Vec::new(), pos_xy: [null_mut(); 2], std: None };
             if w_buf.is_null() {
                 return Err(Error::Ggml("cannot allocate the image encoder on the device".into()));
             }
@@ -286,6 +342,39 @@ impl VisionEncoder {
             }
             let get = |n: &str| by_name.get(n).copied().ok_or_else(|| Error::Gguf(format!("image encoder without {n}")));
             let wb = |n: &str| -> Result<[T; 2]> { Ok([get(&format!("{n}.weight"))?, get(&format!("{n}.bias"))?]) };
+            if hp.projector == Projector::Gemma4 {
+                // A one-value tensor's value, read from the file (the clamps' limits).
+                let mut scalar = |n: &str, d: f32| -> Result<f32> {
+                    let Some(off) = g.tensor_file_offset(n) else { return Ok(d) };
+                    let mut b = [0u8; 4];
+                    f.seek(SeekFrom::Start(off)).and_then(|_| f.read_exact(&mut b)).map_err(|e| Error::Gguf(format!("reading {n}: {e}")))?;
+                    Ok(f32::from_le_bytes(b))
+                };
+                enc.patch = [get("v.patch_embd.weight")?, null_mut()];
+                let pos = get("v.position_embd.weight")?;
+                let (rows, nb1, nb2) = ((*pos).ne[1], (*pos).nb[1], (*pos).nb[2]);
+                // [width, positions, 2]: the column table, then the row table.
+                enc.pos_xy = [sys::ggml_view_2d(w_ctx, pos, (*pos).ne[0], rows, nb1, 0), sys::ggml_view_2d(w_ctx, pos, (*pos).ne[0], rows, nb1, nb2)];
+                enc.proj = get("mm.input_projection.weight")?;
+                enc.std = match (get("v.std_bias"), get("v.std_scale")) {
+                    (Ok(b), Ok(s)) => Some([b, s]),
+                    _ => None,
+                };
+                for l in 0..hp.n_layer {
+                    let p = |s: &str| format!("v.blk.{l}.{s}");
+                    let names = ["attn_q", "attn_k", "attn_v", "attn_out", "ffn_gate", "ffn_up", "ffn_down"];
+                    let mut lin = [null_mut(); 7];
+                    let mut clamp = [[0f32; 4]; 7];
+                    for (i, n) in names.iter().enumerate() {
+                        lin[i] = get(&p(&format!("{n}.weight")))?;
+                        let lim = |k: &str, d: f32, sc: &mut dyn FnMut(&str, f32) -> Result<f32>| sc(&p(&format!("{n}.{k}")), d);
+                        clamp[i] = [lim("input_min", f32::MIN, &mut scalar)?, lim("input_max", f32::MAX, &mut scalar)?, lim("output_min", f32::MIN, &mut scalar)?, lim("output_max", f32::MAX, &mut scalar)?];
+                    }
+                    let w = |n: &str| get(&p(&format!("{n}.weight")));
+                    enc.g4.push(G4Block { ln1: w("ln1")?, ln2: w("ln2")?, q_norm: w("attn_q_norm")?, k_norm: w("attn_k_norm")?, post_attn: w("attn_post_norm")?, post_ffn: w("ffn_post_norm")?, lin, clamp });
+                }
+                return Ok(enc);
+            }
             enc.patch = wb("v.patch_embd")?;
             enc.pos = get("v.position_embd.weight")?;
             enc.post_ln = wb("v.post_ln")?;
@@ -328,7 +417,7 @@ impl VisionEncoder {
     pub fn pixels_sized(&self, img: &Rgb) -> (Vec<f32>, u32, u32) {
         let (w, h) = self.hp.input_size(img.width, img.height);
         // Qwen3-VL's processor resizes bicubic; Gemma 3's bilinear.
-        let filter = if self.hp.projector == Projector::Qwen3VL { image::imageops::FilterType::CatmullRom } else { image::imageops::FilterType::Triangle };
+        let filter = if self.hp.projector == Projector::Gemma3 { image::imageops::FilterType::Triangle } else { image::imageops::FilterType::CatmullRom };
         let r = img.resized_with(w, h, filter);
         let n = (w * h) as usize;
         let mut out = vec![0f32; 3 * n];
@@ -366,6 +455,7 @@ impl VisionEncoder {
             Projector::Gemma3 if (w, h) == (self.hp.image_size, self.hp.image_size) => self.encode_gemma3(px),
             Projector::Gemma3 => Err(Error::Ggml(format!("Gemma 3's encoder takes {0} x {0} pixels", self.hp.image_size))),
             Projector::Qwen3VL => self.encode_qwen3vl(px, w, h),
+            Projector::Gemma4 => self.encode_gemma4(px, w, h),
         }
     }
 
@@ -626,5 +716,119 @@ impl VisionEncoder {
         let mut v = vec![0f32; sys::ggml_nbytes(out) / 4];
         sys::ggml_backend_tensor_get(out, v.as_mut_ptr().cast(), 0, v.len() * 4);
         Ok(v)
+    }
+
+    fn encode_gemma4(&mut self, px: &[f32], w: u32, h: u32) -> Result<Vec<f32>> {
+        let hp = self.hp.clone();
+        let (ps, k) = (hp.patch_size as i64, hp.merge as i64);
+        if w as i64 % (ps * k) != 0 || h as i64 % (ps * k) != 0 {
+            return Err(Error::Ggml(format!("Gemma 4's encoder takes sides that are multiples of {} pixels", ps * k)));
+        }
+        let (e, nh) = (hp.n_embd as i64, hp.n_head as i64);
+        let dh = e / nh;
+        let (pw, ph) = (w as i64 / ps, h as i64 / ps);
+        let np = pw * ph;
+        let graph_size = 128 * hp.n_layer as usize + 128;
+        unsafe {
+            let ctx = sys::ggml_init(sys::ggml_init_params {
+                mem_size: sys::ggml_tensor_overhead() * graph_size + sys::ggml_graph_overhead_custom(graph_size, false),
+                mem_buffer: null_mut(),
+                no_alloc: true,
+            });
+            struct Ctx(*mut sys::ggml_context);
+            impl Drop for Ctx {
+                fn drop(&mut self) {
+                    unsafe { sys::ggml_free(self.0) }
+                }
+            }
+            let _guard = Ctx(ctx);
+            let gf = sys::ggml_new_graph_custom(ctx, graph_size, false);
+            let rms = |x: T, w: T| sys::ggml_mul(ctx, sys::ggml_rms_norm(ctx, x, hp.eps), w);
+            // Sums in f32 (see encode_gemma3).
+            let mm = |w: T, x: T| {
+                let r = sys::ggml_mul_mat(ctx, w, x);
+                sys::ggml_prec_set_acc(r, sys::ggml_prec::GGML_PREC_F32);
+                r
+            };
+            // A clamped linear layer (only where the file gives limits).
+            let lin = |b: &G4Block, i: usize, x: T| {
+                let [a, z, c, d] = b.clamp[i];
+                let x = if a > f32::MIN || z < f32::MAX { sys::ggml_clamp(ctx, x, a, z) } else { x };
+                let y = mm(b.lin[i], x);
+                if c > f32::MIN || d < f32::MAX { sys::ggml_clamp(ctx, y, c, d) } else { y }
+            };
+            let raw = sys::ggml_new_tensor_4d(ctx, sys::ggml_type::GGML_TYPE_F32, w as i64, h as i64, 3, 1);
+            sys::ggml_set_input(raw);
+            let pos_x = sys::ggml_new_tensor_1d(ctx, sys::ggml_type::GGML_TYPE_I32, np);
+            sys::ggml_set_input(pos_x);
+            let pos_y = sys::ggml_new_tensor_1d(ctx, sys::ggml_type::GGML_TYPE_I32, np);
+            sys::ggml_set_input(pos_y);
+            // Pixels from 0..1 to -1..1, then the patches (no bias) and both position tables.
+            let raw2 = sys::ggml_scale_bias(ctx, raw, 2.0, -1.0);
+            let cols = sys::ggml_im2col(ctx, self.patch[0], raw2, ps as i32, ps as i32, 0, 0, 1, 1, true, sys::ggml_type::GGML_TYPE_F32);
+            let kw = (*self.patch[0]).ne[0] * (*self.patch[0]).ne[1] * (*self.patch[0]).ne[2];
+            let mut x = mm(sys::ggml_reshape_2d(ctx, self.patch[0], kw, e), sys::ggml_reshape_2d(ctx, cols, kw, np));
+            x = sys::ggml_add(ctx, x, sys::ggml_get_rows(ctx, self.pos_xy[0], pos_x));
+            x = sys::ggml_add(ctx, x, sys::ggml_get_rows(ctx, self.pos_xy[1], pos_y));
+            // 2-D RoPE (base 100): the first half of each head turns with the column, the second
+            // with the row, each half's pairs NEOX-style.
+            let rope = |t: T| {
+                let t = sys::ggml_rope_ext(ctx, t, pos_x, null_mut(), (dh / 2) as i32, sys::GGML_ROPE_TYPE_NEOX as i32, 0, 100.0, 1.0, 0.0, 1.0, 0.0, 0.0);
+                let t = sys::ggml_rope_ext(ctx, t, pos_y, null_mut(), (dh / 2) as i32, sys::GGML_ROPE_TYPE_NEOX as i32, 0, 100.0, 1.0, 0.0, 1.0, 0.0, 0.0);
+                sys::ggml_rope_set_offset(t, (dh / 2) as i32)
+            };
+            for b in &self.g4 {
+                let hd = rms(x, b.ln1);
+                let q = rope(rms(sys::ggml_reshape_3d(ctx, lin(b, 0, hd), dh, nh, np), b.q_norm));
+                let kk = rope(rms(sys::ggml_reshape_3d(ctx, lin(b, 1, hd), dh, nh, np), b.k_norm));
+                let v = sys::ggml_rms_norm(ctx, sys::ggml_reshape_3d(ctx, lin(b, 2, hd), dh, nh, np), hp.eps);
+                let q = sys::ggml_permute(ctx, q, 0, 2, 1, 3);
+                let kk = sys::ggml_cast(ctx, sys::ggml_permute(ctx, kk, 0, 2, 1, 3), sys::ggml_type::GGML_TYPE_F16);
+                let v = sys::ggml_cast(ctx, sys::ggml_permute(ctx, v, 0, 2, 1, 3), sys::ggml_type::GGML_TYPE_F16);
+                // q and k are normed: no 1/sqrt(head size).
+                let a = sys::ggml_flash_attn_ext(ctx, q, kk, v, null_mut(), 1.0, 0.0, 0.0);
+                sys::ggml_prec_set_acc(a, sys::ggml_prec::GGML_PREC_F32);
+                let a = sys::ggml_reshape_2d(ctx, a, e, np);
+                x = sys::ggml_add(ctx, x, rms(lin(b, 3, a), b.post_attn));
+                let hd = rms(x, b.ln2);
+                let f = lin(b, 6, sys::ggml_geglu_split(ctx, lin(b, 4, hd), lin(b, 5, hd)));
+                x = sys::ggml_add(ctx, x, rms(f, b.post_ffn));
+            }
+            // Average k x k squares of patches: [e, np] -> [pw, ph, e] -> pool -> [e, n], then
+            // scale by sqrt(width) (and standardize, when the file says how).
+            let t = sys::ggml_cont(ctx, sys::ggml_transpose(ctx, x));
+            let t = sys::ggml_reshape_4d(ctx, t, pw, ph, e, 1);
+            let t = sys::ggml_pool_2d(ctx, t, sys::ggml_op_pool_GGML_OP_POOL_AVG, k as i32, k as i32, k as i32, k as i32, 0.0, 0.0);
+            let n_out = (*t).ne[0] * (*t).ne[1];
+            let mut y = sys::ggml_cont(ctx, sys::ggml_transpose(ctx, sys::ggml_reshape_2d(ctx, t, n_out, e)));
+            y = sys::ggml_scale(ctx, y, (e as f32).sqrt());
+            if let Some([sb, ss]) = self.std {
+                y = sys::ggml_mul(ctx, sys::ggml_sub(ctx, y, sb), ss);
+            }
+            let out = mm(self.proj, sys::ggml_rms_norm(ctx, y, hp.eps));
+            sys::ggml_set_output(out);
+            sys::ggml_build_forward_expand(gf, out);
+            let (xs, ys): (Vec<i32>, Vec<i32>) = (0..np).map(|i| ((i % pw) as i32, (i / pw) as i32)).unzip();
+            self.run(gf, out, &[(raw, px.as_ptr().cast(), px.len() * 4)], &[(pos_x, xs), (pos_y, ys)], hp.row_width())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Gemma 4's picture sizes as Hugging Face's get_aspect_ratio_preserving_size gives them
+    /// (patch 16, 3x3 pooling, 280 image words).
+    #[test]
+    fn gemma4_sizes_match_hugging_face() {
+        let hp = VisionHparams { projector: Projector::Gemma4, image_size: 224, patch_size: 16, n_embd: 768, n_head: 12, n_layer: 16, eps: 1e-6, mean: [0.0; 3], std: [1.0; 3], out_dim: 1536, n_tokens: 0, merge: 3, deepstack: Vec::new(), max_words: GEMMA4_MAX_WORDS };
+        let cases = [((1536, 1024), (960, 624)), ((1024, 1536), (624, 960)), ((4000, 3000), (912, 672)), ((40, 30), (912, 672)), ((2000, 10), (11328, 48)), ((10, 2000), (48, 11328)), ((896, 896), (768, 768))];
+        for ((w, h), want) in cases {
+            assert_eq!(hp.input_size(w, h), want, "{w} x {h}");
+            let (nx, ny) = hp.grid(w, h);
+            assert_eq!((nx, ny), (want.0 / 48, want.1 / 48));
+            assert!(nx * ny <= GEMMA4_MAX_WORDS);
+        }
     }
 }

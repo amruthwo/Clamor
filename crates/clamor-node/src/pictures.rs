@@ -17,6 +17,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub const MAX_SIDE: u32 = 1536;
 /// Largest picture accepted before shrinking (bytes).
 pub const MAX_BYTES: usize = 20 << 20;
+/// Memory an image encoder works in, besides its weights (planned with the model). Measured:
+/// 127 MB for Gemma 3's encoder at 896 px, on the CPU and on Vulkan (examples/vision_once.rs).
+pub const WORKING_BYTES: u64 = 256 << 20;
 
 /// A picture in a message.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -92,6 +95,11 @@ pub fn load(config_dir: &Path, id: &str) -> Option<(Vec<u8>, &'static str)> {
 /// them): kept out of the list of models.
 pub fn is_encoder_name(name: &str) -> bool {
     name.to_ascii_lowercase().starts_with("mmproj")
+}
+
+/// Whether Clamor can show pictures to a model family (with an image encoder file).
+pub fn family_sees(arch: &str) -> bool {
+    [Projector::Gemma3].into_iter().any(|p| fits(p, arch))
 }
 
 /// Which model families an encoder type serves.

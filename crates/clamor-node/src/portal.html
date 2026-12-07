@@ -492,7 +492,7 @@ pre.log { margin:0; padding:12px 14px; border-radius:12px; background:var(--surf
               <button type="button" class="chip st" data-f="runs" aria-pressed="true">Runs in Clamor</button>
               <button type="button" class="chip st" data-f="tools" aria-pressed="false">Tools</button>
               <button type="button" class="chip st" data-f="thinking" aria-pressed="false">Thinking</button>
-              <button type="button" class="chip st" data-f="vision" aria-pressed="false" title="Models that can read pictures (Clamor can't send them any yet)">Vision</button>
+              <button type="button" class="chip st" data-f="vision" aria-pressed="false" title="Models that can look at pictures">Vision</button>
               <button type="button" class="chip st" data-f="embedding" aria-pressed="false">Embedding</button>
               <button type="button" class="chip st" data-f="code" aria-pressed="false">Code</button>
               <button type="button" class="chip st" data-f="known" aria-pressed="true" hidden>Well-known uploaders</button>
@@ -1095,8 +1095,9 @@ function renderPlan() {
 const CAP = { tools: ['build', 'Tools'], thinking: ['psychology', 'Thinking'], vision: ['visibility', 'Vision'], embedding: ['data_array', 'Embedding'], code: ['terminal', 'Code'] };
 // An ability badge. Pictures and search vectors are the model's abilities, not Clamor's yet: shown
 // dimmed, saying so, so nobody downloads a model for something it can't do here.
+// Vision is shown plainly for models Clamor can show pictures to (`sees`).
 const LATER = { vision: 'The model can read pictures, but Clamor can\'t send it any yet' };
-const capBadge = c => CAP[c] ? `<span class="badge neutral"${LATER[c] ? ` style="opacity:.6" title="${LATER[c]}"` : ''}>${ic(CAP[c][0], 's16')}${CAP[c][1]}${LATER[c] ? ' (later)' : ''}</span>` : '';
+const capBadge = (c, m) => { const later = LATER[c] && !(c === 'vision' && m?.sees); return CAP[c] ? `<span class="badge neutral"${later ? ` style="opacity:.6" title="${LATER[c]}"` : ''}>${ic(CAP[c][0], 's16')}${CAP[c][1]}${later ? ' (later)' : ''}</span>` : ''; };
 let cat = null, catQuant = 'q8', catAt = 0, catSrc = 'rec', hubQ = '', hubTimer = 0;
 // Recommended: Clamor's built-in list. Hugging Face (admins): trending GGUF models, a search, or a
 // pasted link, asked by the coordinator; models Clamor runs are checked in the background
@@ -1179,7 +1180,7 @@ function renderCatalog() {
     const d = m.download, busy = d && ['downloading', 'verifying'].includes(d.state);
     return `<div role="button" tabindex="0" class="item st ${m.runs && fit(m).feasible ? '' : 'dim'}" onclick='modelSheet(${js(m.id)})' onkeydown='if(event.key==="Enter")modelSheet(${js(m.id)})'><div class="tile-icon ${m === best ? 'pri' : ''}">${ic('neurology')}</div>
       <div class="text"><span class="h">${esc(m.name)}</span><span class="s">${esc(modelLine(m))}</span>
-      ${caps(m).length || m === best ? `<span class="row" style="gap:4px;margin-top:4px">${m === best ? '<span class="badge pri">Best fit</span>' : ''}${caps(m).map(capBadge).join('')}</span>` : ''}
+      ${caps(m).length || m === best ? `<span class="row" style="gap:4px;margin-top:4px">${m === best ? '<span class="badge pri">Best fit</span>' : ''}${caps(m).map(c => capBadge(c, m)).join('')}</span>` : ''}
       ${busy ? `<div class="pbar"><i style="width:${(d.done / d.total * 100).toFixed(1)}%"></i></div>` : ''}${d && d.state === 'failed' ? `<span class="s err">Download failed: ${esc(d.error)}</span>` : ''}</div>
       <div class="trail">${modelAction(m)}</div></div>`;
   }).join('') || `<div class="empty">${catSrc === 'hub' && !cat.models.length ? 'Nothing found on Hugging Face.' : `No model matches all of these filters. ${on.includes('fits') ? 'Try without <b>Fits this swarm</b>, or add a device.' : 'Try fewer filters.'}`}${catSrc === 'hub' ? ' Search by name (for example <b>Qwen3 4B</b>), or paste a link to a model on Hugging Face.' : ''}</div>`;
@@ -1197,7 +1198,7 @@ window.modelSheet = id => {
   overlay(`<div class="row" style="padding:0 24px 12px;gap:16px;flex-wrap:nowrap"><div class="tile-icon big pri">${ic('neurology', 's32')}</div><div style="flex:1;min-width:0"><div class="title-l">${esc(m.name)}</div><div class="body-s muted">${esc(m.maker)} · ${m.params_b.toFixed(1)}B parameters · ${esc(m.license)}</div></div></div>
     <div class="body">
       <div class="body-l">${esc(m.about || (m.repo && m.downloads !== undefined ? `From ${m.author} on Hugging Face · ${count(m.downloads)} downloads.${m.well_known ? '' : ' Not one of the well-known uploaders: check it is what it says.'}` : ''))}</div>
-      ${m.caps.length ? `<div class="row" style="gap:6px">${m.caps.map(capBadge).join('')}</div>` : ''}
+      ${m.caps.length ? `<div class="row" style="gap:6px">${m.caps.map(c => capBadge(c, m)).join('')}</div>` : ''}
       <div class="banner ${m.runs && f.feasible ? '' : 'warn'}">${ic(m.runs && f.feasible ? 'check_circle' : 'info')}<div class="text">${esc(fitText)}</div></div>
       <div class="list">
         <div class="item">${ic('description', 'lead-icon')}<div class="text"><span class="h">${esc(m.file.file)}</span><span class="s">${(m.file.size / 1e9).toFixed(2)} GB · ${esc(m.file.quant)}${m.file.quant === 'Q8_0' ? ' (tested with Clamor)' : ' (smaller; should work, less tested)'}${m.context ? ` · up to ${Math.round(m.context / 1024)}k context` : ''}</span></div></div>
@@ -1701,7 +1702,7 @@ async function shrinkPicture(file) {
 async function addPicture(file) {
   if (isPrivate(chatId)) { snack('Pictures in private chats come later'); return; }
   const m = chatModel();
-  if (!m || m.auto ? !(o.models || []).some(x => x.sees) : !m.sees) { snack('The model in this chat can\'t see pictures. Start one that can (Models → Find a model → Vision).'); return; }
+  if ((!m || m.auto) ? !(o.models || []).some(x => x.sees) : !m.sees) { snack('The model in this chat can\'t see pictures. Start one that can (Models → Find a model → Vision).'); return; }
   if (pictures.length >= 8) { snack('Up to 8 pictures in a message'); return; }
   try {
     const blob = await shrinkPicture(file);

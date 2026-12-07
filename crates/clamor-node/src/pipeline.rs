@@ -570,6 +570,12 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
         0
     };
 
+    // Pictures: the model's image encoder on the coordinator (which runs the start of the model)
+    // takes its memory too, when there is room; without room the model runs, not seeing.
+    let encoder_file = if hp.embed.is_none() { crate::pictures::encoder_for(&shared.lock().unwrap().engine.models_dir, &req.model, &hp) } else { None };
+    let encoder_bytes = encoder_file.as_ref().and_then(|f| std::fs::metadata(f).ok()).map(|m| m.len() + crate::pictures::WORKING_BYTES).unwrap_or(0);
+    let mut with_encoder = encoder_file.is_some();
+
     // The planner's view of the devices (when it chooses the layout). If a stage it planned turns
     // out not to fit when sized exactly, that device is planned with less and the planner tries
     // again, rather than failing the start.
@@ -624,7 +630,10 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
             let sw = shared.lock().unwrap();
             let mut v = Vec::new();
             for (i, (node, a, b)) in layout.iter().enumerate() {
-                let m = stage_memory(sizes, &hp, *a..*b, i == 0, n_ctx)?;
+                let mut m = stage_memory(sizes, &hp, *a..*b, i == 0, n_ctx)?;
+                if i == 0 && with_encoder {
+                    m.working += encoder_bytes;
+                }
                 let e = sw.nodes.get(node).ok_or_else(|| anyhow!("unknown node {node}"))?;
                 // Replacing: the running models' stages here give their memory back. Adding:
                 // what other models still load here is not free.
@@ -646,6 +655,10 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
         };
         match fit_requests(&plans) {
             Ok(r) => break (layout, r, plans.iter().map(|(_, m, _)| Some(m.need(r))).collect()),
+            Err((0, why)) if with_encoder => {
+                println!("{}: no room for its image encoder on the coordinator ({why}): it will not see pictures", req.model);
+                with_encoder = false;
+            }
             Err((i, why)) => {
                 let Some(nodes) = planner_nodes.as_mut().filter(|_| replans < 4) else { bail!(why) };
                 let (node, m, budget) = &plans[i];
@@ -785,7 +798,7 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
         let has = |feature: &str| layout.iter().all(|(n, _, _)| *n == sw.coordinator || sw.nodes.get(n).is_some_and(|e| e.build.as_ref().is_some_and(|b| b.features.iter().any(|f| f == feature))));
         let request_settings = has("params");
         // Pictures: the coordinator runs the start of the model, so the encoder must be there.
-        let encoder = if request_settings && has("pictures") && hp.embed.is_none() { crate::pictures::encoder_for(&sw.engine.models_dir, &req.model, &hp) } else { None };
+        let encoder = encoder_file.filter(|_| with_encoder && request_settings && has("pictures"));
         sw.pipelines.push(Pipeline {
             model: req.model.clone(),
             epoch,

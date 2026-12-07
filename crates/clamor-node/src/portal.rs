@@ -321,6 +321,8 @@ impl CatalogView {
             "id": m.id, "name": m.name, "maker": m.maker, "license": m.license, "about": m.about, "repo": m.repo,
             "arch": m.arch, "params_b": m.params_b, "context": m.context, "caps": m.caps,
             "runs": why.is_none(), "why": why,
+            // Clamor can show it pictures (its image encoder comes with it, of a kind Clamor runs).
+            "sees": m.encoder.is_some() && crate::pictures::family_sees(&m.arch),
             "file": f, "quants": m.files.iter().map(|f| &f.quant).collect::<Vec<_>>(),
             "fit": { "feasible": p.feasible, "decode_tok_s": p.decode_tok_s, "prefill_tok_s": p.prefill_tok_s, "devices": p.stages.len(), "need_bytes": p.need_bytes, "notes": p.notes },
             "have": have,

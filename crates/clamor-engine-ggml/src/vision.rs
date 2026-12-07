@@ -238,6 +238,11 @@ impl VisionEncoder {
     }
 
     /// Encode pixels already prepared (`pixels`): for tests against a reference.
+    /// Bytes of working memory its last picture took (0 before the first).
+    pub fn working_bytes(&self) -> u64 {
+        unsafe { sys::ggml_gallocr_get_buffer_size(self.galloc, 0) as u64 }
+    }
+
     pub fn encode_pixels(&mut self, px: &[f32]) -> Result<Vec<f32>> {
         let hp = self.hp.clone();
         let s = hp.image_size as i64;

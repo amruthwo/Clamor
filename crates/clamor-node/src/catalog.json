@@ -1254,7 +1254,7 @@
    "name": "Gemma 3 4B",
    "maker": "Google",
    "license": "Gemma Terms of Use",
-   "about": "Small all-rounder (it can read pictures, but Clamor can't show it any yet).",
+   "about": "Small all-rounder that can look at pictures.",
    "repo": "bartowski/google_gemma-3-4b-it-GGUF",
    "arch": "gemma3",
    "tokenizer_pre": "default",
@@ -1279,14 +1279,20 @@
      "size": 2489758112,
      "sha256": "4996030242583a40aa151ff93f49ed787ac8c25e4120c3ae4588b2e2a7d1ae94"
     }
-   ]
+   ],
+   "encoder": {
+    "quant": "f16",
+    "file": "mmproj-google_gemma-3-4b-it-f16.gguf",
+    "size": 851251104,
+    "sha256": "8c0fb064b019a6972856aaae2c7e4792858af3ca4561be2dbf649123ba6c40cb"
+   }
   },
   {
    "id": "gemma-3-12b",
    "name": "Gemma 3 12B",
    "maker": "Google",
    "license": "Gemma Terms of Use",
-   "about": "Strong all-rounder (it can read pictures, but Clamor can't show it any yet).",
+   "about": "Strong all-rounder that can look at pictures.",
    "repo": "bartowski/google_gemma-3-12b-it-GGUF",
    "arch": "gemma3",
    "tokenizer_pre": "default",
@@ -1311,7 +1317,13 @@
      "size": 7300575264,
      "sha256": "fc57f67efa46d711c346e587cbef7d049e95f3df8db2eb2271153343ef0acc7b"
     }
-   ]
+   ],
+   "encoder": {
+    "quant": "f16",
+    "file": "mmproj-google_gemma-3-12b-it-f16.gguf",
+    "size": 854200224,
+    "sha256": "30c02d056410848227001830866e0a269fcc28aaf8ca971bded494003de9f5a5"
+   }
   },
   {
    "id": "embeddinggemma-300m",

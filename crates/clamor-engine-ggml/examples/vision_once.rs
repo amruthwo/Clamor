@@ -19,7 +19,7 @@ fn main() -> anyhow::Result<()> {
     let t = std::time::Instant::now();
     let rows = enc.encode_pixels(&px)?;
     let n = rows.len() / enc.hp.out_dim as usize;
-    println!("{}x{} picture -> {n} image words of {} in {} ms", img.width, img.height, enc.hp.out_dim, t.elapsed().as_millis());
+    println!("{}x{} picture -> {n} image words of {} in {} ms ({} MB working memory)", img.width, img.height, enc.hp.out_dim, t.elapsed().as_millis(), enc.working_bytes() >> 20);
     if let Some(prefix) = args.get(3) {
         let raw = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         std::fs::write(format!("{prefix}.pixels.f32"), raw(&px))?;

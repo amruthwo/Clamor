@@ -70,8 +70,8 @@ MODELS = [
     ("qwen3-0.6b", "Qwen3 0.6B", "Alibaba Qwen", "Apache-2.0", "Tiny; also speeds up bigger Qwen3 models as their draft (see Speculative decoding).", "Qwen/Qwen3-0.6B-GGUF", ["thinking"]),
     ("qwen3-8b", "Qwen3 8B", "Alibaba Qwen", "Apache-2.0", "Tools and switchable thinking.", "Qwen/Qwen3-8B-GGUF", ["thinking"]),
     ("qwen2.5-7b", "Qwen2.5 7B Instruct", "Alibaba Qwen", "Apache-2.0", "Strong for its size: writing, reasoning, many languages.", "bartowski/Qwen2.5-7B-Instruct-GGUF", []),
-    ("gemma-3-4b", "Gemma 3 4B", "Google", "Gemma Terms of Use", "Small all-rounder (it can read pictures, but Clamor can't show it any yet).", "bartowski/google_gemma-3-4b-it-GGUF", ["vision"]),
-    ("gemma-3-12b", "Gemma 3 12B", "Google", "Gemma Terms of Use", "Strong all-rounder (it can read pictures, but Clamor can't show it any yet).", "bartowski/google_gemma-3-12b-it-GGUF", ["vision"]),
+    ("gemma-3-4b", "Gemma 3 4B", "Google", "Gemma Terms of Use", "Small all-rounder that can look at pictures.", "bartowski/google_gemma-3-4b-it-GGUF", ["vision"]),
+    ("gemma-3-12b", "Gemma 3 12B", "Google", "Gemma Terms of Use", "Strong all-rounder that can look at pictures.", "bartowski/google_gemma-3-12b-it-GGUF", ["vision"]),
     # Embedding models: they turn text into vectors for search (/v1/embeddings, long documents in
     # chats); they cannot chat.
     ("embeddinggemma-300m", "EmbeddingGemma 300M", "Google", "Gemma Terms of Use", "Tiny and fast search vectors, 100+ languages; runs on a phone (not a chat model).", "ggml-org/embeddinggemma-300M-GGUF", ["embedding"]),
@@ -179,6 +179,17 @@ def main():
         if not files:
             problems.append(f"{repo}: no single-file {'/'.join(QUANTS)} GGUF")
             continue
+        # Models that see pictures: their image encoder ("mmproj"), downloaded with them. f16 (the
+        # one Clamor is checked with), else whatever single file there is.
+        encoder = None
+        if "vision" in extra:
+            mm = [f for f in tree if f["type"] == "file" and "/" not in f["path"] and f["path"].lower().startswith("mmproj") and f["path"].endswith(".gguf") and "lfs" in f]
+            pick = [f for f in mm if "f16" in f["path"].lower() and "bf16" not in f["path"].lower()] or mm
+            if not pick:
+                problems.append(f"{repo}: no mmproj file for a model marked vision")
+                continue
+            f = min(pick, key=lambda f: len(f["path"]))
+            encoder = {"quant": "f16", "file": f["path"], "size": f["lfs"]["size"], "sha256": f["lfs"]["oid"]}
         smallest = min(files, key=lambda f: f["size"])
         try:
             kv, params = gguf_header(f"{HF}/{repo}/resolve/main/{smallest['file']}")
@@ -205,6 +216,8 @@ def main():
             "kv_ratio": round(head_kv / n_head, 4) if n_head else 1.0,
             "context": a("context_length", 0), "caps": sorted(caps), "files": files,
         })
+        if encoder:
+            out[-1]["encoder"] = encoder
         print(f"{mid}: {arch}/{out[-1]['tokenizer_pre']} {out[-1]['params_b']}B, {out[-1]['n_layers']} layers, caps {sorted(caps)}, {[f['quant'] for f in files]}", file=sys.stderr)
     dest = Path(__file__).resolve().parent.parent / "crates/clamor-node/src/catalog.json"
     dest.write_text(json.dumps({"generated_by": "tools/build-catalog.py", "models": out}, indent=1) + "\n")

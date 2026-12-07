@@ -31,6 +31,8 @@ p.add_argument("--q8", action="store_true", help="store the 2-D weights as Q8_0 
 p.add_argument("--bytes-vocab", action="store_true",
                help="add a byte-level BPE tokenizer: the 256 byte tokens + ChatML specials, no merges (vocab 259)")
 p.add_argument("--embed", action="store_true", help="an embedding model: qwen3 -> last-token pooling (as Qwen3-Embedding), gemma3 -> gemma-embedding (EmbeddingGemma: both ways, mean pooling, dense_2/dense_3); no output.weight")
+p.add_argument("--image-tokens", action="store_true",
+               help="with --bytes-vocab: also Gemma 3's picture tokens <start_of_image>, <end_of_image>, <image_soft_token> (vocab 262)")
 p.add_argument("--template", help="a file holding a chat template to store as tokenizer.chat_template")
 a = p.parse_args()
 assert not a.embed or a.arch in ("qwen3", "gemma3"), "--embed is for qwen3 or gemma3"
@@ -42,7 +44,7 @@ def add_template(wr):
 
 E, H, HKV, FF, V, CTX = 64, 4, 2, 128, 128, a.ctx
 if a.bytes_vocab:
-    V = 259
+    V = 262 if a.image_tokens else 259
 HD = E // H
 if a.arch in ("qwen3", "qwen3moe", "gemma3", "hunyuan-dense"):
     HD = 24  # q is H * HD = 96 wide while the embedding is 64: the head size is stated, not derived
@@ -78,10 +80,12 @@ def add_bytes_vocab(wr):
             n += 1
             enc[b] = chr(255 + n)
     tokens = [enc[b] for b in range(256)] + ["<|endoftext|>", "<|im_start|>", "<|im_end|>"]
+    if a.image_tokens:
+        tokens += ["<start_of_image>", "<end_of_image>", "<image_soft_token>"]
     wr.add_tokenizer_model("gpt2")
     wr.add_tokenizer_pre("gpt2")
     wr.add_token_list(tokens)
-    wr.add_token_types([1] * 256 + [3, 3, 3])
+    wr.add_token_types([1] * 256 + [3] * (len(tokens) - 256))
     wr.add_token_merges([])
     wr.add_bos_token_id(256)
     wr.add_eos_token_id(258)

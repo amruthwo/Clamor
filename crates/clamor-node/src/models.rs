@@ -126,8 +126,14 @@ pub fn delete_local(models_dir: &Path, cache_dir: &Path, name: &str, model_id: &
         if path.exists() {
             let id = crate::share::model_id(&path)?;
             if id == model_id {
+                // Its image encoder goes too, unless another model here uses it.
+                let encoder = crate::pictures::encoder_of_file(models_dir, &path).filter(|e| !crate::pictures::encoder_in_use(models_dir, e, &path));
                 freed += std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                 std::fs::remove_file(&path).with_context(|| format!("deleting {}", path.display()))?;
+                if let Some(e) = encoder {
+                    freed += std::fs::metadata(&e).map(|m| m.len()).unwrap_or(0);
+                    std::fs::remove_file(&e).with_context(|| format!("deleting {}", e.display()))?;
+                }
             }
         }
     }

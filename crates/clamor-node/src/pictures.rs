@@ -134,6 +134,19 @@ pub fn encoder_for(models_dir: &Path, model: &str, hp: &LlamaHparams) -> Option<
     best.map(|(_, p)| p)
 }
 
+/// The encoder a model file in `models_dir` uses, read from the model's header.
+pub fn encoder_of_file(models_dir: &Path, model: &Path) -> Option<PathBuf> {
+    let g = GgufFile::open_with_meta(model.to_str()?).ok()?;
+    let hp = LlamaHparams::from_gguf(&g).ok()?;
+    encoder_for(models_dir, &model.file_name()?.to_string_lossy(), &hp)
+}
+
+/// Whether another model file in `models_dir` (not `except`) uses the encoder `encoder`.
+pub fn encoder_in_use(models_dir: &Path, encoder: &Path, except: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(models_dir) else { return true };
+    rd.flatten().map(|e| e.path()).filter(|p| p != except && p.extension().is_some_and(|x| x == "gguf") && !p.file_name().is_some_and(|n| is_encoder_name(&n.to_string_lossy()))).any(|p| encoder_of_file(models_dir, &p).as_deref() == Some(encoder))
+}
+
 /// The encoder's sizes (from its file), for how many image words a picture takes.
 pub fn encoder_hparams(path: &Path) -> Option<VisionHparams> {
     GgufFile::open_with_meta(path.to_str()?).and_then(|g| VisionHparams::from_gguf(&g)).ok()

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write a tiny random-weight image encoder ("mmproj" GGUF, f32) for engine tests.
 
-    gen_tiny_vision.py OUT.gguf --out-dim 64 [--proj gemma3] [--seed 0]
+    gen_tiny_vision.py OUT.gguf --out-dim 64 [--proj gemma3] [--seed 0] [--scale 1]
 
 gemma3: a SigLIP-style encoder as in Gemma 3's mmproj files (same tensor names, the ffn_up/ffn_down
 names swapped as some conversions wrote them), 112x112 pictures in 14x14 patches (8x8 patches),
@@ -18,6 +18,7 @@ p.add_argument("out")
 p.add_argument("--out-dim", type=int, default=64)
 p.add_argument("--proj", choices=["gemma3"], default="gemma3")
 p.add_argument("--seed", type=int, default=0)
+p.add_argument("--scale", type=float, default=1.0, help="multiply the image words (the projection) by this: bigger words sway a tiny model's reply")
 a = p.parse_args()
 rng = np.random.default_rng(a.seed)
 
@@ -55,7 +56,7 @@ t = {
     "v.post_ln.weight": 1 + w(E, s=0.1),
     "v.post_ln.bias": w(E, s=0.1),
     "mm.soft_emb_norm.weight": 1 + w(E, s=0.1),
-    "mm.input_projection.weight": w(E, a.out_dim, s=1 / np.sqrt(E)),
+    "mm.input_projection.weight": w(E, a.out_dim, s=a.scale / np.sqrt(E)),
 }
 for l in range(L):
     b = f"v.blk.{l}."

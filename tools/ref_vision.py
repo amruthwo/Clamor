@@ -86,7 +86,7 @@ def encode(meta, w, px):
         h = layer_norm(x, g("ln2.weight"), g("ln2.bias"), eps)
         x = x + gelu_tanh(h @ up_w.T + up_b) @ down_w.T + down_b
     x = layer_norm(x, w["v.post_ln.weight"], w["v.post_ln.bias"], eps)
-    k = int(round(side / 16))
+    k = int(scalar(meta, "clip.vision.projector.scale_factor", 0) or round(side / 16))
     n = side // k
     y = x.reshape(n, k, n, k, e).mean(axis=(1, 3)).reshape(n * n, e)
     y = y / np.sqrt((y ** 2).mean(-1, keepdims=True) + eps) * w["mm.soft_emb_norm.weight"]

@@ -92,7 +92,12 @@ impl VisionHparams {
             mean: three("image_mean", 0.5),
             std: three("image_std", 0.5),
             out_dim: u("projection_dim")?,
-            n_tokens: 256,
+            // Gemma 3: 256 image words (64x64 patches pooled 4x4), unless the file says how much
+            // to pool.
+            n_tokens: match g.get_u32("clip.vision.projector.scale_factor") {
+                Some(k) if k > 0 => (u("image_size")? / u("patch_size")? / k).pow(2),
+                _ => 256,
+            },
         })
     }
 

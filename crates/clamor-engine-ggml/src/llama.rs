@@ -2271,18 +2271,20 @@ impl LlamaStage {
                         mask[i * n_kv as usize + j] = f32::NEG_INFINITY;
                     }
                 }
-                // A picture's words see the whole picture (chunks never split one, so all of it
-                // is in this batch).
-                for sp in &spans {
-                    for i in 0..n as usize {
-                        let p = pos + i as u32;
-                        if sp.contains(&p) {
-                            for j in sp.start..sp.end.min(n_kv as u32) {
-                                mask[i * n_kv as usize + j as usize] = 0.0;
+                // A picture's words see the whole picture, also past a sliding window (as Hugging
+                // Face's Gemma 3). Chunks never split a picture, so all of it is in this batch.
+                let see_pictures = |mask: &mut [f32]| {
+                    for sp in &spans {
+                        for i in 0..n as usize {
+                            if sp.contains(&(pos + i as u32)) {
+                                for j in sp.start..sp.end.min(n_kv as u32) {
+                                    mask[i * n_kv as usize + j as usize] = 0.0;
+                                }
                             }
                         }
                     }
-                }
+                };
+                see_pictures(&mut mask);
                 // Each mask is a graph input only when a layer that uses it runs (a stage of only
                 // sliding-window layers has no full mask).
                 if any_full {
@@ -2301,6 +2303,7 @@ impl LlamaStage {
                             }
                         }
                     }
+                    see_pictures(&mut mask);
                     sys::ggml_backend_tensor_set(in_mask_swa, mask.as_ptr().cast(), 0, mask.len() * 4);
                 }
             }

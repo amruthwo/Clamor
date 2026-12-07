@@ -20,6 +20,8 @@ p.add_argument("model")
 p.add_argument("out")
 p.add_argument("--tokens", default="1,5,9,23,42,7")
 p.add_argument("--raw", help="also write raw little-endian f32 files to this directory")
+p.add_argument("--pictures", help="raw f32 file: a picture's image words (rows of n_embd), which replace the token embeddings at --picture-at")
+p.add_argument("--picture-at", type=int, default=0, help="the picture's first position; its words also see each other both ways")
 p.add_argument("--generate", type=int, default=0, help="also generate this many tokens greedily (written to generated.txt with --raw)")
 a = p.parse_args()
 toks = [int(t) for t in a.tokens.split(",")]
@@ -261,6 +263,12 @@ def forward(toks):
     """Full forward pass (no cache). Returns per-layer hidden states and logits for every token."""
     n = len(toks); pos = np.arange(n)
     x = T["token_embd.weight"][toks] * EMB_SCALE
+    span = None
+    if a.pictures:  # the picture's rows, unscaled (already in the model's embedding space)
+        rows = np.fromfile(a.pictures, dtype="<f4").reshape(-1, x.shape[1])
+        span = (a.picture_at, a.picture_at + len(rows))
+        x = x.copy()
+        x[span[0]:span[1]] = rows
     hidden = []
     mask = np.triu(np.full((n, n), -np.inf, dtype=np.float32), 1)
     if BIDIR:
@@ -313,6 +321,9 @@ def forward(toks):
             m = mask + np.where(np.abs(np.arange(n)[:, None] - np.arange(n)[None, :]) > SWA // 2, -np.inf, 0).astype(np.float32)
         elif sliding(l):  # sliding-window layers see only the last SWA positions
             m = mask + np.where(np.arange(n)[:, None] - np.arange(n)[None, :] >= SWA, -np.inf, 0).astype(np.float32)
+        if span:  # a picture's words see the whole picture (also past the window, as Hugging Face's Gemma 3)
+            m = m.copy()
+            m[span[0]:span[1], span[0]:span[1]] = 0
         sc = np.einsum("qhd,khd->hqk", q, k) * (ATT_SCALE if ATT_SCALE else 1 / np.sqrt(HD)) + m
         if f"blk.{l}.attn_sinks.weight" in T:
             # A sink logit per head joins the softmax, then is dropped.

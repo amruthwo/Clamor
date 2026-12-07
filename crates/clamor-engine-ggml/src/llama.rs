@@ -64,6 +64,25 @@ pub struct LlamaHparams {
     pub ssm: Option<SsmHparams>,
     /// Gemma 4: what differs from layer to layer (default: every layer alike).
     pub per_layer: PerLayer,
+    /// Embedding models (the file states a pooling type): the tail returns one vector per text.
+    pub embed: Option<EmbedHparams>,
+}
+
+/// How an embedding model turns a text into one vector.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EmbedHparams {
+    pub pooling: Pooling,
+    /// Attention sees the whole text, both ways (EmbeddingGemma); its sliding windows reach
+    /// half their width each side. Such a model only embeds: it cannot write.
+    pub bidirectional: bool,
+}
+
+/// `pooling_type` as llama.cpp writes it: 1 mean of all tokens, 2 the first token, 3 the last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pooling {
+    Mean,
+    First,
+    Last,
 }
 
 /// Gemma 4's layers are not all alike: sliding-window layers have smaller heads (and rotate fewer
@@ -230,7 +249,9 @@ impl SsmHparams {
 
 impl LlamaHparams {
     pub fn from_gguf(g: &GgufFile) -> Result<Self> {
-        let arch = g.get_str("general.architecture").unwrap_or_default();
+        let file_arch = g.get_str("general.architecture").unwrap_or_default();
+        // EmbeddingGemma: Gemma 3's layers, attending both ways, for embeddings.
+        let arch = if file_arch == "gemma-embedding" { "gemma3".to_string() } else { file_arch.clone() };
         // llama.cpp converts Llama's q/k weights to rotate adjacent pairs; Qwen2 keeps halves.
         let rope_neox = match arch.as_str() {
             // SmolLM3: Llama with no RoPE on every 4th layer.
@@ -240,7 +261,7 @@ impl LlamaHparams {
             "qwen2" | "qwen3" | "qwen35" | "qwen3moe" | "qwen35moe" | "phi3" | "gpt-oss" | "gemma3" | "gemma4" | "qwen3vl" | "qwen3vlmoe" | "hunyuan-dense" | "lfm2" | "lfm2moe" | "qwen4exp" => true,
             _ => return Err(Error::Gguf(format!("unsupported architecture {arch:?} (supported: {})", crate::ARCHITECTURES.join(", ")))),
         };
-        let key = |k: &str| format!("{arch}.{k}");
+        let key = |k: &str| format!("{file_arch}.{k}");
         let req = |k: &str| g.get_u32(&key(k)).ok_or_else(|| Error::Gguf(format!("missing {}", key(k))));
         let n_embd = req("embedding_length")?;
         let n_head = req("attention.head_count")?;
@@ -390,6 +411,13 @@ impl LlamaHparams {
             rope_neox,
             arch,
             per_layer,
+            embed: match g.get_u32(&key("pooling_type")) {
+                Some(p @ 1..=3) => Some(EmbedHparams {
+                    pooling: [Pooling::Mean, Pooling::First, Pooling::Last][p as usize - 1],
+                    bidirectional: file_arch == "gemma-embedding",
+                }),
+                _ => None,
+            },
         })
     }
     /// Layer `l`'s head size (Gemma 4: smaller on sliding layers).
@@ -587,6 +615,9 @@ pub enum Logits {
     /// Only the batch's last token: `n_vocab`. All that sampling needs, and it skips the
     /// lm_head matmul for the rest of a prompt.
     Last,
+    /// Embedding models: the text's vector (pooled, projected, length 1). The whole text must
+    /// come in one call, from position 0.
+    Embed,
 }
 
 #[derive(Debug, Clone)]
@@ -595,6 +626,8 @@ pub enum LlamaOutput {
     Hidden(Vec<f32>),
     /// Tail only: `n_tokens * n_vocab` f32, token-major.
     Logits(Vec<f32>),
+    /// Tail of an embedding model, `Logits::Embed`: the text's vector.
+    Embedding(Vec<f32>),
 }
 
 /// An input projection stored fused (one matrix, outputs one after the other) or as two.
@@ -752,6 +785,10 @@ pub struct LlamaStage {
     prefill_chunk: u32,
     backend: sys::ggml_backend_t,
     galloc: sys::ggml_gallocr_t,
+    /// The allocator's plan was made for a traced graph. ggml reuses a plan while the node
+    /// count matches, but a traced graph keeps every layer's output and orders its nodes
+    /// differently: switching kinds needs a new plan (reusing it gave wrong values or a crash).
+    galloc_traced: bool,
     /// CPU worker threads, created once with the stage (null for GPU backends).
     threadpool: *mut sys::ggml_threadpool,
     w_ctx: *mut sys::ggml_context,
@@ -760,6 +797,8 @@ pub struct LlamaStage {
     blocks: Vec<LayerW>,
     out_norm: Option<T>,
     output: Option<T>,
+    /// Embedding models: projections after pooling (EmbeddingGemma's dense_2, dense_3).
+    dense: Vec<T>,
     /// Llama 3 RoPE frequency divisors, if the model has them.
     rope_freqs: Option<T>,
     /// Qwen4 tail: the last stream mixer's down and up matrices (its norm is `out_norm`).
@@ -971,6 +1010,15 @@ pub fn stage_tensors_with(has: impl Fn(&str) -> bool, hp: &LlamaHparams, layers:
             names.push("output_hc_down.weight".into());
             names.push("output_hc_up.weight".into());
         }
+        if hp.embed.is_some() {
+            // Embedding models: no lm_head; EmbeddingGemma's two projections after pooling.
+            for d in ["dense_2.weight", "dense_3.weight"] {
+                if has(d) {
+                    names.push(d.into());
+                }
+            }
+            return Ok(names);
+        }
         // Some models tie lm_head to the embedding and omit output.weight.
         let lm_head = if has("output.weight") { "output.weight" } else { "token_embd.weight" };
         if !names.iter().any(|n| n == lm_head) {
@@ -1026,6 +1074,7 @@ impl LlamaStage {
                 prefill_chunk: if opts.prefill_chunk == 0 { DEFAULT_PREFILL_CHUNK } else { opts.prefill_chunk },
                 backend,
                 galloc: sys::ggml_gallocr_new(sys::ggml_backend_get_default_buffer_type(backend)),
+                galloc_traced: false,
                 threadpool,
                 w_ctx: sys::ggml_init(sys::ggml_init_params {
                     mem_size: sys::ggml_tensor_overhead() * (names.len() + 1),
@@ -1037,6 +1086,7 @@ impl LlamaStage {
                 blocks: Vec::new(),
                 out_norm: None,
                 output: None,
+                dense: Vec::new(),
                 rope_freqs: None,
                 out_hc: None,
                 ngram: None,
@@ -1238,8 +1288,12 @@ impl LlamaStage {
                 if hp.per_layer.hc > 0 {
                     stage.out_hc = Some([get("output_hc_down.weight".into()), get("output_hc_up.weight".into())]);
                 }
-                // Lazily: a tail-only stage has output.weight and never loads token_embd.
-                stage.output = Some(by_name.get("output.weight").copied().unwrap_or_else(|| get("token_embd.weight".into())));
+                if hp.embed.is_some() {
+                    stage.dense = ["dense_2.weight", "dense_3.weight"].iter().filter_map(|d| by_name.get(*d).copied()).collect();
+                } else {
+                    // Lazily: a tail-only stage has output.weight and never loads token_embd.
+                    stage.output = Some(by_name.get("output.weight").copied().unwrap_or_else(|| get("token_embd.weight".into())));
+                }
             }
             Ok(stage)
         }
@@ -1331,7 +1385,7 @@ impl LlamaStage {
         }
         match self.run(request, pos, LlamaInput::Hidden(hidden), Logits::All, false, Some(layers))?.0 {
             LlamaOutput::Hidden(h) => Ok(h),
-            LlamaOutput::Logits(_) => unreachable!("a part never produces logits"),
+            LlamaOutput::Logits(_) | LlamaOutput::Embedding(_) => unreachable!("a part never produces logits"),
         }
     }
 
@@ -1417,7 +1471,16 @@ impl LlamaStage {
             LlamaInput::Hidden(h) => h.len() / e.max(1),
         };
         let chunk = self.prefill_chunk as usize;
-        if trace || n <= chunk {
+        // An embedding model's tail has no words to give, only the text's vector; it takes the
+        // text whole (pooling, and attention both ways, need all of it), from position 0.
+        let logits = if tail && self.hp.embed.is_some() { Logits::Embed } else { logits };
+        if logits == Logits::Embed && !tail {
+            return Err(Error::Ggml(if self.hp.embed.is_none() { "not an embedding model".into() } else { "only the last stage makes the vector".into() }));
+        }
+        if self.hp.embed.is_some() && pos != 0 {
+            return Err(Error::Ggml("an embedding model takes each text whole, from position 0".into()));
+        }
+        if trace || n <= chunk || self.hp.embed.is_some() {
             return self.run_batch(request, pos, input, logits, trace, part);
         }
         let (mut hidden, mut all_logits, mut last) = (Vec::new(), Vec::new(), None);
@@ -1433,6 +1496,7 @@ impl LlamaStage {
                 LlamaOutput::Hidden(h) => hidden.extend_from_slice(&h),
                 LlamaOutput::Logits(l) if logits == Logits::All => all_logits.extend_from_slice(&l),
                 LlamaOutput::Logits(l) => last = Some(l),
+                LlamaOutput::Embedding(_) => unreachable!("embedding models are not chunked"),
             }
         }
         let out = if tail {
@@ -1999,7 +2063,31 @@ impl LlamaStage {
                     traced.push(x);
                 }
             }
-            let out = if tail {
+            let out = if tail && logits == Logits::Embed {
+                // The text's vector: the output-normed states pooled (mean, first or last token),
+                // EmbeddingGemma's projections, then scaled to length 1.
+                let pooling = hp.embed.map(|e| e.pooling).unwrap_or(Pooling::Last);
+                let e = (*x).ne[0];
+                let rows = match pooling {
+                    Pooling::Last if n > 1 => sys::ggml_view_2d(ctx, x, e, 1, (*x).nb[1], (n as usize - 1) * (*x).nb[1]),
+                    Pooling::First if n > 1 => sys::ggml_view_2d(ctx, x, e, 1, (*x).nb[1], 0),
+                    _ => x,
+                };
+                let h = match self.out_hc {
+                    Some([down, up]) => hc_mix(rows, [self.out_norm.unwrap(), down, up], false, (*rows).ne[1]).0,
+                    None => sys::ggml_mul(ctx, sys::ggml_rms_norm(ctx, rows, hp.rms_eps), self.out_norm.unwrap()),
+                };
+                // ggml_mean averages along a row: tokens first, then average.
+                let mut v = if pooling == Pooling::Mean && n > 1 {
+                    sys::ggml_reshape_2d(ctx, sys::ggml_mean(ctx, sys::ggml_cont(ctx, sys::ggml_transpose(ctx, h))), e, 1)
+                } else {
+                    sys::ggml_reshape_2d(ctx, sys::ggml_cont(ctx, h), e, 1)
+                };
+                for &w in &self.dense {
+                    v = sys::ggml_mul_mat(ctx, w, v);
+                }
+                sys::ggml_l2_norm(ctx, v, 1e-12)
+            } else if tail {
                 if logits == Logits::Last && n > 1 {
                     // Just the last token's row (x is contiguous [e, n]).
                     x = sys::ggml_view_2d(ctx, x, (*x).ne[0], 1, (*x).nb[1], (n as usize - 1) * (*x).nb[1]);
@@ -2036,6 +2124,12 @@ impl LlamaStage {
                     return Err(Error::Unsupported { device, op: crate::cstr(sys::ggml_op_desc(node)) });
                 }
             }
+            if trace != self.galloc_traced {
+                if !sys::ggml_gallocr_reserve(self.galloc, gf) {
+                    return Err(Error::Ggml("cannot allocate compute graph".into()));
+                }
+                self.galloc_traced = trace;
+            }
             if !sys::ggml_gallocr_alloc_graph(self.galloc, gf) {
                 return Err(Error::Ggml("cannot allocate compute graph".into()));
             }
@@ -2059,9 +2153,12 @@ impl LlamaStage {
                 let rows: Vec<i64> = (pos..pos + n).map(|p| p as i64).collect();
                 sys::ggml_backend_tensor_set(in_rows, rows.as_ptr().cast(), 0, rows.len() * 8);
                 // Causal mask: token i (absolute position pos+i) sees cache cells 0..=pos+i.
+                // Attending both ways (EmbeddingGemma, whole text at 0): every written cell.
+                let both_ways = hp.embed.is_some_and(|e| e.bidirectional);
                 let mut mask = vec![0f32; (n_kv * n64) as usize];
                 for i in 0..n as usize {
-                    for j in (pos as usize + i + 1)..n_kv as usize {
+                    let first_hidden = if both_ways { (pos + n) as usize } else { pos as usize + i + 1 };
+                    for j in first_hidden..n_kv as usize {
                         mask[i * n_kv as usize + j] = f32::NEG_INFINITY;
                     }
                 }
@@ -2071,11 +2168,16 @@ impl LlamaStage {
                     sys::ggml_backend_tensor_set(in_mask, mask.as_ptr().cast(), 0, mask.len() * 4);
                 }
                 if any_sliding {
-                    // Also hidden: positions `swa_window` or more behind.
+                    // Also hidden: positions `swa_window` or more behind (both ways: more than
+                    // half the window away on either side).
                     let wnd = hp.scales.swa_window as usize;
                     for i in 0..n as usize {
-                        for j in 0..(pos as usize + i + 1).saturating_sub(wnd) {
-                            mask[i * n_kv as usize + j] = f32::NEG_INFINITY;
+                        let p = pos as usize + i;
+                        for j in 0..n_kv as usize {
+                            let far = if both_ways { p.abs_diff(j) > wnd / 2 } else { j + wnd < p + 1 };
+                            if far {
+                                mask[i * n_kv as usize + j] = f32::NEG_INFINITY;
+                            }
                         }
                     }
                     sys::ggml_backend_tensor_set(in_mask_swa, mask.as_ptr().cast(), 0, mask.len() * 4);
@@ -2095,7 +2197,13 @@ impl LlamaStage {
             let result = read(out);
             let traced: Vec<Vec<f32>> = traced.into_iter().map(read).collect();
             self.caches.get_mut(&request).unwrap().n_past = pos + n;
-            let out = if tail { LlamaOutput::Logits(result) } else { LlamaOutput::Hidden(result) };
+            let out = if !tail {
+                LlamaOutput::Hidden(result)
+            } else if logits == Logits::Embed {
+                LlamaOutput::Embedding(result)
+            } else {
+                LlamaOutput::Logits(result)
+            };
             Ok((out, traced))
         }
     }

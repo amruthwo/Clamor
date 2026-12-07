@@ -52,7 +52,7 @@ fn run(stages: &mut [LlamaStage]) -> Vec<f32> {
         };
         match s.forward(1, 0, input).unwrap() {
             LlamaOutput::Hidden(h) => hidden = Some(h),
-            LlamaOutput::Logits(l) => return l,
+            LlamaOutput::Logits(l) | LlamaOutput::Embedding(l) => return l,
         }
     }
     panic!("no tail stage")

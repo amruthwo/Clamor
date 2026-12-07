@@ -121,6 +121,9 @@ pub struct Tokenizer {
     /// End-of-turn token for chat (falls back to eos).
     pub eot: Option<u32>,
     pub add_bos: bool,
+    /// The file asks for an end token after a text (embedding models: Qwen3-Embedding pools
+    /// the last token, which must be that end token).
+    pub add_eos: bool,
     /// The model's chat template (Jinja), if the GGUF has one.
     pub chat_template: Option<String>,
     /// SentencePiece-style vocabularies (Gemma): tokens are plain text with spaces as "▁" and
@@ -165,6 +168,7 @@ impl Tokenizer {
         t.eos = g.get_u32("tokenizer.ggml.eos_token_id");
         t.eot = g.get_u32("tokenizer.ggml.eot_token_id").or(t.eos);
         t.add_bos = g.get_bool("tokenizer.ggml.add_bos_token").unwrap_or(false);
+        t.add_eos = g.get_bool("tokenizer.ggml.add_eos_token").unwrap_or(false);
         t.chat_template = g.get_str("tokenizer.chat_template");
         Ok(t)
     }
@@ -192,7 +196,7 @@ impl Tokenizer {
             .collect();
         specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.1.cmp(&b.1)));
         let (enc, dec) = byte_alphabet();
-        Ok(Self { tokens, types, ids, ranks, specials, pre: pre_rx, ignore_merges, nfc: normalizes_nfc(pre), enc, dec, cache: Mutex::new(HashMap::new()), bos: None, eos: None, eot: None, add_bos: false, chat_template: None, spm: None })
+        Ok(Self { tokens, types, ids, ranks, specials, pre: pre_rx, ignore_merges, nfc: normalizes_nfc(pre), enc, dec, cache: Mutex::new(HashMap::new()), bos: None, eos: None, eot: None, add_bos: false, add_eos: false, chat_template: None, spm: None })
     }
 
     /// A SentencePiece-style vocabulary (see `Spm`). `merges`: Gemma 4's, in rank order.
@@ -319,6 +323,20 @@ impl Tokenizer {
     /// Text to token ids. `parse_special`: recognise control tokens written as text (for chat
     /// templates, never for user input). User-defined added tokens are always recognised, as
     /// in llama.cpp and Hugging Face. BOS is not added; chat templates include it themselves.
+    /// A text for an embedding model, as the file asks: start and end tokens around it, and
+    /// any control tokens in the text taken as plain text.
+    pub fn encode_text(&self, text: &str) -> Vec<u32> {
+        let mut ids = Vec::new();
+        if let (true, Some(b)) = (self.add_bos, self.bos) {
+            ids.push(b);
+        }
+        ids.extend(self.encode(text, false));
+        if let (true, Some(e)) = (self.add_eos, self.eos) {
+            ids.push(e);
+        }
+        ids
+    }
+
     pub fn encode(&self, text: &str, parse_special: bool) -> Vec<u32> {
         // Fragments: Ok(text to tokenize) or Err(special token id).
         let mut frags: Vec<std::result::Result<&str, u32>> = vec![Ok(text)];

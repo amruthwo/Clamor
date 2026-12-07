@@ -317,11 +317,13 @@ fn xorshift(mut x: u64) -> u64 {
 
 impl StageExecutor for GgmlExecutor {
     fn forward(&mut self, request: u64, pos: u32, input: StageInput<'_>) -> Result<StageOutput> {
+        // (An embedding model's tail answers with the text's vector instead.)
+        let want = Logits::Last;
         let res = match input {
-            StageInput::Tokens(t) => self.stage.forward_logits(request, pos, LlamaInput::Tokens(t), Logits::Last),
+            StageInput::Tokens(t) => self.stage.forward_logits(request, pos, LlamaInput::Tokens(t), want),
             StageInput::Acts(a) => {
                 let h = self.decode(&a)?;
-                self.stage.forward_logits(request, pos, LlamaInput::Hidden(&h), Logits::Last)
+                self.stage.forward_logits(request, pos, LlamaInput::Hidden(&h), want)
             }
         };
         self.update_live();
@@ -333,6 +335,12 @@ impl StageExecutor for GgmlExecutor {
             LlamaOutput::Logits(l) => {
                 let id = self.sample(request, &l)?;
                 Ok(StageOutput::Token { id, eos: self.eos.contains(&id) })
+            }
+            LlamaOutput::Embedding(v) => {
+                if let Some(bad) = v.iter().find(|x| !x.is_finite()) {
+                    bail!("{NON_FINITE}: the vector holds {bad}");
+                }
+                Ok(StageOutput::Vector(v))
             }
         }
     }

@@ -64,6 +64,7 @@ pub async fn serve(bind: String, tls_bind: String, shared: Shared) -> anyhow::Re
         .route("/v1/models", get(crate::openai::models))
         .route("/v1/chat/completions", post(crate::openai::chat_completions))
         .route("/v1/completions", post(crate::openai::completions))
+        .route("/v1/embeddings", post(crate::openai::embeddings))
         .route("/api/me/keys", get(list_keys).post(new_key))
         .route("/api/me/keys/{id}", axum::routing::delete(delete_key))
         .route("/api/me", get(me))
@@ -87,6 +88,7 @@ pub async fn serve(bind: String, tls_bind: String, shared: Shared) -> anyhow::Re
         .route("/api/chats/{id}/stop", post(stop_chat))
         .route("/api/chats/{id}/topic", post(new_topic))
         .route("/api/chats/{id}/model", post(set_chat_model))
+        .route("/api/docsearch/read", post(read_document))
         .route("/api/chats/group/clear", post(clear_group))
         .route("/api/me/prefs", post(set_prefs))
         .route("/api/update/check", post(update_check))
@@ -1047,13 +1049,28 @@ pub(crate) fn ready_pipeline(shared: &Shared) -> Result<(HeadHandle, u32, u32, O
 }
 
 /// `ready_pipeline` for the model `want` names (a chat's choice, an app's "model"); the first
-/// running model when it names none that runs.
+/// running model that writes when it names none that runs.
 pub(crate) fn ready_pipeline_for(shared: &Shared, want: Option<&str>) -> Result<(HeadHandle, u32, u32, Option<Arc<Tokenizer>>), (StatusCode, String)> {
+    ready_kind(shared, want, false)
+}
+
+/// The same for an embedding model (/v1/embeddings, document search): the one `want` names, else
+/// the first running one.
+pub(crate) fn ready_embedder_for(shared: &Shared, want: Option<&str>) -> Result<(HeadHandle, u32, u32, Option<Arc<Tokenizer>>), (StatusCode, String)> {
+    ready_kind(shared, want, true)
+}
+
+fn ready_kind(shared: &Shared, want: Option<&str>, embedding: bool) -> Result<(HeadHandle, u32, u32, Option<Arc<Tokenizer>>), (StatusCode, String)> {
     let sw = shared.lock().unwrap();
-    let p = want
-        .and_then(|w| sw.model_named(w))
-        .or_else(|| sw.pipeline())
-        .ok_or((StatusCode::SERVICE_UNAVAILABLE, "no pipeline: POST /api/pipeline first".to_string()))?;
+    let named = want.and_then(|w| sw.model_named(w));
+    if let Some(p) = named.filter(|p| p.embedding != embedding) {
+        let name = crate::models::display_name(&p.model);
+        let why = if embedding { format!("{name} writes text; it does not make embeddings: start an embedding model (Models, Embedding)") } else { format!("{name} is an embedding model: it turns text into numbers for search and cannot write. Pick a chat model.") };
+        return Err((StatusCode::BAD_REQUEST, why));
+    }
+    let p = named
+        .or_else(|| sw.models().into_iter().find(|p| p.embedding == embedding))
+        .ok_or_else(|| (StatusCode::SERVICE_UNAVAILABLE, if embedding { "no embedding model is running: start one (Models, Embedding)".to_string() } else { "no pipeline: POST /api/pipeline first".to_string() }))?;
     // The copy of the model that will answer soonest (the model itself when it has no copies).
     if let Some(c) = crate::copies::pick(&sw, p.group) {
         return Ok((c.head.clone().unwrap(), c.epoch, c.n_ctx, c.tokenizer.clone()));
@@ -1496,11 +1513,14 @@ struct SendReq {
 /// object per line (see `generate::progress_body`). The reply is written (and saved) even if
 /// the asker goes away; POST .../stop ends it early.
 async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Caller>, Path(id): Path<String>, Json(req): Json<SendReq>) -> Result<axum::response::Response, (StatusCode, String)> {
-    use crate::generate::{chat_prompt_opts, chat_sampling, failed, progress_body, spawn_reply, spawn_reply_online, Generation, Progress};
+    use crate::generate::{progress_body, Generation, Progress};
     let content = req.content.trim().to_string();
     if content.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "say something".into()));
     }
+    let (tx, rx) = tokio::sync::watch::channel(Progress::default());
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let approval: crate::generate::Approval = Default::default();
     let conv = {
         let mut sw = shared.lock().unwrap();
         open_chat(&sw, &id, &caller)?;
@@ -1508,10 +1528,19 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
             return Err((StatusCode::CONFLICT, "the model is still answering the last message".into()));
         }
         sw.chats.append(&id, crate::chats::ChatMsg { role: "user".into(), content, by: Some(caller.name.clone()), at: unix_now(), tok_s: None, error: None, stopped: false, ..Default::default() });
+        // Answering from now on (reading long documents first can take a while): Stop works,
+        // and a second message waits.
+        sw.generating.insert(id.clone(), Generation { asker: caller.person.clone(), stop: stop.clone(), progress: rx.clone(), approval: approval.clone() });
         sw.chats.get(&id).cloned().expect("exists")
     };
-    let (tx, rx) = tokio::sync::watch::channel(Progress::default());
-    let stop = Arc::new(tokio::sync::Notify::new());
+    // The reply is prepared and written in its own task: the progress stream starts at once.
+    tokio::spawn(answer(shared, id, caller, conv, tx, stop, approval));
+    Ok(progress_body(rx))
+}
+
+/// Prepare and write the reply to the last message of `conv` (send_chat).
+async fn answer(shared: Shared, id: String, caller: Caller, conv: crate::chats::Conversation, tx: tokio::sync::watch::Sender<crate::generate::Progress>, stop: Arc<tokio::sync::Notify>, approval: crate::generate::Approval) {
+    use crate::generate::{chat_prompt_opts, chat_sampling, failed, spawn_reply, spawn_reply_online, Progress};
     // The conversation's model, else the one this person used last, else the first running.
     // Auto: the one that suits this question (router.rs).
     let mut want = conv.model.clone().or_else(|| shared.lock().unwrap().auth.profile.person(&caller.person).and_then(|p| p.last_model.clone()));
@@ -1519,6 +1548,34 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
         let question = conv.messages.iter().rev().find(|m| m.role == "user").map(|m| m.content.clone()).unwrap_or_default();
         want = crate::router::choose(&shared.lock().unwrap(), &question, crate::chats::model_messages(&conv).len());
     }
+    // Documents too long for the model: keep the parts that match the question (when an
+    // embedding model is running; docsearch.rs).
+    let mut read = None;
+    let conv = match ready_pipeline_for(&shared, want.as_deref()) {
+        Ok((_, _, n_ctx, Some(tok))) => {
+            let opts = think_for(&shared, &caller.person, &tok).opts(None);
+            let tx2 = tx.clone();
+            let progress = move |s: String| {
+                tx2.send_replace(Progress { status: Some(s), ..Default::default() });
+            };
+            match crate::docsearch::fit_documents(&shared, &tok, &conv, &opts, crate::generate::prompt_budget(n_ctx), &progress, &stop).await {
+                crate::docsearch::Fitted::Shorter(shorter, note) => {
+                    read = Some(note);
+                    shorter
+                }
+                crate::docsearch::Fitted::Same => conv,
+                crate::docsearch::Fitted::Stopped => {
+                    let msg = crate::chats::ChatMsg { role: "assistant".into(), at: unix_now(), stopped: true, ..Default::default() };
+                    let mut sw = shared.lock().unwrap();
+                    sw.chats.append(&id, msg.clone());
+                    sw.generating.remove(&id);
+                    let _ = tx.send(Progress { done: Some(msg), ..Default::default() });
+                    return;
+                }
+            }
+        }
+        _ => conv,
+    };
     let mut chosen_epoch = 0;
     let setup = ready_pipeline_for(&shared, want.as_deref()).map_err(|(_, e)| e).and_then(|(head, epoch, n_ctx, tok)| {
         chosen_epoch = epoch;
@@ -1529,7 +1586,9 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
     match setup {
         Err(e) => {
             let msg = failed(e);
-            shared.lock().unwrap().chats.append(&id, msg.clone());
+            let mut sw = shared.lock().unwrap();
+            sw.chats.append(&id, msg.clone());
+            sw.generating.remove(&id);
             let _ = tx.send(Progress { done: Some(msg), ..Default::default() });
         }
         Ok((head, tok, n_ctx, prompt)) => {
@@ -1541,10 +1600,8 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
                 let style = sw.auth.profile.person(&caller.person).and_then(|p| p.answer_style.clone()).unwrap_or_else(|| "balanced".into());
                 sw.pipeline_at(chosen_epoch).filter(|p| p.request_settings).map(|p| chat_sampling(&p.model, &style, think.on != Some(false)))
             };
-            let approval: crate::generate::Approval = Default::default();
             let (online, servers, manager) = {
-                let mut sw = shared.lock().unwrap();
-                sw.generating.insert(id.clone(), Generation { asker: caller.person.clone(), stop: stop.clone(), progress: rx.clone(), approval: approval.clone() });
+                let sw = shared.lock().unwrap();
                 // Tools (web search, the asker's MCP servers): their choice, with a model that can
                 // call tools.
                 let can = clamor_engine_ggml::template_supports_tools(&tok);
@@ -1565,6 +1622,7 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
             let answered_by = shared.lock().unwrap().pipeline_at(chosen_epoch).map(|p| p.model.clone());
             let finish = move |msg: &mut crate::chats::ChatMsg| {
                 msg.model = answered_by;
+                msg.read = read;
                 let mut sw = shared2.lock().unwrap();
                 if let Some(s) = msg.tok_s {
                     sw.speeds.push_back((msg.at, s));
@@ -1582,7 +1640,13 @@ async fn send_chat(State(shared): State<Shared>, Extension(caller): Extension<Ca
             }
         }
     }
-    Ok(progress_body(rx))
+}
+
+/// A document was just attached (`{"text": ...}`, as the message will hold it): start reading it
+/// with the embedding model, so a question about it is answered sooner (docsearch.rs).
+async fn read_document(State(shared): State<Shared>, Json(req): Json<Value>) -> ApiResult {
+    let text = req["text"].as_str().unwrap_or_default().to_string();
+    Ok(Json(json!({ "pieces": crate::docsearch::read_ahead(&shared, text) })))
 }
 
 /// Choose the model a conversation talks to (`{"model": "Qwen3-4B..."}`, or null for the default):
@@ -1593,7 +1657,13 @@ async fn set_chat_model(State(shared): State<Shared>, Extension(caller): Extensi
     let model = match req["model"].as_str() {
         // Auto: the model that suits each question (router.rs).
         Some(name) if crate::router::is_auto(name) => Some(crate::router::AUTO.to_string()),
-        Some(name) => Some(sw.model_named(name).map(|p| p.model.clone()).ok_or((StatusCode::NOT_FOUND, format!("no running model called {name}")))?),
+        Some(name) => {
+            let p = sw.model_named(name).ok_or((StatusCode::NOT_FOUND, format!("no running model called {name}")))?;
+            if p.embedding {
+                return Err((StatusCode::BAD_REQUEST, format!("{} is an embedding model: it cannot chat", crate::models::display_name(&p.model))));
+            }
+            Some(p.model.clone())
+        }
         None => None,
     };
     sw.chats.set_model(&id, model.clone());
@@ -1914,7 +1984,8 @@ async fn overview(State(shared): State<Shared>, Extension(caller): Extension<Cal
             mine.push(json!({ "id": id, "state": e.state, "paused": e.paused, "in_model": in_model, "policy": e.report.policy }));
         }
     }
-    let model = sw.pipeline().map(|p| {
+    // The home screen's model: the first that writes (an embedding model only when no other runs).
+    let model = sw.text_models().first().copied().or_else(|| sw.pipeline()).map(|p| {
         let state = if p.failure().is_some() { "failed" } else if p.ready() { "ready" } else { "loading" };
         // What the person's answer settings can do with this model.
         let tok = p.tokenizer.as_deref();
@@ -1923,6 +1994,7 @@ async fn overview(State(shared): State<Shared>, Extension(caller): Extension<Cal
             "thinks": tok.is_some_and(|t| t.chat_template.as_deref().is_some_and(|c| c.contains("<think>") || c.contains("reasoning_effort"))),
             "has_effort": tok.is_some_and(|t| clamor_engine_ggml::template_efforts(t).is_some()),
             "uses_tools": tok.is_some_and(clamor_engine_ggml::template_supports_tools),
+            "embedding": p.embedding,
             "request_settings": p.request_settings,
             // Devices running a copy of it (each answers its own requests), and how many requests
             // each copy has now.
@@ -1968,6 +2040,8 @@ async fn overview(State(shared): State<Shared>, Extension(caller): Extension<Cal
             "thinks": p.tokenizer.as_deref().is_some_and(|t| t.chat_template.as_deref().is_some_and(|c| c.contains("<think>") || c.contains("reasoning_effort"))),
             "has_effort": p.tokenizer.as_deref().is_some_and(|t| clamor_engine_ggml::template_efforts(t).is_some()),
             "uses_tools": p.tokenizer.as_deref().is_some_and(clamor_engine_ggml::template_supports_tools),
+            // Makes vectors for search, cannot write: not offered for chats.
+            "embedding": p.embedding,
             "request_settings": p.request_settings,
             "devices": p.stages.iter().filter(|s| s.layer_end > s.layer_start).map(|s| s.node.0.clone()).collect::<Vec<_>>(),
             // Memory it uses (the chat header's memory widget reads it from here).

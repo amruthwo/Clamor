@@ -34,7 +34,7 @@ pub fn demanding(question: &str, history: usize) -> bool {
 /// The running model Auto sends `question` to: of those that can answer now, the fastest for a
 /// simple one, the most capable for a demanding one. None when none can answer.
 pub fn choose(sw: &Swarm, question: &str, history: usize) -> Option<String> {
-    let ready: Vec<_> = sw.models().into_iter().filter(|p| sw.pipelines.iter().any(|c| c.group == p.group && c.can_take(sw))).collect();
+    let ready: Vec<_> = sw.text_models().into_iter().filter(|p| sw.pipelines.iter().any(|c| c.group == p.group && c.can_take(sw))).collect();
     let params = |p: &crate::pipeline::Pipeline| p.spec.as_ref().map(|s| s.params_b).unwrap_or(0.0);
     let pick = if demanding(question, history) {
         ready.iter().max_by(|a, b| params(a).total_cmp(&params(b)))

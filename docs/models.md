@@ -160,12 +160,12 @@ the CPU instead.
 | Hunyuan | Tencent Hunyuan 0.5B-7B Instruct, Hy-MT2 7B (translation) |
 | LFM2 | LiquidAI LFM2.5 350M, 1.2B, and the 8B-A1B and 24B-A2B mixtures of experts |
 | Qwen4 | Qwen4-35B-A3B (mixture of experts; one-file uploads such as lmstudio-community's) |
+| Embedding models | Qwen3 Embedding 0.6B/4B/8B, EmbeddingGemma 300M ([search vectors](embeddings.md), not chat) |
 
 `tools/check_models.py` checks a real file of each of these before every release (header,
 tokenizer and chat template, without downloading the weights). Models with other architectures or
-tokenizers (embedding models, Inkling-2) are listed with the reason
-they do not run yet, so you can see what is coming. Pictures (vision) and embeddings need more
-engine work.
+tokenizers (BERT-style embedding models, Inkling-2) are listed with the reason
+they do not run yet, so you can see what is coming. Pictures (vision) need more engine work.
 
 **Thinking models** (marked *Thinking*, such as DeepSeek R1) reason step by step before they
 answer. In the chat, the reasoning folds into a small "Thought it through" line above the
@@ -191,5 +191,5 @@ not take memory. A few things are not there yet:
 The list is built by `tools/build-catalog.py` from the real files on Hugging Face: their sizes
 and checksums, and the facts in each file's header (architecture, tokenizer, layers, context
 length, whether its chat template supports tools or thinking). Only the name, maker, licence and
-a line about each model are written by hand. Every chat model on it must run in Clamor (a test
+a line about each model are written by hand. Every model on it must run in Clamor (a test
 checks), and `tools/check_models.py` checks each one's real file before every release.

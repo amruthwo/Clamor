@@ -1088,7 +1088,7 @@ function renderPlan() {
 const CAP = { tools: ['build', 'Tools'], thinking: ['psychology', 'Thinking'], vision: ['visibility', 'Vision'], embedding: ['data_array', 'Embedding'], code: ['terminal', 'Code'] };
 // An ability badge. Pictures and search vectors are the model's abilities, not Clamor's yet: shown
 // dimmed, saying so, so nobody downloads a model for something it can't do here.
-const LATER = { vision: 'The model can read pictures, but Clamor can\'t send it any yet', embedding: 'Clamor can\'t use search vectors yet' };
+const LATER = { vision: 'The model can read pictures, but Clamor can\'t send it any yet' };
 const capBadge = c => CAP[c] ? `<span class="badge neutral"${LATER[c] ? ` style="opacity:.6" title="${LATER[c]}"` : ''}>${ic(CAP[c][0], 's16')}${CAP[c][1]}${LATER[c] ? ' (later)' : ''}</span>` : '';
 let cat = null, catQuant = 'q8', catAt = 0, catSrc = 'rec', hubQ = '', hubTimer = 0;
 // Recommended: Clamor's built-in list. Hugging Face (admins): trending GGUF models, a search, or a
@@ -1448,8 +1448,8 @@ window.apiSheet = async () => {
   overlay(`<h2>Connect apps</h2><div class="body">
     <div class="body-l">Apps made for OpenAI's API (coding assistants such as Continue, Aider or Zed, chat apps such as Open WebUI) can use your swarm's model. Give them this address, the model's name and an API key:</div>
     <div class="list"><button class="item st" onclick='copyText(${js(me.api_url)})'>${ic('lan', 'lead-icon')}<div class="text"><span class="h" style="font-family:ui-monospace,monospace;font-size:14px">${esc(me.api_url)}</span><span class="s">From any device on your network, with a key. Tap to copy</span></div>${ic('content_copy', 'trail')}</button>
-    ${(o.models && o.models.length ? o.models : o.model ? [o.model] : []).map((x, i, all) => `<button class="item st" onclick='copyText(${js(modelName(x.name))})'>${ic('neurology', 'lead-icon')}<div class="text"><span class="h" style="font-family:ui-monospace,monospace;font-size:14px">${esc(modelName(x.name))}</span><span class="s">${all.length > 1 ? `${esc(niceName(x.name))}${i === 0 ? ' (used when an app asks for another name)' : ''}. ` : ''}The model's name, which apps ask for. Tap to copy</span></div>${ic('content_copy', 'trail')}</button>`).join('')}
-    ${(o.models || []).length > 1 ? `<button class="item st" onclick='copyText("auto")'>${ic('bolt', 'lead-icon')}<div class="text"><span class="h" style="font-family:ui-monospace,monospace;font-size:14px">auto</span><span class="s">Each question goes to the model that suits it. Tap to copy</span></div>${ic('content_copy', 'trail')}</button>` : ''}
+    ${(o.models && o.models.length ? o.models : o.model ? [o.model] : []).map((x, i, all) => `<button class="item st" onclick='copyText(${js(modelName(x.name))})'>${ic('neurology', 'lead-icon')}<div class="text"><span class="h" style="font-family:ui-monospace,monospace;font-size:14px">${esc(modelName(x.name))}</span><span class="s">${x.embedding ? `${esc(niceName(x.name))}: makes search vectors (/v1/embeddings), cannot chat. ` : all.length > 1 ? `${esc(niceName(x.name))}${i === 0 ? ' (used when an app asks for another name)' : ''}. ` : ''}The model's name, which apps ask for. Tap to copy</span></div>${ic('content_copy', 'trail')}</button>`).join('')}
+    ${textModels().length > 1 ? `<button class="item st" onclick='copyText("auto")'>${ic('bolt', 'lead-icon')}<div class="text"><span class="h" style="font-family:ui-monospace,monospace;font-size:14px">auto</span><span class="s">Each question goes to the model that suits it. Tap to copy</span></div>${ic('content_copy', 'trail')}</button>` : ''}
     ${local ? `<button class="item st" onclick='copyText(${js(location.origin + '/v1')})'>${ic('computer', 'lead-icon')}<div class="text"><span class="h" style="font-family:ui-monospace,monospace;font-size:14px">${esc(location.origin + '/v1')}</span><span class="s">Apps on this device: no key needed (any key works)</span></div>${ic('content_copy', 'trail')}</button>` : ''}</div>
     <div><div class="title-s" style="margin-bottom:8px">Your keys</div><div class="list" id="key-list">${keys.map(k => `<div class="item">${ic('key', 'lead-icon')}<div class="text"><span class="h">${esc(k.name)}</span><span class="s">${esc(k.hint)}… · made ${new Date(k.created_unix * 1000).toLocaleDateString()}</span></div><button class="btn danger st" onclick='deleteKey(${js(k.id)}, ${js(k.name)})'>Delete</button></div>`).join('') || '<div class="empty">No keys yet.</div>'}</div></div>
     <div class="row" style="flex-wrap:nowrap"><div class="field" style="flex:1"><input id="key-name" placeholder=" " maxlength="60"><label>Name for a new key (e.g. "Zed on my laptop")</label></div><button class="btn filled st" id="key-make">Create</button></div>
@@ -1655,7 +1655,7 @@ function msgHtml(m, i) {
     // Still thinking when the reply ended: the model never got to its answer.
     const cut = t.thinking;
     const note = cut && !m.stopped ? `<p class="muted" style="margin:4px 0 0">The model ran out of room before it finished thinking, so there is no answer. Ask again, or restart the model with a longer context (Models).</p>` : '';
-    return `<div class="m bot"><img class="bot-avatar" src="/icon.svg" alt=""><div class="body"><div class="who">Clamor${m.stopped ? ' · stopped' : ''}</div>${thinkHtml(t.think, false, false, 'm' + i, cut)}${note}<div class="md">${md(t.answer)}</div>${sourcesHtml(m.sources)}${toolsHtml(m.tools)}${m.tok_s || m.model ? `<span class="meta">${m.model && (o.models || []).length > 1 ? esc(niceName(m.model)) + (m.tok_s ? ' · ' : '') : ''}${m.tok_s ? m.tok_s.toFixed(1) + ' tok/s' : ''}</span>` : ''}<div class="msg-actions"><button type="button" class="icon-btn st" title="Copy" data-t="${esc(t.answer || m.content)}" onclick="copyText(this.dataset.t)">${ic('content_copy')}</button></div></div></div>`;
+    return `<div class="m bot"><img class="bot-avatar" src="/icon.svg" alt=""><div class="body"><div class="who">Clamor${m.stopped ? ' · stopped' : ''}</div>${thinkHtml(t.think, false, false, 'm' + i, cut)}${note}<div class="md">${md(t.answer)}</div>${m.read ? `<div class="body-s muted" style="display:flex;gap:6px;align-items:center;margin-top:6px" title="The documents were too long to read whole: an embedding model picked the parts that match the question">${ic('article', 's16')}${esc(m.read)}</div>` : ''}${sourcesHtml(m.sources)}${toolsHtml(m.tools)}${m.tok_s || m.model ? `<span class="meta">${m.model && (o.models || []).length > 1 ? esc(niceName(m.model)) + (m.tok_s ? ' · ' : '') : ''}${m.tok_s ? m.tok_s.toFixed(1) + ' tok/s' : ''}</span>` : ''}<div class="msg-actions"><button type="button" class="icon-btn st" title="Copy" data-t="${esc(t.answer || m.content)}" onclick="copyText(this.dataset.t)">${ic('content_copy')}</button></div></div></div>`;
   }
   const mine = chatId !== 'group' || !m.by || m.by === me.name;
   const f = splitFiles(m.content);
@@ -1678,6 +1678,7 @@ const TEXT_TYPES = /\.(txt|md|markdown|csv|tsv|json|jsonl|yaml|yml|toml|ini|cfg|
 // PowerPoint, EPUB, web pages, RTF and PDF.
 const DOC_TYPES = /\.(docx|docm|odt|xlsx|xlsm|ods|pptx|odp|epub|html?|xhtml|rtf|pdf)$/i;
 async function addFiles(list) {
+  const before = attached.length;
   for (const file of list) {
     if (DOC_TYPES.test(file.name)) {
       if (file.size > 20 * 1048576) { snack(`${file.name} is too big (${kb(file.size)}; up to 20 MB)`); continue; }
@@ -1697,7 +1698,14 @@ async function addFiles(list) {
     if (text.includes('\u0000') || (!TEXT_TYPES.test(file.name) && !file.type.startsWith('text/') && /[\u0001-\u0008\u000E-\u001F]/.test(text.slice(0, 4096)))) { snack(`${file.name} is not a text file`); continue; }
     attached.push({ name: file.name.replace(/[\n\r]/g, ' ').slice(0, 120), text });
   }
+  attached.slice(before).forEach(readAhead);
   renderAttached();
+}
+// A long document, with an embedding model running: start reading it now, so the question about
+// it is answered sooner (never in private chats: their files stay on this device).
+function readAhead(f) {
+  if (isPrivate(chatId) || f.text.length < 4000 || !(o.models || []).some(m => m.embedding && m.state === 'ready')) return;
+  api('/api/docsearch/read', 'POST', { text: f.text.replace(/\s+$/, '') }).catch(() => {});
 }
 function renderAttached() {
   $('attach-row').hidden = !attached.length;
@@ -1918,15 +1926,17 @@ $('say').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && innerWidth >
 // The chat header: the model chip, and (wide screens) the at-a-glance pills.
 // The model a chat talks to: its own choice, else this person's last, else the first running.
 const chatModelOf = {};
+// Running models that write (embedding models make search vectors; chats never use them).
+function textModels() { return (o.models || []).filter(x => !x.embedding); }
 function chatModel() {
   const want = isPrivate(chatId) ? null : (chatModelOf[chatId] || me.last_model);
-  const ms = o.models || [];
+  const ms = textModels();
   // Auto (with two or more models): the model is chosen per question.
   if (want === 'auto' && ms.length > 1) return { name: 'auto', auto: true, state: ms.some(x => x.state === 'ready') ? 'ready' : 'loading' };
-  return (want && ms.find(x => x.name === want)) || (o.model ? ms.find(x => x.name === o.model.name) || o.model : null);
+  return (want && ms.find(x => x.name === want)) || (o.model && !o.model.embedding ? ms.find(x => x.name === o.model.name) || o.model : null);
 }
 window.modelPicker = () => {
-  const ms = o.models || [];
+  const ms = textModels();
   if (!ms.length || isPrivate(chatId)) return go('models');
   const cur = chatModel();
   const auto = ms.length > 1 ? `<button class="item st" onclick='pickModel("auto")'>${ic(cur?.auto ? 'check_circle' : 'bolt', 'lead-icon')}<div class="text"><span class="h">Auto</span><span class="s">Quick questions to the fastest model, harder ones (code, maths, documents, long questions) to the most capable. Each reply says which answered.</span></div></button>` : '';

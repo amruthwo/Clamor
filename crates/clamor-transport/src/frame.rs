@@ -40,6 +40,8 @@ pub enum Kind {
     /// The tail's answer to a checked batch: the guesses it kept and then its own word (u32 ids;
     /// FLAG_EOS: the last is an end token). `pos`: the first word's position.
     Tokens = 9,
+    /// An embedding model's answer: the text's vector (f32, little-endian), from the tail.
+    Vector = 10,
 }
 
 impl Kind {
@@ -54,12 +56,13 @@ impl Kind {
             7 => Kind::Params,
             8 => Kind::Draft,
             9 => Kind::Tokens,
+            10 => Kind::Vector,
             _ => return None,
         })
     }
     /// Data frames consume flow-control credit; control frames never block.
     pub fn is_data(self) -> bool {
-        matches!(self, Kind::Activations | Kind::Token | Kind::Tokens)
+        matches!(self, Kind::Activations | Kind::Token | Kind::Tokens | Kind::Vector)
     }
 }
 
@@ -152,6 +155,17 @@ impl Frame {
             header: Header { epoch, request, pos, n_tokens: ids.len() as u32, flags: if eos { FLAG_EOS } else { 0 }, payload_len: payload.len() as u32, ..Self::base(Kind::Tokens) },
             payload,
         }
+    }
+
+    /// An embedding model's vector for `request`.
+    pub fn vector(epoch: u32, request: u64, v: &[f32]) -> Frame {
+        let payload: Bytes = v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>().into();
+        Frame { header: Header { epoch, request, n_tokens: v.len() as u32, payload_len: payload.len() as u32, ..Self::base(Kind::Vector) }, payload }
+    }
+
+    /// The f32 values a Vector frame carries.
+    pub fn floats(&self) -> Vec<f32> {
+        self.payload.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
     }
 
     /// The u32 token ids a Draft or Tokens frame carries.

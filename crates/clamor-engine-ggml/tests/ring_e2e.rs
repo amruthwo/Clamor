@@ -186,6 +186,7 @@ async fn collect(mut rx: UnboundedReceiver<Event>) -> (Vec<u32>, DoneReason) {
         match tokio::time::timeout(Duration::from_secs(60), rx.recv()).await.expect("timed out waiting for the ring") {
             Some(Event::Token { id, .. }) => toks.push(id),
             Some(Event::Done(r)) => return (toks, r),
+            Some(Event::Vector(_)) => panic!("a vector from a text model"),
             None => panic!("event channel closed without Done"),
         }
     }
@@ -207,6 +208,7 @@ fn direct(execs: &mut [GgmlExecutor], req: u64, prompt: &[u32], max_new: u32) ->
             match e.forward(req, pos, input).unwrap() {
                 StageOutput::Acts(a) => acts = Some(a),
                 StageOutput::Token { id, .. } => token = Some(id),
+                StageOutput::Vector(_) => unreachable!("a text model"),
             }
         }
         let id = token.expect("the last stage samples");
@@ -677,4 +679,44 @@ async fn speculative_rings_keep_sampled_and_concurrent_replies() {
         assert_eq!(toks, f.greedy[..N_GEN as usize]);
     }
     drop(drafted);
+}
+
+/// Embedding models over real rings: the tail sends the text's vector back to the head (a
+/// Vector frame), the request ends, and every stage frees it. Same vector as numpy, whole or
+/// split (f16 on the wire between stages).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn rings_return_an_embedding_models_vector() {
+    if fixture().is_none() {
+        return;
+    }
+    const TEXT: [u32; 9] = [1, 5, 9, 23, 42, 7, 3, 8, 11];
+    let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+    let dir = std::env::temp_dir().join(format!("clamor-ring-embed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = dir.join("m.gguf").display().to_string();
+    let py = |args: &[String]| assert!(std::process::Command::new("python3").args(args).status().unwrap().success());
+    py(&[format!("{tools}/gen_tiny_llama.py"), model.clone(), "--layers".into(), "8".into(), "--arch".into(), "gemma3".into(), "--embed".into()]);
+    py(&[format!("{tools}/ref_forward.py"), model.clone(), dir.join("r.npz").display().to_string(), "--tokens".into(), TEXT.map(|t| t.to_string()).join(","), "--raw".into(), dir.display().to_string()]);
+    let want: Vec<f32> = std::fs::read(dir.join("logits.f32")).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    for bounds in [&[0u32, 8][..], &[0, 3, 8], &[0, 2, 5, 8]] {
+        let o = opts(DType::F16, 32);
+        let execs: Vec<GgmlExecutor> = bounds.windows(2).map(|w| GgmlExecutor::load(&model, w[0]..w[1], o.clone()).unwrap()).collect();
+        let ring = spawn_ring(execs, 4).await;
+        // Two texts at once: each gets its own vector.
+        let (_, mut rx) = ring.head().submit(TEXT.to_vec(), 1);
+        let (_, mut rx2) = ring.head().submit(TEXT[..4].to_vec(), 1);
+        for (rx, whole) in [(&mut rx, true), (&mut rx2, false)] {
+            let Some(Event::Vector(v)) = tokio::time::timeout(Duration::from_secs(60), rx.recv()).await.expect("timed out") else { panic!("{bounds:?}: expected a vector") };
+            assert_eq!(v.len(), want.len());
+            let len = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            assert!((len - 1.0).abs() < 1e-3, "{bounds:?}: length {len}");
+            if whole {
+                let err = v.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(err < 2e-3, "{bounds:?}: err {err}");
+            }
+            assert_eq!(tokio::time::timeout(Duration::from_secs(60), rx.recv()).await.expect("timed out"), Some(Event::Done(DoneReason::Eos)), "{bounds:?}");
+        }
+        ring.assert_all_released().await;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

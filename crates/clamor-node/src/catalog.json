@@ -1314,18 +1314,18 @@
    ]
   },
   {
-   "id": "nomic-embed-text-1.5",
-   "name": "Nomic Embed Text v1.5",
-   "maker": "Nomic AI",
-   "license": "Apache-2.0",
-   "about": "Turns text into vectors for search (not a chat model).",
-   "repo": "nomic-ai/nomic-embed-text-v1.5-GGUF",
-   "arch": "nomic-bert",
-   "tokenizer_pre": "gpt2",
-   "params_b": 0.14,
-   "n_layers": 12,
+   "id": "embeddinggemma-300m",
+   "name": "EmbeddingGemma 300M",
+   "maker": "Google",
+   "license": "Gemma Terms of Use",
+   "about": "Tiny and fast search vectors, 100+ languages; runs on a phone (not a chat model).",
+   "repo": "ggml-org/embeddinggemma-300M-GGUF",
+   "arch": "gemma-embedding",
+   "tokenizer_pre": "default",
+   "params_b": 0.31,
+   "n_layers": 24,
    "hidden_dim": 768,
-   "kv_ratio": 1.0,
+   "kv_ratio": 0.3333,
    "context": 2048,
    "caps": [
     "embedding"
@@ -1333,15 +1333,99 @@
    "files": [
     {
      "quant": "Q8_0",
-     "file": "nomic-embed-text-v1.5.Q8_0.gguf",
-     "size": 146146432,
-     "sha256": "3e24342164b3d94991ba9692fdc0dd08e3fd7362e0aacc396a9a5c54a544c3b7"
+     "file": "embeddinggemma-300M-Q8_0.gguf",
+     "size": 333590944,
+     "sha256": "b5ce9d77a3fc4b3b39ccb5643c36777911cc4eb46a66962eadfa3f5f60490d63"
+    }
+   ]
+  },
+  {
+   "id": "qwen3-embedding-0.6b",
+   "name": "Qwen3 Embedding 0.6B",
+   "maker": "Alibaba Qwen",
+   "license": "Apache-2.0",
+   "about": "Small, strong search vectors for text and code, 100+ languages (not a chat model).",
+   "repo": "Qwen/Qwen3-Embedding-0.6B-GGUF",
+   "arch": "qwen3",
+   "tokenizer_pre": "qwen2",
+   "params_b": 0.6,
+   "n_layers": 28,
+   "hidden_dim": 1024,
+   "kv_ratio": 0.5,
+   "context": 32768,
+   "caps": [
+    "embedding"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "Qwen3-Embedding-0.6B-Q8_0.gguf",
+     "size": 639150592,
+     "sha256": "06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439"
+    }
+   ]
+  },
+  {
+   "id": "qwen3-embedding-4b",
+   "name": "Qwen3 Embedding 4B",
+   "maker": "Alibaba Qwen",
+   "license": "Apache-2.0",
+   "about": "More accurate search vectors for text and code (not a chat model).",
+   "repo": "Qwen/Qwen3-Embedding-4B-GGUF",
+   "arch": "qwen3",
+   "tokenizer_pre": "qwen2",
+   "params_b": 4.02,
+   "n_layers": 36,
+   "hidden_dim": 2560,
+   "kv_ratio": 0.25,
+   "context": 40960,
+   "caps": [
+    "embedding"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "Qwen3-Embedding-4B-Q8_0.gguf",
+     "size": 4279660224,
+     "sha256": "b60ae5ce2dd6a0b77f82cadf21def1f310a3e10cde380ad0081b07a9d416949d"
     },
     {
      "quant": "Q4_K_M",
-     "file": "nomic-embed-text-v1.5.Q4_K_M.gguf",
-     "size": 84106624,
-     "sha256": "d4e388894e09cf3816e8b0896d81d265b55e7a9fff9ab03fe8bf4ef5e11295ac"
+     "file": "Qwen3-Embedding-4B-Q4_K_M.gguf",
+     "size": 2496703776,
+     "sha256": "2b0cf8f17b4c723c27303015383c27ec4bf2d8314bb677d05e920dd70bb0f16b"
+    }
+   ]
+  },
+  {
+   "id": "qwen3-embedding-8b",
+   "name": "Qwen3 Embedding 8B",
+   "maker": "Alibaba Qwen",
+   "license": "Apache-2.0",
+   "about": "The most accurate search vectors here (not a chat model).",
+   "repo": "Qwen/Qwen3-Embedding-8B-GGUF",
+   "arch": "qwen3",
+   "tokenizer_pre": "qwen2",
+   "params_b": 7.57,
+   "n_layers": 36,
+   "hidden_dim": 4096,
+   "kv_ratio": 0.25,
+   "context": 40960,
+   "caps": [
+    "embedding"
+   ],
+   "files": [
+    {
+     "quant": "Q8_0",
+     "file": "Qwen3-Embedding-8B-Q8_0.gguf",
+     "size": 8047105824,
+     "sha256": "d20ddc71e8a5c4344f2343481e242233a997dc5eaff442427a945836c97b4deb"
+    },
+    {
+     "quant": "Q4_K_M",
+     "file": "Qwen3-Embedding-8B-Q4_K_M.gguf",
+     "size": 4676804928,
+     "sha256": "3fcd3febec8b3fd64435204db75bf0dd73b91e8d0661e0331acfe7e7c3120b85"
     }
    ]
   }

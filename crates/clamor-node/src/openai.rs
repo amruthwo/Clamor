@@ -596,9 +596,86 @@ pub async fn completions(State(shared): State<Shared>, body: axum::body::Bytes) 
         .unwrap()
 }
 
+#[derive(Deserialize)]
+pub struct EmbeddingRequest {
+    #[serde(default)]
+    model: Option<String>,
+    input: Value,
+    #[serde(default)]
+    encoding_format: Option<String>,
+    /// Shorter vectors (the first N numbers, scaled to length 1).
+    #[serde(default)]
+    dimensions: Option<usize>,
+}
+
+/// The texts of an embeddings request: one string or a list of them.
+fn embedding_texts(input: &Value) -> Result<Vec<String>, String> {
+    let token_ids = "send the text itself, not token ids: they are another model's numbers (LangChain: OpenAIEmbeddings(check_embedding_ctx_length=False))";
+    match input {
+        Value::String(s) => Ok(vec![s.clone()]),
+        Value::Array(a) if a.iter().all(|v| v.is_string()) && !a.is_empty() => Ok(a.iter().map(|v| v.as_str().unwrap_or_default().to_string()).collect()),
+        Value::Array(a) if a.iter().any(|v| v.is_number() || v.is_array()) => Err(token_ids.into()),
+        _ => Err("input must be a string or a list of strings".into()),
+    }
+}
+
+/// OpenAI's embeddings: `{"model": "...", "input": "text" | ["text", ...]}` -> one unit-length
+/// vector per text, from a running embedding model (Qwen3-Embedding, EmbeddingGemma).
+pub async fn embeddings(State(shared): State<Shared>, body: axum::body::Bytes) -> Response {
+    let req: EmbeddingRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return error(StatusCode::BAD_REQUEST, &format!("invalid request: {e}"), "invalid_request"),
+    };
+    let texts = match embedding_texts(&req.input) {
+        Ok(t) => t,
+        Err(m) => return error(StatusCode::BAD_REQUEST, &m, "invalid_request"),
+    };
+    let base64 = match req.encoding_format.as_deref() {
+        None | Some("float") => false,
+        Some("base64") => true,
+        Some(other) => return error(StatusCode::BAD_REQUEST, &format!("encoding_format {other:?}: use float or base64"), "invalid_request"),
+    };
+    if req.dimensions == Some(0) {
+        return error(StatusCode::BAD_REQUEST, "dimensions must be at least 1", "invalid_request");
+    }
+    let out = match crate::embeddings::embed(&shared, req.model.as_deref(), &texts).await {
+        Ok(o) => o,
+        Err((s, m)) => return error(s, &m, if s == StatusCode::SERVICE_UNAVAILABLE { "model_not_ready" } else { "embedding_failed" }),
+    };
+    let data: Vec<Value> = out
+        .vectors
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let v = match req.dimensions {
+                Some(d) => crate::embeddings::shorten(v, d),
+                None => v.clone(),
+            };
+            let embedding = if base64 {
+                use base64::Engine;
+                json!(base64::engine::general_purpose::STANDARD.encode(v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()))
+            } else {
+                json!(v)
+            };
+            json!({ "object": "embedding", "index": i, "embedding": embedding })
+        })
+        .collect();
+    Json(json!({ "object": "list", "data": data, "model": out.model, "usage": { "prompt_tokens": out.tokens, "total_tokens": out.tokens } })).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedding_inputs() {
+        assert_eq!(embedding_texts(&json!("hi")).unwrap(), vec!["hi"]);
+        assert_eq!(embedding_texts(&json!(["a", "b"])).unwrap(), vec!["a", "b"]);
+        assert!(embedding_texts(&json!([1, 2, 3])).unwrap_err().contains("token ids"));
+        assert!(embedding_texts(&json!([[1, 2]])).unwrap_err().contains("token ids"));
+        assert!(embedding_texts(&json!([])).is_err());
+        assert!(embedding_texts(&json!(5)).is_err());
+    }
 
     #[test]
     fn stop_strings_and_held_back_text() {

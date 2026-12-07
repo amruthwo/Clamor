@@ -72,8 +72,11 @@ between apps and versions; their documentation names them.
   Llama 3.2 1B, for example, tends to call the tool again instead of using its result; 3B and up
   do better.
 
+- `POST /v1/embeddings` with a running embedding model (Qwen3 Embedding, EmbeddingGemma): see
+  [Embedding models](embeddings.md).
+
 Not yet:
-- Images, embeddings, and `n` greater than 1.
+- Images, and `n` greater than 1.
 
 ## Good to know
 

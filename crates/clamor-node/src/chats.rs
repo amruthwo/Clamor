@@ -42,6 +42,10 @@ pub struct ChatMsg {
     /// the answer, whatever the model says about them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ToolUse>,
+    /// For replies about documents too long to read whole: which parts were read ("Read 6 of
+    /// 40 parts of report.pdf"), found by an embedding model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<String>,
 }
 
 /// One tool call in a reply.

@@ -60,6 +60,9 @@ pub struct Pipeline {
     pub tail_block: u32,
     /// The first stage reads a word table from the model file (Qwen4): it must run where the file is.
     pub table_on_disk: bool,
+    /// An embedding model: turns texts into vectors (/v1/embeddings, finding the parts of long
+    /// documents that matter); it cannot write, so chats never use it.
+    pub embedding: bool,
     pub act_dtype: ActDType,
     pub stages: Vec<PipeStage>,
     /// What to blame: the first *cause* (a device left, a stage failed to load), else the first
@@ -354,8 +357,9 @@ pub fn stage_memory(sizes: &HashMap<String, u64>, hp: &LlamaHparams, layers: std
     // K and V per attention layer per position, at the cache's 16 bits (stage.rs: KvType::F16),
     // plus the fixed-size state of any recurrent (delta net) layers.
     let kv_per_request = hp.kv_bytes_per_pos(layers.clone(), clamor_engine_ggml::KvType::F16.bytes()) * n_ctx as u64 + hp.recurrent_bytes(layers.clone());
-    // Attention scores and softmax for one prefill chunk against the full context.
-    let chunk = clamor_engine_ggml::DEFAULT_PREFILL_CHUNK.min(n_ctx) as u64;
+    // Attention scores and softmax for one prefill chunk against the full context (embedding
+    // models take a whole text at once).
+    let chunk = if hp.embed.is_some() { n_ctx } else { clamor_engine_ggml::DEFAULT_PREFILL_CHUNK.min(n_ctx) } as u64;
     let scratch = if n_layers > 0 { 2 * chunk * n_ctx as u64 * hp.n_head as u64 * 4 } else { 0 };
     Ok(StageMemory { weights, kv_per_request, working: STAGE_OVERHEAD + scratch })
 }
@@ -782,6 +786,7 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
             n_layer: hp.n_layer,
             tail_block: hp.tail_block_start(),
             table_on_disk: hp.per_layer.ngram.is_some(),
+            embedding: hp.embed.is_some(),
             act_dtype,
             first_failure: None,
             failure_is_cause: false,
@@ -1007,7 +1012,7 @@ mod tests {
     }
 
     fn hp() -> LlamaHparams {
-        LlamaHparams { n_layer: 4, n_embd: 64, n_head: 4, n_head_kv: 2, n_ff: 128, n_vocab: 128, n_ctx_train: 64, n_rot: 16, rms_eps: 1e-5, rope_freq_base: 1e4, arch: "llama".into(), rope_neox: false, head_dim: 16, ssm: None, moe: None, scales: clamor_engine_ggml::Scales::default(), per_layer: Default::default() }
+        LlamaHparams { n_layer: 4, n_embd: 64, n_head: 4, n_head_kv: 2, n_ff: 128, n_vocab: 128, n_ctx_train: 64, n_rot: 16, rms_eps: 1e-5, rope_freq_base: 1e4, arch: "llama".into(), rope_neox: false, head_dim: 16, ssm: None, moe: None, scales: clamor_engine_ggml::Scales::default(), per_layer: Default::default(), embed: None }
     }
 
     fn sizes() -> HashMap<String, u64> {
@@ -1021,6 +1026,15 @@ mod tests {
             }
         }
         s
+    }
+
+    #[test]
+    fn an_embedding_model_needs_room_for_a_whole_text() {
+        let mut h = hp();
+        let chat = stage_memory(&sizes(), &h, 0..4, true, 2048).unwrap();
+        h.embed = Some(clamor_engine_ggml::EmbedHparams { pooling: clamor_engine_ggml::Pooling::Last, bidirectional: false });
+        let embed = stage_memory(&sizes(), &h, 0..4, true, 2048).unwrap();
+        assert_eq!(embed.working - chat.working, 2 * (2048 - 512) * 2048 * 4 * 4, "scores for 2048 tokens at once, not 512");
     }
 
     #[test]
@@ -1147,7 +1161,7 @@ mod tests {
     #[test]
     fn failure_blames_the_cause_not_the_knock_on_effects() {
         let st = |n: &str| PipeStage { node: id(n), layer_start: 0, layer_end: 0, addr: String::new(), status: StageStatus::Loading, need_bytes: 0, device: None, ms: None, sent_max: None };
-        let mut p = Pipeline { model: "m".into(), epoch: 2, n_ctx: 8, n_layer: 4, tail_block: 4, table_on_disk: false, act_dtype: ActDType::F16, stages: vec![st("c"), st("a"), st("b")], first_failure: None, failure_is_cause: false, tokenizer: None, local_stats: None, tokenizer_note: None, head: None, local: None, local_exec: None, rings: Vec::new(), model_id: None, spec: None, request_settings: false, group: 2, speed_hint: 0.0, stages_stopped: false, local_path: None, request: None, blamed: None, note: None, retried: false, draft_model: None, drafting: false };
+        let mut p = Pipeline { model: "m".into(), epoch: 2, n_ctx: 8, n_layer: 4, tail_block: 4, table_on_disk: false, embedding: false, act_dtype: ActDType::F16, stages: vec![st("c"), st("a"), st("b")], first_failure: None, failure_is_cause: false, tokenizer: None, local_stats: None, tokenizer_note: None, head: None, local: None, local_exec: None, rings: Vec::new(), model_id: None, spec: None, request_settings: false, group: 2, speed_hint: 0.0, stages_stopped: false, local_path: None, request: None, blamed: None, note: None, retried: false, draft_model: None, drafting: false };
         p.mark_failed(2, 0, None, "ring broken: tail link closed".into(), false);
         p.mark_failed(2, 1, Some(&id("a")), "upstream link closed".into(), false);
         assert_eq!(p.failure().as_deref(), Some("stage 0 (c): ring broken: tail link closed"), "only knock-on effects so far: the first");

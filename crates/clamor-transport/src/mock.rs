@@ -180,6 +180,7 @@ mod tests {
             match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("timed out waiting for the pipeline") {
                 Some(Event::Token { id, .. }) => toks.push(id),
                 Some(Event::Done(r)) => return (toks, r),
+                Some(Event::Vector(_)) => panic!("the mock makes no vectors"),
                 None => panic!("event channel closed without Done"),
             }
         }

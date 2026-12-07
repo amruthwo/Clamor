@@ -6,6 +6,8 @@ mod auth;
 mod build_info;
 mod cache;
 mod chats;
+pub mod embeddings;
+mod docsearch;
 mod coordinator;
 mod dashproxy;
 mod discovery;

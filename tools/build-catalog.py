@@ -72,7 +72,12 @@ MODELS = [
     ("qwen2.5-7b", "Qwen2.5 7B Instruct", "Alibaba Qwen", "Apache-2.0", "Strong for its size: writing, reasoning, many languages.", "bartowski/Qwen2.5-7B-Instruct-GGUF", []),
     ("gemma-3-4b", "Gemma 3 4B", "Google", "Gemma Terms of Use", "Small all-rounder (it can read pictures, but Clamor can't show it any yet).", "bartowski/google_gemma-3-4b-it-GGUF", ["vision"]),
     ("gemma-3-12b", "Gemma 3 12B", "Google", "Gemma Terms of Use", "Strong all-rounder (it can read pictures, but Clamor can't show it any yet).", "bartowski/google_gemma-3-12b-it-GGUF", ["vision"]),
-    ("nomic-embed-text-1.5", "Nomic Embed Text v1.5", "Nomic AI", "Apache-2.0", "Turns text into vectors for search (not a chat model).", "nomic-ai/nomic-embed-text-v1.5-GGUF", ["embedding"]),
+    # Embedding models: they turn text into vectors for search (/v1/embeddings, long documents in
+    # chats); they cannot chat.
+    ("embeddinggemma-300m", "EmbeddingGemma 300M", "Google", "Gemma Terms of Use", "Tiny and fast search vectors, 100+ languages; runs on a phone (not a chat model).", "ggml-org/embeddinggemma-300M-GGUF", ["embedding"]),
+    ("qwen3-embedding-0.6b", "Qwen3 Embedding 0.6B", "Alibaba Qwen", "Apache-2.0", "Small, strong search vectors for text and code, 100+ languages (not a chat model).", "Qwen/Qwen3-Embedding-0.6B-GGUF", ["embedding"]),
+    ("qwen3-embedding-4b", "Qwen3 Embedding 4B", "Alibaba Qwen", "Apache-2.0", "More accurate search vectors for text and code (not a chat model).", "Qwen/Qwen3-Embedding-4B-GGUF", ["embedding"]),
+    ("qwen3-embedding-8b", "Qwen3 Embedding 8B", "Alibaba Qwen", "Apache-2.0", "The most accurate search vectors here (not a chat model).", "Qwen/Qwen3-Embedding-8B-GGUF", ["embedding"]),
 ]
 
 
@@ -189,7 +194,8 @@ def main():
         if "<think>" in tmpl or "enable_thinking" in tmpl or "reasoning_effort" in tmpl:
             caps.add("thinking")
         if a("pooling_type") is not None or arch in ("bert", "nomic-bert"):
-            caps.add("embedding")
+            # Only vectors: its chat template (Qwen3-Embedding keeps Qwen3's) is never used.
+            caps = {"embedding"}
         n_head, n_head_kv, n_embd = a("attention.head_count", 0), a("attention.head_count_kv"), a("embedding_length", 0)
         head_kv = n_head_kv if isinstance(n_head_kv, int) else n_head
         out.append({

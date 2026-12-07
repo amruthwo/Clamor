@@ -2085,3 +2085,148 @@ fn a_draft_model_speeds_up_a_split_model() {
     assert_eq!(http(portal, "POST", "/api/pipeline/draft", Some(json!({ "on": false }))).0, 200);
     assert_eq!(reply(), with_draft, "the same reply without the draft");
 }
+
+/// An embedding model (EmbeddingGemma's shape: attention both ways, mean pooling, start and end
+/// tokens) split across two devices answers /v1/embeddings with numpy's vectors, shortens them
+/// when asked, and is never used for chat.
+#[test]
+fn an_embedding_model_answers_v1_embeddings() {
+    let dir = std::env::temp_dir().join(format!("clamor-node-embed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+    let model = dir.join("emb.gguf").display().to_string();
+    let texts = ["hello world", "a cat sat on the mat"];
+    // Byte vocabulary: byte b is token b; 256 starts a text and 258 ends it.
+    let ids = |t: &str| std::iter::once(256u32).chain(t.bytes().map(u32::from)).chain(std::iter::once(258)).collect::<Vec<u32>>();
+    let py = |args: Vec<String>| Command::new("python3").args(&args).output().map(|o| o.status.success()).unwrap_or(false);
+    let mut ok = py(vec![format!("{tools}/gen_tiny_llama.py"), model.clone(), "--layers".into(), "8".into(), "--arch".into(), "gemma3".into(), "--embed".into(), "--bytes-vocab".into(), "--ctx".into(), "64".into()]);
+    for (i, t) in texts.iter().enumerate() {
+        ok = ok && py(vec![format!("{tools}/ref_forward.py"), model.clone(), dir.join(format!("r{i}.npz")).display().to_string(), "--tokens".into(), ids(t).iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","), "--raw".into(), dir.join(format!("ref{i}")).display().to_string()]);
+    }
+    if !ok {
+        assert!(std::env::var("CLAMOR_REQUIRE_PY").as_deref() != Ok("1"), "python3 with numpy+gguf is required");
+        return;
+    }
+    let want: Vec<Vec<f32>> = (0..texts.len()).map(|i| std::fs::read(dir.join(format!("ref{i}/logits.f32"))).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()).collect();
+    let models = dir.display().to_string();
+    let (ctrl, portal, data) = (free_port(), free_port(), free_port_run(4));
+    let (ctrl_s, portal_s, data_s) = (format!("127.0.0.1:{ctrl}"), format!("127.0.0.1:{portal}"), data.to_string());
+    let coord = spawn(&dir, "coordinator", &["coordinator", "--swarm", "t", "--passphrase", "tiny-test-words", "--id", "coord", "--bind", &ctrl_s, "--portal", &portal_s, "--models", &models, "--data-port", &data_s, "--quick-bench", "--no-update-check", "--config-dir", &cfg_dir(&dir, "coordinator"), "--participation", "full", "--allow-battery"]);
+    wait_for("the portal", Duration::from_secs(120), &[&coord], || TcpStream::connect(("127.0.0.1", portal)).is_ok());
+    let a = spawn(&dir, "a", &["join", &ctrl_s, "--passphrase", "tiny-test-words", "--id", "a", "--models", &models, "--no-update-check", "--config-dir", &cfg_dir(&dir, "a"), "--participation", "full", "--allow-battery"]);
+    let all = [&coord, &a];
+    wait_for("a's muster", Duration::from_secs(120), &all, || {
+        let (_, r) = http(portal, "GET", "/api/roster", None);
+        r["nodes"].as_array().is_some_and(|ns| ns.iter().any(|n| n["id"] == "a" && n["state"] == "ready"))
+    });
+    // Nothing runs yet: a clear answer, not a hang.
+    let (st, r) = http(portal, "POST", "/v1/embeddings", Some(json!({ "input": "x" })));
+    assert_eq!(st, 503, "{r}");
+    let (st, r) = http(portal, "POST", "/api/pipeline", Some(json!({ "model": "emb.gguf", "ctx": 64, "stages": [{ "node": "coord", "layers": [0, 3] }, { "node": "a", "layers": [3, 8] }] })));
+    assert_eq!(st, 200, "{r}");
+    wait_for("the model", Duration::from_secs(180), &all, || {
+        let (_, r) = http(portal, "GET", "/api/pipeline", None);
+        assert!(r["failure"].is_null(), "pipeline failed: {r}");
+        r["ready"] == true
+    });
+    let (st, r) = http(portal, "POST", "/v1/embeddings", Some(json!({ "model": "emb", "input": texts })));
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["model"], "emb");
+    assert_eq!(r["usage"]["prompt_tokens"], texts.iter().map(|t| ids(t).len()).sum::<usize>(), "start and end tokens counted");
+    for (i, w) in want.iter().enumerate() {
+        assert_eq!(r["data"][i]["index"], i);
+        let got: Vec<f32> = r["data"][i]["embedding"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap() as f32).collect();
+        let err = got.iter().zip(w).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(got.len() == w.len() && err < 2e-3, "text {i}: err {err}");
+    }
+    // Shorter vectors, still length 1; base64 is 4 bytes per number.
+    let (_, r) = http(portal, "POST", "/v1/embeddings", Some(json!({ "input": "hello world", "dimensions": 16 })));
+    let short: Vec<f64> = r["data"][0]["embedding"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+    assert_eq!(short.len(), 16);
+    assert!((short.iter().map(|x| x * x).sum::<f64>() - 1.0).abs() < 1e-4);
+    let (_, r) = http(portal, "POST", "/v1/embeddings", Some(json!({ "input": ["hello world"], "encoding_format": "base64" })));
+    assert_eq!(r["data"][0]["embedding"].as_str().unwrap().len(), (64 * 4usize).div_ceil(3) * 4);
+    // Token ids from another model's tokenizer are refused with a hint.
+    let (st, r) = http(portal, "POST", "/v1/embeddings", Some(json!({ "input": [[1, 2, 3]] })));
+    assert_eq!(st, 400, "{r}");
+    // It cannot write: chats are refused, not answered with garbage.
+    let (st, r) = http(portal, "POST", "/v1/chat/completions", Some(json!({ "model": "emb", "messages": [{ "role": "user", "content": "hi" }] })));
+    assert_eq!(st, 400, "{r}");
+    assert!(r["error"]["message"].as_str().unwrap().contains("embedding model"), "{r}");
+    let (_, o) = http(portal, "GET", "/api/overview", None);
+    assert_eq!(o["models"][0]["embedding"], true, "{o}");
+    let (st, r) = http(portal, "POST", "/api/chats/group/model", Some(json!({ "model": "emb" })));
+    assert_eq!(st, 400, "a chat cannot pick it: {r}");
+}
+
+/// A document far longer than the chat model's context: alone it cannot be answered; with an
+/// embedding model running beside it, the parts that match the question are kept, the reply is
+/// written, and it says what was read.
+#[test]
+fn long_documents_are_searched_with_an_embedding_model() {
+    let dir = std::env::temp_dir().join(format!("clamor-node-docsearch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+    let template = dir.join("template.jinja");
+    std::fs::write(&template, "{% for m in messages %}{{ m.content }}{% endfor %}").unwrap();
+    let py = |args: Vec<String>| Command::new("python3").args(&args).output().map(|o| o.status.success()).unwrap_or(false);
+    let ok = py(vec![format!("{tools}/gen_tiny_llama.py"), dir.join("chat.gguf").display().to_string(), "--layers".into(), "2".into(), "--bytes-vocab".into(), "--ctx".into(), "4096".into(), "--template".into(), template.display().to_string()])
+        && py(vec![format!("{tools}/gen_tiny_llama.py"), dir.join("emb.gguf").display().to_string(), "--layers".into(), "2".into(), "--arch".into(), "gemma3".into(), "--embed".into(), "--bytes-vocab".into(), "--ctx".into(), "4096".into()]);
+    if !ok {
+        assert_ne!(std::env::var("CLAMOR_REQUIRE_PY").as_deref(), Ok("1"), "python3 with numpy+gguf is required (CLAMOR_REQUIRE_PY=1)");
+        return;
+    }
+    let models = dir.display().to_string();
+    let (ctrl, portal, data) = (free_port(), free_port(), free_port_run(8));
+    let (ctrl_s, portal_s, data_s) = (format!("127.0.0.1:{ctrl}"), format!("127.0.0.1:{portal}"), data.to_string());
+    let coord = spawn(&dir, "coordinator", &["coordinator", "--swarm", "t", "--passphrase", "tiny-test-words", "--id", "coord", "--bind", &ctrl_s, "--portal", &portal_s, "--models", &models, "--data-port", &data_s, "--quick-bench", "--no-update-check", "--config-dir", &cfg_dir(&dir, "coordinator"), "--participation", "full", "--allow-battery"]);
+    wait_for("the portal", Duration::from_secs(120), &[&coord], || TcpStream::connect(("127.0.0.1", portal)).is_ok());
+    wait_for("the coordinator's muster", Duration::from_secs(120), &[&coord], || {
+        let (_, r) = http(portal, "GET", "/api/roster", None);
+        r["nodes"].as_array().is_some_and(|ns| ns.iter().any(|n| n["id"] == "coord" && n["state"] == "ready"))
+    });
+    let start = |body: Value| {
+        let (st, r) = http(portal, "POST", "/api/pipeline", Some(body));
+        assert_eq!(st, 200, "{r}");
+        wait_for("the models", Duration::from_secs(180), &[&coord], || {
+            let (_, o) = http(portal, "GET", "/api/overview", None);
+            o["models"].as_array().is_some_and(|ms| !ms.is_empty() && ms.iter().all(|m| m["state"] == "ready"))
+        });
+    };
+    start(json!({ "model": "chat.gguf", "ctx": 4096 }));
+    // About 9000 bytes (one token each): more than twice the chat model's room for a prompt.
+    let doc: String = (0..150).map(|i| format!("Line {i}: the quick brown fox jumps over the lazy dog.\n")).collect();
+    let message = format!("Which line mentions line 42?\n\n--- file: notes.txt ---\n{}\n--- end of notes.txt ---", doc.trim_end());
+    let (_, c) = http(portal, "POST", "/api/chats", None);
+    let chat = c["id"].as_str().unwrap().to_string();
+    let (st, _, done) = chat_send(portal, &chat, &message);
+    assert_eq!(st, 200);
+    assert!(done["error"].as_str().is_some_and(|e| e.contains("longer than")), "without an embedding model it cannot fit: {done}");
+    start(json!({ "model": "emb.gguf", "ctx": 2048, "add": true }));
+    let (_, c) = http(portal, "POST", "/api/chats", None);
+    let chat = c["id"].as_str().unwrap().to_string();
+    let (st, lines, done) = chat_send(portal, &chat, &message);
+    assert_eq!(st, 200, "{lines:?}");
+    assert!(done["error"].is_null(), "{done}");
+    let read = done["read"].as_str().unwrap_or_else(|| panic!("no note of what was read: {done}"));
+    assert!(read.starts_with("Read ") && read.ends_with(" parts of notes.txt"), "{read}");
+    // While reading, the reply says so (the stream starts before the document is read).
+    assert!(lines.iter().any(|l| l["status"].as_str().is_some_and(|s| s.starts_with("Reading notes.txt: "))), "{lines:?}");
+    // Read ahead when attached: a second document starts being read before any question.
+    let other: String = (0..120).map(|i| format!("Entry {i}: a different text about birds and boats.\n")).collect();
+    let (st, r) = http(portal, "POST", "/api/docsearch/read", Some(json!({ "text": other.trim_end() })));
+    assert_eq!(st, 200, "{r}");
+    assert!(r["pieces"].as_u64().is_some_and(|n| n > 1), "{r}");
+    let (_, r) = http(portal, "POST", "/api/docsearch/read", Some(json!({ "text": "short" })));
+    assert_eq!(r["pieces"], 0, "short documents fit whole: {r}");
+    let (_, c) = http(portal, "POST", "/api/chats", None);
+    let chat2 = c["id"].as_str().unwrap().to_string();
+    let (_, _, done2) = chat_send(portal, &chat2, &format!("Boats?\n\n--- file: birds.txt ---\n{}\n--- end of birds.txt ---", other.trim_end()));
+    assert!(done2["error"].is_null() && done2["read"].as_str().is_some_and(|r| r.ends_with("parts of birds.txt")), "{done2}");
+    // The conversation keeps the whole document (only the model's prompt was shortened).
+    let (_, g) = http(portal, "GET", &format!("/api/chats/{chat}"), None);
+    assert_eq!(g["messages"][0]["content"].as_str(), Some(message.as_str()));
+    assert_eq!(g["messages"][1]["read"].as_str(), Some(read));
+}

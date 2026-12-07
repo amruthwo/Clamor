@@ -50,7 +50,7 @@ fn opts(device: usize, n_ctx: u32, chunk: u32, kv: KvType, embed: Option<bool>) 
 fn last_logits(o: LlamaOutput, vocab: usize) -> Vec<f32> {
     match o {
         LlamaOutput::Logits(l) => l[l.len() - vocab..].to_vec(),
-        LlamaOutput::Hidden(_) => panic!("expected logits"),
+        LlamaOutput::Hidden(_) | LlamaOutput::Embedding(_) => panic!("expected logits"),
     }
 }
 

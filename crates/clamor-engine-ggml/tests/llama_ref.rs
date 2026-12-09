@@ -1099,3 +1099,102 @@ fn qwen3vl_pictures_match_reference() {
     assert!(e < GELU_TOL, "next word: err {e}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Gemma 4 pictures: its own encoder; a picture's places read padding from the per-layer table;
+/// in this tiny model (width 64, like the 12B and up) a picture's words see each other both ways
+/// on sliding layers, within the window.
+#[test]
+fn gemma4_pictures_match_reference() {
+    pictures_check("gemma4", "gemma4", 6, 2);
+}
+
+/// Qwen3.5 pictures: Qwen3-VL's encoder without deepstack rows, multi-axis RoPE in a model with
+/// recurrent layers.
+#[test]
+fn qwen35_pictures_match_reference() {
+    pictures_check("qwen35", "qwen3vl-plain", 4, 2);
+}
+
+/// A tiny model `arch` with `layers` layers and encoder `proj`: the encoder against numpy, then
+/// the model with a picture (whole, split at `cut`, in prefill chunks, the next word).
+fn pictures_check(arch: &str, proj: &str, layers: u32, cut: u32) {
+    if fixture().is_none() {
+        return;
+    }
+    let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+    let dir = std::env::temp_dir().join(format!("clamor-pictures-{arch}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = |f: &str| dir.join(f).display().to_string();
+    let py = |args: &[String]| assert!(std::process::Command::new("python3").args(args).status().unwrap().success());
+    let mut gen_v = vec![format!("{tools}/gen_tiny_vision.py"), p("v.gguf"), "--out-dim".into(), E.to_string(), "--proj".into(), proj.trim_end_matches("-plain").into()];
+    if proj.ends_with("-plain") {
+        gen_v.push("--no-deepstack".into());
+    }
+    py(&gen_v);
+    py(&[format!("{tools}/gen_tiny_llama.py"), p("m.gguf"), "--layers".into(), layers.to_string(), "--arch".into(), arch.into()]);
+
+    let mut enc = VisionEncoder::load(&p("v.gguf"), cpu(), 0).unwrap();
+    assert_eq!(enc.hp.row_width(), E as u32);
+    // A small budget keeps the tiny model's prompt short (Gemma 4's own is 280 words).
+    enc.hp.max_words = 12;
+    let img = Rgb { width: 50, height: 30, data: (0..50 * 30 * 3).map(|i| (i * 37 % 251) as u8).collect() };
+    let (px, w, h) = enc.pixels_sized(&img);
+    let (nx, ny) = enc.hp.grid(50, 30);
+    assert!(nx * ny <= 12 && nx > ny, "{nx} x {ny}");
+    let raw = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    std::fs::write(p("px.f32"), raw(&px)).unwrap();
+    py(&[format!("{tools}/ref_vision.py"), p("v.gguf"), p("px.f32"), p("rows.f32"), w.to_string(), h.to_string()]);
+    let want_rows = read_f32(dir.join("rows.f32"));
+    let rows = enc.encode(&img).unwrap();
+    assert_eq!(rows.len(), want_rows.len());
+    let scale = want_rows.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let err = rows.iter().zip(&want_rows).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max) / scale;
+    assert!(err < 5e-3, "encoder: relative err {err}");
+
+    let (at, n_pic) = (2u32, nx * ny);
+    let mut toks: Vec<u32> = vec![1, 5];
+    toks.extend(std::iter::repeat_n(3u32, n_pic as usize));
+    toks.extend([9, 23, 42, 7]);
+    std::fs::write(p("pic.f32"), raw(&rows)).unwrap();
+    let reference = |toks: &[u32], out: &str| {
+        let ts = toks.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
+        py(&[format!("{tools}/ref_forward.py"), p("m.gguf"), p("r.npz"), "--tokens".into(), ts, "--raw".into(), p(out), "--pictures".into(), p("pic.f32"), "--picture-at".into(), at.to_string(), "--grid".into(), format!("{nx},{ny}")]);
+        read_f32(dir.join(out).join("logits.f32"))
+    };
+    let want = reference(&toks, "first");
+    let o = || StageOptions { device: cpu(), n_ctx: 32, ..Default::default() };
+    let pic = || vec![PictureRows { at, rows: rows.clone() }];
+    let rel = |got: &[f32], want: &[f32]| max_err(got, want) / want.iter().fold(1f32, |m, v| m.max(v.abs()));
+    let check = |got: &[f32], what: &str| {
+        let e = rel(got, &want);
+        assert!(e < GELU_TOL, "{what}: relative err {e}");
+    };
+    let mut whole = LlamaStage::load(&p("m.gguf"), 0..layers, o()).unwrap();
+    whole.set_grids(1, vec![(at, nx, ny)]);
+    whole.set_pictures(1, pic()).unwrap();
+    check(&logits(whole.forward(1, 0, LlamaInput::Tokens(&toks)).unwrap()), "whole");
+    let plain = logits(whole.forward(2, 0, LlamaInput::Tokens(&toks)).unwrap());
+    assert!(rel(&plain, &want) > 1e-2, "the picture made no difference");
+
+    // Split: the second device gets the picture's place and grid.
+    let mut a = LlamaStage::load(&p("m.gguf"), 0..cut, o()).unwrap();
+    let mut b = LlamaStage::load(&p("m.gguf"), cut..layers, o()).unwrap();
+    a.set_grids(1, vec![(at, nx, ny)]);
+    a.set_pictures(1, pic()).unwrap();
+    b.set_grids(1, vec![(at, nx, ny)]);
+    b.set_spans(1, vec![at..at + n_pic]);
+    let h = hidden(a.forward(1, 0, LlamaInput::Tokens(&toks)).unwrap());
+    check(&logits(b.forward(1, 0, LlamaInput::Hidden(&h)).unwrap()), "split");
+
+    let mut small = LlamaStage::load(&p("m.gguf"), 0..layers, StageOptions { prefill_chunk: 4, ..o() }).unwrap();
+    small.set_grids(1, vec![(at, nx, ny)]);
+    small.set_pictures(1, pic()).unwrap();
+    check(&logits(small.forward(1, 0, LlamaInput::Tokens(&toks)).unwrap()), "chunks of 4");
+    let mut seq = toks.clone();
+    seq.push(11);
+    let next = reference(&seq, "next");
+    let got = logits(small.forward(1, toks.len() as u32, LlamaInput::Tokens(&[11])).unwrap());
+    let e = rel(&got, &next[toks.len() * V..]);
+    assert!(e < GELU_TOL, "next word: relative err {e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

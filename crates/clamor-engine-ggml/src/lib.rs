@@ -28,7 +28,7 @@ pub use devices::{list_devices, DeviceInfo, DeviceKind};
 pub const CPU_DEVICE: usize = usize::MAX;
 pub use executor::{decode_acts, encode_acts, NON_FINITE, ExecutorOptions, GgmlExecutor, ModelDrafter, PartExecutor, Sampling, SharedExecutor};
 pub use gguf::{GgufFile, GgufTensorInfo, SlicePlan};
-pub use llama::{EmbedHparams, Pooling, MoeHparams, Ngram, PerLayer, Scales, SsmHparams, plan_stage_slice, stage_tensors, stage_tensors_with, DEFAULT_PREFILL_CHUNK, KvType, LlamaHparams, LlamaInput, LlamaOutput, LlamaStage, Logits, PictureRows, StageOptions};
+pub use llama::{EmbedHparams, Pooling, MoeHparams, Ngram, PerLayer, Scales, SsmHparams, plan_stage_slice, stage_tensors, stage_tensors_with, DEFAULT_PREFILL_CHUNK, KvType, LlamaHparams, LlamaInput, LlamaOutput, LlamaStage, Logits, PictureAttention, PictureRows, StageOptions};
 pub use smoke::{matmul_check, matmul_gflops, mem_bandwidth_gbps, MatmulReport};
 pub use vision::{Projector, Rgb, VisionEncoder, VisionHparams};
 pub use tokenizer::{supports_pre, token_type, StreamDecoder, Tokenizer};

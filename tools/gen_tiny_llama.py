@@ -32,7 +32,7 @@ p.add_argument("--bytes-vocab", action="store_true",
                help="add a byte-level BPE tokenizer: the 256 byte tokens + ChatML specials, no merges (vocab 259)")
 p.add_argument("--embed", action="store_true", help="an embedding model: qwen3 -> last-token pooling (as Qwen3-Embedding), gemma3 -> gemma-embedding (EmbeddingGemma: both ways, mean pooling, dense_2/dense_3); no output.weight")
 p.add_argument("--image-tokens", action="store_true",
-               help="with --bytes-vocab: also the picture tokens (vocab 262): Gemma 3's <start_of_image>, <end_of_image>, <image_soft_token>; qwen3vl's <|vision_start|>, <|vision_end|>, <|image_pad|>")
+               help="with --bytes-vocab: also the picture tokens (vocab 262): Gemma 3's <start_of_image>, <end_of_image>, <image_soft_token>; qwen3vl's and qwen35's <|vision_start|>, <|vision_end|>, <|image_pad|>; gemma4's <|image>, <image|>, <|image|>")
 p.add_argument("--template", help="a file holding a chat template to store as tokenizer.chat_template")
 a = p.parse_args()
 assert not a.embed or a.arch in ("qwen3", "gemma3"), "--embed is for qwen3 or gemma3"
@@ -81,7 +81,8 @@ def add_bytes_vocab(wr):
             enc[b] = chr(255 + n)
     tokens = [enc[b] for b in range(256)] + ["<|endoftext|>", "<|im_start|>", "<|im_end|>"]
     if a.image_tokens:
-        tokens += ["<|vision_start|>", "<|vision_end|>", "<|image_pad|>"] if a.arch == "qwen3vl" else ["<start_of_image>", "<end_of_image>", "<image_soft_token>"]
+        tokens += {"qwen3vl": ["<|vision_start|>", "<|vision_end|>", "<|image_pad|>"], "qwen35": ["<|vision_start|>", "<|vision_end|>", "<|image_pad|>"],
+                   "gemma4": ["<|image>", "<image|>", "<|image|>"]}.get(a.arch, ["<start_of_image>", "<end_of_image>", "<image_soft_token>"])
     wr.add_tokenizer_model("gpt2")
     wr.add_tokenizer_pre("gpt2")
     wr.add_token_list(tokens)
@@ -99,7 +100,7 @@ def gemma4(a):
     of the last earlier layer of their kind; a per-layer embedding (8 wide) is added to every
     layer; widths differ per layer. --moe (26B-A4B): 8 experts (2 used) beside the dense block,
     KV heads per layer, and full layers without v (v is k's projection)."""
-    L, E, H, V, PD, HS, HF = a.layers, 64, 4, 259 if a.bytes_vocab else 128, 8, 16, 32
+    L, E, H, V, PD, HS, HF = a.layers, 64, 4, (262 if a.image_tokens else 259) if a.bytes_vocab else 128, 8, 16, 32
     sliding = [i % 3 < 2 for i in range(L)]
     kvh = [2 if s else 1 for s in sliding] if a.moe else [2] * L
     ff = [96] * L if a.moe else [128 if i < L // 2 else 192 for i in range(L)]
@@ -383,6 +384,9 @@ if Q35:
     wr.add_uint32(f"{a.arch}.ssm.time_step_rank", NV)
     wr.add_uint32(f"{a.arch}.ssm.inner_size", VD)
     wr.add_uint32(f"{a.arch}.full_attention_interval", INTERVAL)
+    # Multi-axis RoPE as Qwen3.5's [11, 11, 10]: the 4 rotated pairs over time, height, width
+    # (text has the same position on each, so this changes nothing without pictures).
+    wr.add_array(f"{a.arch}.rope.dimension_sections", [2, 1, 1, 0])
     wr.add_uint32(f"{a.arch}.nextn_predict_layers", 1)
 if a.arch == "gpt-oss":
     # YaRN over 4096 tokens (factor 32), and a sliding window of 3 on even layers (the real one

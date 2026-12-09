@@ -29,20 +29,20 @@ HELPERS = ("mmproj", "mtp-", "dflash", "dspark", "imatrix", "draft")
 MODELS = [
     # Small: one laptop or phone.
     ("smollm2-360m", "SmolLM2 360M Instruct", "Hugging Face", "Apache-2.0", "Tiny and very fast; good for trying Clamor out.", "HuggingFaceTB/SmolLM2-360M-Instruct-GGUF", []),
-    ("qwen3.5-0.8b", "Qwen3.5 0.8B", "Alibaba Qwen", "Apache-2.0", "Tiny and quick, with tools and switchable thinking.", "unsloth/Qwen3.5-0.8B-GGUF", []),
+    ("qwen3.5-0.8b", "Qwen3.5 0.8B", "Alibaba Qwen", "Apache-2.0", "Tiny and quick, with tools and switchable thinking.", "unsloth/Qwen3.5-0.8B-GGUF", ["vision"]),
     ("lfm2.5-1.2b", "LFM2.5 1.2B Instruct", "Liquid AI", "LFM Open License v1.0", "Small and very fast, even on a phone; uses tools.", "LiquidAI/LFM2.5-1.2B-Instruct-GGUF", []),
     ("llama-3.2-1b", "Llama 3.2 1B Instruct", "Meta", "Llama 3.2 Community License", "Small and quick all-rounder.", "bartowski/Llama-3.2-1B-Instruct-GGUF", []),
     ("hunyuan-1.8b", "Hunyuan 1.8B Instruct", "Tencent", "Tencent Hunyuan Community License (not valid in the EU, UK or South Korea)", "Small model that thinks before answering; uses tools.", "bartowski/tencent_Hunyuan-1.8B-Instruct-GGUF", []),
-    ("qwen3.5-2b", "Qwen3.5 2B", "Alibaba Qwen", "Apache-2.0", "Small and quick, with tools and switchable thinking.", "unsloth/Qwen3.5-2B-GGUF", []),
+    ("qwen3.5-2b", "Qwen3.5 2B", "Alibaba Qwen", "Apache-2.0", "Small and quick, with tools and switchable thinking.", "unsloth/Qwen3.5-2B-GGUF", ["vision"]),
     ("qwen3-vl-2b", "Qwen3-VL 2B Instruct", "Alibaba Qwen", "Apache-2.0", "Small and quick; looks at pictures and reads text in them.", "Qwen/Qwen3-VL-2B-Instruct-GGUF", ["vision"]),
-    ("gemma-4-e2b", "Gemma 4 E2B", "Google", "Apache-2.0", "Made for phones and laptops; thinks when asked, uses tools.", "unsloth/gemma-4-E2B-it-GGUF", []),
+    ("gemma-4-e2b", "Gemma 4 E2B", "Google", "Apache-2.0", "Made for phones and laptops; thinks when asked, uses tools.", "unsloth/gemma-4-E2B-it-GGUF", ["vision"]),
     ("llama-3.2-3b", "Llama 3.2 3B Instruct", "Meta", "Llama 3.2 Community License", "A good everyday model for one laptop.", "bartowski/Llama-3.2-3B-Instruct-GGUF", []),
     ("smollm3-3b", "SmolLM3 3B", "Hugging Face", "Apache-2.0", "Small, fully open model with switchable thinking and tools.", "ggml-org/SmolLM3-3B-GGUF", []),
     ("phi-4-mini", "Phi-4 mini Instruct", "Microsoft", "MIT", "Small and good at reasoning and maths; uses tools.", "unsloth/Phi-4-mini-instruct-GGUF", []),
-    ("qwen3.5-4b", "Qwen3.5 4B", "Alibaba Qwen", "Apache-2.0", "Strong small model with tools and switchable thinking.", "unsloth/Qwen3.5-4B-GGUF", []),
+    ("qwen3.5-4b", "Qwen3.5 4B", "Alibaba Qwen", "Apache-2.0", "Strong small model with tools and switchable thinking.", "unsloth/Qwen3.5-4B-GGUF", ["vision"]),
     ("qwen3-4b-2507", "Qwen3 4B Instruct 2507", "Alibaba Qwen", "Apache-2.0", "Strong small model that answers straight away; uses tools.", "lmstudio-community/Qwen3-4B-Instruct-2507-GGUF", []),
     ("qwen3-vl-4b", "Qwen3-VL 4B Instruct", "Alibaba Qwen", "Apache-2.0", "Looks at pictures, screenshots and documents; uses tools.", "Qwen/Qwen3-VL-4B-Instruct-GGUF", ["vision"]),
-    ("gemma-4-e4b", "Gemma 4 E4B", "Google", "Apache-2.0", "Capable for its size; thinks when asked, uses tools.", "unsloth/gemma-4-E4B-it-GGUF", []),
+    ("gemma-4-e4b", "Gemma 4 E4B", "Google", "Apache-2.0", "Capable for its size; thinks when asked, uses tools.", "unsloth/gemma-4-E4B-it-GGUF", ["vision"]),
     ("qwen2.5-coder-7b", "Qwen2.5 Coder 7B Instruct", "Alibaba Qwen", "Apache-2.0", "Writes and explains code; good for completion as you type.", "bartowski/Qwen2.5-Coder-7B-Instruct-GGUF", ["code"]),
     # Medium: one strong device, or two.
     ("hunyuan-7b", "Hunyuan 7B Instruct", "Tencent", "Tencent Hunyuan Community License (not valid in the EU, UK or South Korea)", "Thinks before answering; long context, uses tools.", "bartowski/tencent_Hunyuan-7B-Instruct-GGUF", []),
@@ -50,7 +50,7 @@ MODELS = [
     ("qwen3-vl-8b", "Qwen3-VL 8B Instruct", "Alibaba Qwen", "Apache-2.0", "Strong at pictures, charts and documents; uses tools.", "Qwen/Qwen3-VL-8B-Instruct-GGUF", ["vision"]),
     ("granite-4.2-8b", "Granite 4.2 8B", "IBM", "Apache-2.0", "Business-minded all-rounder with tools and thinking.", "lmstudio-community/granite-4.2-8b-GGUF", []),
     ("lfm2.5-8b-a1b", "LFM2.5 8B-A1B", "Liquid AI", "LFM Open License v1.0", "Mixture of experts: an 8B model as quick as a 1B one.", "LiquidAI/LFM2.5-8B-A1B-GGUF", []),
-    ("qwen3.5-9b", "Qwen3.5 9B", "Alibaba Qwen", "Apache-2.0", "Tools and switchable thinking; noticeably smarter.", "unsloth/Qwen3.5-9B-GGUF", []),
+    ("qwen3.5-9b", "Qwen3.5 9B", "Alibaba Qwen", "Apache-2.0", "Tools and switchable thinking; noticeably smarter.", "unsloth/Qwen3.5-9B-GGUF", ["vision"]),
     ("deepseek-r1-distill-qwen-7b", "DeepSeek R1 Distill Qwen 7B", "DeepSeek", "MIT", "Thinks step by step before answering.", "bartowski/DeepSeek-R1-Distill-Qwen-7B-GGUF", ["thinking"]),
     ("gemma-4-12b", "Gemma 4 12B", "Google", "Apache-2.0", "Strong all-rounder; thinks when asked, uses tools.", "unsloth/gemma-4-12B-it-GGUF", []),
     ("phi-4", "Phi-4", "Microsoft", "MIT", "Good at reasoning, maths and code.", "unsloth/phi-4-GGUF", []),
@@ -60,14 +60,14 @@ MODELS = [
     ("mistral-small-3.2", "Mistral Small 3.2 24B Instruct", "Mistral AI", "Apache-2.0", "Fast, capable mid-size model; uses tools.", "unsloth/Mistral-Small-3.2-24B-Instruct-2506-GGUF", []),
     ("devstral-small", "Devstral Small 2507", "Mistral AI", "Apache-2.0", "Made for coding agents: reads code, uses tools.", "unsloth/Devstral-Small-2507-GGUF", ["code"]),
     ("lfm2.5-24b-a2b", "LFM2.5 24B-A2B", "Liquid AI", "LFM Open License v1.0", "Mixture of experts: big knowledge, small-model speed.", "LiquidAI/LFM2.5-24B-A2B-GGUF", []),
-    ("gemma-4-26b-a4b", "Gemma 4 26B-A4B", "Google", "Apache-2.0", "Mixture of experts: strong and quick; thinks when asked, uses tools.", "unsloth/gemma-4-26B-A4B-it-GGUF", []),
-    ("qwen3.6-27b", "Qwen3.6 27B", "Alibaba Qwen", "Apache-2.0", "Very capable; tools and switchable thinking.", "unsloth/Qwen3.6-27B-GGUF", []),
-    ("qwen3.8-27b", "Qwen3.8 27B", "Alibaba Qwen", "Apache-2.0", "Very capable; thinks (Less, Normal or More), uses tools.", "unsloth/Qwen3.8-27B-GGUF", []),
+    ("gemma-4-26b-a4b", "Gemma 4 26B-A4B", "Google", "Apache-2.0", "Mixture of experts: strong and quick; thinks when asked, uses tools.", "unsloth/gemma-4-26B-A4B-it-GGUF", ["vision"]),
+    ("qwen3.6-27b", "Qwen3.6 27B", "Alibaba Qwen", "Apache-2.0", "Very capable; tools and switchable thinking.", "unsloth/Qwen3.6-27B-GGUF", ["vision"]),
+    ("qwen3.8-27b", "Qwen3.8 27B", "Alibaba Qwen", "Apache-2.0", "Very capable; thinks (Less, Normal or More), uses tools.", "unsloth/Qwen3.8-27B-GGUF", ["vision"]),
     ("qwen3-30b-a3b-2507", "Qwen3 30B-A3B Instruct 2507", "Alibaba Qwen", "Apache-2.0", "Mixture of experts: strong, and quick once split.", "unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF", []),
     ("qwen3-coder-30b-a3b", "Qwen3 Coder 30B-A3B Instruct", "Alibaba Qwen", "Apache-2.0", "One of the best open coding models; uses tools.", "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF", ["code"]),
     ("qwen3-vl-30b-a3b", "Qwen3-VL 30B-A3B Instruct", "Alibaba Qwen", "Apache-2.0", "Mixture of experts: sees pictures, strong and quick once split.", "Qwen/Qwen3-VL-30B-A3B-Instruct-GGUF", ["vision"]),
-    ("gemma-4-31b", "Gemma 4 31B", "Google", "Apache-2.0", "Google's strongest open model; needs a well-stocked swarm.", "unsloth/gemma-4-31B-it-GGUF", []),
-    ("qwen3.6-35b-a3b", "Qwen3.6 35B-A3B", "Alibaba Qwen", "Apache-2.0", "Mixture of experts: very capable and quick for its size.", "ggml-org/Qwen3.6-35B-A3B-GGUF", []),
+    ("gemma-4-31b", "Gemma 4 31B", "Google", "Apache-2.0", "Google's strongest open model; needs a well-stocked swarm.", "unsloth/gemma-4-31B-it-GGUF", ["vision"]),
+    ("qwen3.6-35b-a3b", "Qwen3.6 35B-A3B", "Alibaba Qwen", "Apache-2.0", "Mixture of experts: very capable and quick for its size.", "ggml-org/Qwen3.6-35B-A3B-GGUF", ["vision"]),
     ("qwen4-35b-a3b", "Qwen4 35B-A3B", "Alibaba Qwen", "Apache-2.0", "Newest Qwen: thinks (Less, Normal or More), uses tools. 36 GB.", "lmstudio-community/Qwen4-35B-A3B-GGUF", []),
     ("llama-3.3-70b", "Llama 3.3 70B Instruct", "Meta", "Llama 3.3 Community License", "Large and strong; needs a swarm with lots of memory.", "bartowski/Llama-3.3-70B-Instruct-GGUF", []),
     # Older picks still worth having.
@@ -184,16 +184,18 @@ def main():
             problems.append(f"{repo}: no single-file {'/'.join(QUANTS)} GGUF")
             continue
         # Models that see pictures: their image encoder ("mmproj"), downloaded with them. f16 (the
-        # one Clamor is checked with), else whatever single file there is.
+        # one Clamor is checked with), else bf16 (also checked), else whatever there is.
         encoder = None
         if "vision" in extra:
             mm = [f for f in tree if f["type"] == "file" and "/" not in f["path"] and f["path"].lower().startswith("mmproj") and f["path"].endswith(".gguf") and "lfs" in f]
-            pick = [f for f in mm if "f16" in f["path"].lower() and "bf16" not in f["path"].lower()] or mm
+            low = lambda f: f["path"].lower()
+            pick = [f for f in mm if "f16" in low(f) and "bf16" not in low(f)] or [f for f in mm if "bf16" in low(f)] or mm
             if not pick:
                 problems.append(f"{repo}: no mmproj file for a model marked vision")
                 continue
             f = min(pick, key=lambda f: len(f["path"]))
-            encoder = {"quant": "f16", "file": f["path"], "size": f["lfs"]["size"], "sha256": f["lfs"]["oid"]}
+            quant = next((q for q in ("bf16", "f16", "f32", "q8_0") if q in low(f)), "f16")
+            encoder = {"quant": quant, "file": f["path"], "size": f["lfs"]["size"], "sha256": f["lfs"]["oid"]}
         smallest = min(files, key=lambda f: f["size"])
         try:
             kv, params = gguf_header(f"{HF}/{repo}/resolve/main/{smallest['file']}")

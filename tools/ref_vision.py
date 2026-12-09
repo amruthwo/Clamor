@@ -133,8 +133,65 @@ def encode_qwen3vl(meta, w, px, width, height):
     return np.concatenate([y] + deep_out, axis=1)
 
 
+def encode_gemma4(meta, w, px, width, height):
+    patch = int(scalar(meta, "clip.vision.patch_size"))
+    e = int(scalar(meta, "clip.vision.embedding_length"))
+    nh = int(scalar(meta, "clip.vision.attention.head_count"))
+    nl = int(scalar(meta, "clip.vision.block_count"))
+    eps = float(scalar(meta, "clip.vision.attention.layer_norm_epsilon", 1e-6))
+    k = int(scalar(meta, "clip.vision.projector.scale_factor", 3) or 3)
+    dh = e // nh
+    pw, ph = width // patch, height // patch
+    n = pw * ph
+    rms = lambda x, g=None: x / np.sqrt((x * x).mean(-1, keepdims=True) + eps) * (1 if g is None else g)
+    cols = (2 * px.astype(np.float64) - 1).reshape(3, ph, patch, pw, patch).transpose(1, 3, 0, 2, 4).reshape(n, -1)
+    x = cols @ w["v.patch_embd.weight"].reshape(e, -1).T.astype(np.float64)
+    xs, ys = np.arange(n) % pw, np.arange(n) // pw
+    tab = w["v.position_embd.weight"]  # [2, positions, e]
+    x = x + tab[0][xs] + tab[1][ys]
+    half = dh // 2
+    inv = 100.0 ** (-np.arange(half // 2) * 2.0 / half)
+
+    def rot(t):  # [n, nh, dh]: the first half by column, the second by row, NEOX pairs in each
+        out = t.copy()
+        for o, p in ((0, xs), (half, ys)):
+            ang = p[:, None] * inv
+            c, s_ = np.cos(ang)[:, None, :], np.sin(ang)[:, None, :]
+            a_, b_ = t[..., o : o + half // 2], t[..., o + half // 2 : o + half]
+            out[..., o : o + half // 2] = a_ * c - b_ * s_
+            out[..., o + half // 2 : o + half] = a_ * s_ + b_ * c
+        return out
+
+    def lin(l, name, x):
+        g = lambda s_, d: float(np.ravel(w[f"v.blk.{l}.{name}.{s_}"])[0]) if f"v.blk.{l}.{name}.{s_}" in w else d
+        x = np.clip(x, g("input_min", -np.inf), g("input_max", np.inf))
+        return np.clip(x @ w[f"v.blk.{l}.{name}.weight"].T, g("output_min", -np.inf), g("output_max", np.inf))
+
+    for l in range(nl):
+        g = lambda s_: w[f"v.blk.{l}.{s_}.weight"]
+        h = rms(x, g("ln1"))
+        q = rot(rms(lin(l, "attn_q", h).reshape(n, nh, dh), g("attn_q_norm")))
+        kk = rot(rms(lin(l, "attn_k", h).reshape(n, nh, dh), g("attn_k_norm")))
+        v = rms(lin(l, "attn_v", h).reshape(n, nh, dh))
+        out = np.empty_like(q)
+        for hd in range(nh):
+            sc = q[:, hd] @ kk[:, hd].T  # q and k are normed: no 1/sqrt(dh)
+            sc = np.exp(sc - sc.max(-1, keepdims=True))
+            out[:, hd] = (sc / sc.sum(-1, keepdims=True)) @ v[:, hd]
+        x = x + rms(lin(l, "attn_out", out.reshape(n, e)), g("attn_post_norm"))
+        h = rms(x, g("ln2"))
+        f = lin(l, "ffn_down", gelu_tanh(lin(l, "ffn_gate", h)) * lin(l, "ffn_up", h))
+        x = x + rms(f, g("ffn_post_norm"))
+    y = x.reshape(ph // k, k, pw // k, k, e).mean(axis=(1, 3)).reshape(-1, e) * np.sqrt(e)
+    if "v.std_bias" in w:
+        y = (y - w["v.std_bias"]) * w["v.std_scale"]
+    return rms(y) @ w["mm.input_projection.weight"].T
+
+
 def encode(meta, w, px, width=None, height=None):
-    proj = meta["clip.projector_type"]
+    proj = meta.get("clip.vision.projector_type") or meta["clip.projector_type"]
+    if proj == "gemma4v":
+        return encode_gemma4(meta, w, px, width, height)
     if proj == "qwen3vl_merger":
         return encode_qwen3vl(meta, w, px, width, height)
     assert proj == "gemma3", proj

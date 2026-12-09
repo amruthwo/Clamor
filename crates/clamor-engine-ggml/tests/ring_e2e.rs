@@ -742,22 +742,36 @@ async fn rings_carry_qwen_pictures() {
     rings_carry_pictures_of("qwen3vl").await;
 }
 
+/// Gemma 4 (picture words both ways on sliding layers, so the other stages need the place) and
+/// Qwen3.5 (grids through recurrent layers).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn rings_carry_gemma4_and_qwen35_pictures() {
+    rings_carry_pictures_of("gemma4").await;
+    rings_carry_pictures_of("qwen35").await;
+}
+
 async fn rings_carry_pictures_of(arch: &str) {
     if fixture().is_none() {
         return;
     }
-    let qwen = arch == "qwen3vl";
+    let qwen = arch == "qwen3vl" || arch == "qwen35";
+    let layers: u32 = if arch == "gemma4" { 6 } else { 4 };
     let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
     let dir = std::env::temp_dir().join(format!("clamor-ring-vision-{arch}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p = |f: &str| dir.join(f).display().to_string();
     let py = |args: &[String]| assert!(std::process::Command::new("python3").args(args).status().unwrap().success());
-    py(&[format!("{tools}/gen_tiny_llama.py"), p("m.gguf"), "--layers".into(), "4".into(), "--arch".into(), arch.into()]);
-    let proj = if qwen { "qwen3vl" } else { "gemma3" };
-    py(&[format!("{tools}/gen_tiny_vision.py"), p("v.gguf"), "--out-dim".into(), "64".into(), "--proj".into(), proj.into()]);
+    py(&[format!("{tools}/gen_tiny_llama.py"), p("m.gguf"), "--layers".into(), layers.to_string(), "--arch".into(), arch.into()]);
+    let proj = if qwen { "qwen3vl" } else { arch };
+    let mut gen_v = vec![format!("{tools}/gen_tiny_vision.py"), p("v.gguf"), "--out-dim".into(), "64".into(), "--proj".into(), proj.into()];
+    if arch == "qwen35" {
+        gen_v.push("--no-deepstack".into());
+    }
+    py(&gen_v);
     let mut enc = VisionEncoder::load(&p("v.gguf"), cpu(), 0).unwrap();
+    enc.hp.max_words = enc.hp.max_words.min(16);
     // Scaled up: the tiny model's own words (Gemma scales them by sqrt(width)) would drown it.
-    let (w, h) = if qwen { (70, 40) } else { (8, 8) };
+    let (w, h) = if arch == "gemma3" { (8, 8) } else { (70, 40) };
     let rows: Vec<f32> = enc.encode(&Rgb { width: w, height: h, data: (0..w * h * 3).map(|i| (i * 53 % 256) as u8).collect() }).unwrap().iter().map(|v| v * 20.0).collect();
     let (nx, ny) = enc.hp.grid(w, h);
     let n_pic = nx * ny;
@@ -768,7 +782,7 @@ async fn rings_carry_pictures_of(arch: &str) {
     let (at, n_new) = (2u32, 8usize);
 
     // In-process, the whole model, greedy.
-    let mut whole = LlamaStage::load(&p("m.gguf"), 0..4, StageOptions { device: cpu(), n_ctx: 64, ..Default::default() }).unwrap();
+    let mut whole = LlamaStage::load(&p("m.gguf"), 0..layers, StageOptions { device: cpu(), n_ctx: 64, ..Default::default() }).unwrap();
     let greedy = |s: &mut LlamaStage, req: u64| {
         let (mut out, mut input, mut pos) = (Vec::new(), prompt.clone(), 0u32);
         for _ in 0..n_new {
@@ -786,10 +800,15 @@ async fn rings_carry_pictures_of(arch: &str) {
     assert_ne!(want, greedy(&mut whole, 2), "the picture made no difference");
 
     let place = if qwen { serde_json::json!([at, at + n_pic, nx, ny]) } else { serde_json::json!([at, at + n_pic]) };
+    let splits_for: Vec<Vec<u32>> = match arch {
+        // Qwen3-VL's head holds the two deepstack layers.
+        "qwen3vl" => vec![vec![0, 4], vec![0, 2, 4], vec![0, 2, 3, 4]],
+        // Gemma 4's last 4 layers read earlier caches: they stay together.
+        "gemma4" => vec![vec![0, 6], vec![0, 2, 6], vec![0, 1, 2, 6]],
+        _ => vec![vec![0, 4], vec![0, 2, 4], vec![0, 1, 3, 4]],
+    };
     let params = bytes::Bytes::from(serde_json::to_vec(&serde_json::json!({ "pictures": [place] })).unwrap());
-    // Qwen3-VL's head holds the two deepstack layers.
-    let splits: &[&[u32]] = if qwen { &[&[0, 4], &[0, 2, 4], &[0, 2, 3, 4]] } else { &[&[0, 4], &[0, 2, 4], &[0, 1, 3, 4]] };
-    for bounds in splits {
+    for bounds in &splits_for {
         let o = opts(DType::F16, 64);
         let execs: Vec<GgmlExecutor> = bounds.windows(2).map(|w| GgmlExecutor::load(&p("m.gguf"), w[0]..w[1], o.clone()).unwrap()).collect();
         let ring = spawn_ring(execs, 4).await;

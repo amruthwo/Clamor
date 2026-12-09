@@ -24,6 +24,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+/// The largest chat request: room for two pictures of the largest size kept, base64 in data:
+/// URLs (a phone photo is often 3-5 MB, over the 2 MB servers allow by default).
+pub const MAX_REQUEST: usize = 2 * (crate::pictures::MAX_BYTES * 4 / 3) + (1 << 20);
+
 /// An error in OpenAI's shape.
 pub fn error(status: StatusCode, message: &str, code: &str) -> Response {
     let kind = match status.as_u16() {

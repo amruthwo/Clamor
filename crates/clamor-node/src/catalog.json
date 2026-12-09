@@ -41,7 +41,8 @@
    "context": 262144,
    "caps": [
     "thinking",
-    "tools"
+    "tools",
+    "vision"
    ],
    "files": [
     {
@@ -56,7 +57,13 @@
      "size": 532517120,
      "sha256": "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517"
     }
-   ]
+   ],
+   "encoder": {
+    "quant": "f16",
+    "file": "mmproj-F16.gguf",
+    "size": 204987232,
+    "sha256": "56e4c6cfe73b0c82e3e82bc518d7591997e61d81f723fc41a586f4fa69ea2453"
+   }
   },
   {
    "id": "lfm2.5-1.2b",
@@ -171,7 +178,8 @@
    "context": 262144,
    "caps": [
     "thinking",
-    "tools"
+    "tools",
+    "vision"
    ],
    "files": [
     {
@@ -186,7 +194,13 @@
      "size": 1280835840,
      "sha256": "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223"
     }
-   ]
+   ],
+   "encoder": {
+    "quant": "f16",
+    "file": "mmproj-F16.gguf",
+    "size": 668227264,
+    "sha256": "7035e9cb8d7c6a9681d07eef9a364783e86ea4cd73faab2eabb4f43a101830c7"
+   }
   },
   {
    "id": "qwen3-vl-2b",
@@ -243,7 +257,8 @@
    "context": 131072,
    "caps": [
     "thinking",
-    "tools"
+    "tools",
+    "vision"
    ],
    "files": [
     {
@@ -258,7 +273,13 @@
      "size": 3106738272,
      "sha256": "740185b21d22ceb83a11c3aa62ad5842ef32c70f6096d756bbee85a1e4ec34b8"
     }
-   ]
+   ],
+   "encoder": {
+    "quant": "f16",
+    "file": "mmproj-F16.gguf",
+    "size": 985654080,
+    "sha256": "140be8d7849741f88c50757d529b84373ee8e27052cc2236855b537f4a8215fa"
+   }
   },
   {
    "id": "llama-3.2-3b",
@@ -373,7 +394,8 @@
    "context": 262144,
    "caps": [
     "thinking",
-    "tools"
+    "tools",
+    "vision"
    ],
    "files": [
     {
@@ -388,7 +410,13 @@
      "size": 2740937888,
      "sha256": "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4"
     }
-   ]
+   ],
+   "encoder": {
+    "quant": "f16",
+    "file": "mmproj-F16.gguf",
+    "size": 672423616,
+    "sha256": "cd88edcf8d031894960bb0c9c5b9b7e1fea6ebee02b9f7ce925a00d12891f864"
+   }
   },
   {
    "id": "qwen3-4b-2507",
@@ -478,7 +506,8 @@
    "context": 131072,
    "caps": [
     "thinking",
-    "tools"
+    "tools",
+    "vision"
    ],
    "files": [
     {
@@ -493,7 +522,13 @@
      "size": 4977171584,
      "sha256": "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87"
     }
-   ]
+   ],
+   "encoder": {
+    "quant": "f16",
+    "file": "mmproj-F16.gguf",
+    "size": 990372672,
+    "sha256": "ddf46c21d7078e95338cfc22306b19b276a29a5ad089023449dd54d4b6170a51"
+   }
   },
   {
    "id": "qwen2.5-coder-7b",
@@ -714,7 +749,8 @@
    "context": 262144,
    "caps": [
     "thinking",
-    "tools"
+    "tools",
+    "vision"
    ],
    "files": [
     {
@@ -729,7 +765,13 @@
      "size": 5680522464,
      "sha256": "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8"
     }
-   ]
+   ],
+   "encoder": {
+    "quant": "f16",
+    "file": "mmproj-F16.gguf",
+    "size": 918166080,
+    "sha256": "f70dc3509053962b0d0d3ee8a7eacebf5d60aa560cad78254ae8698516ae029f"
+   }
   },
   {
    "id": "deepseek-r1-distill-qwen-7b",
@@ -1006,7 +1048,8 @@
    "context": 262144,
    "caps": [
     "thinking",
-    "tools"
+    "tools",
+    "vision"
    ],
    "files": [
     {
@@ -1021,7 +1064,13 @@
      "size": 16947541728,
      "sha256": "f2c28b3dc4776931ac6f879e11f203dec637ea0f14267a86ec8f6165f63f293f"
     }
-   ]
+   ],
+   "encoder": {
+    "quant": "f16",
+    "file": "mmproj-F16.gguf",
+    "size": 1193058784,
+    "sha256": "418a6d8723067cd712235facbbc5cba6c8fbbd413fc1292d2aace5a027d5a42f"
+   }
   },
   {
    "id": "qwen3.6-27b",
@@ -1039,7 +1088,8 @@
    "context": 262144,
    "caps": [
     "thinking",
-    "tools"
+    "tools",
+    "vision"
    ],
    "files": [
     {
@@ -1054,7 +1104,13 @@
      "size": 16817244384,
      "sha256": "5ed60d0af4650a854b1755bd392f9aef4872643dc25a254bc68043fa638392a0"
     }
-   ]
+   ],
+   "encoder": {
+    "quant": "f16",
+    "file": "mmproj-F16.gguf",
+    "size": 927607360,
+    "sha256": "eacf610d1ee4bd5ed0197a0777dd8f4fceb8eefa27009067c7d496cb68fbde45"
+   }
   },
   {
    "id": "qwen3.8-27b",
@@ -1072,7 +1128,8 @@
    "context": 262144,
    "caps": [
     "thinking",
-    "tools"
+    "tools",
+    "vision"
    ],
    "files": [
     {
@@ -1087,7 +1144,13 @@
      "size": 16564259744,
      "sha256": "1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529"
     }
-   ]
+   ],
+   "encoder": {
+    "quant": "f16",
+    "file": "mmproj-F16.gguf",
+    "size": 927607488,
+    "sha256": "cbb841a9ee0636b2ec172f5bb8df2ea8dfeb01e90fe7c6126581d662a0b4e43e"
+   }
   },
   {
    "id": "qwen3-30b-a3b-2507",
@@ -1210,7 +1273,8 @@
    "context": 262144,
    "caps": [
     "thinking",
-    "tools"
+    "tools",
+    "vision"
    ],
    "files": [
     {
@@ -1225,7 +1289,13 @@
      "size": 18323733440,
      "sha256": "38bd64c852c4b460434cc7162fa9bdcf242faf86502581a754cb72956bb17f84"
     }
-   ]
+   ],
+   "encoder": {
+    "quant": "f16",
+    "file": "mmproj-F16.gguf",
+    "size": 1198957024,
+    "sha256": "6edcca228213c28d3567a35d22f849eea52d8360875093851959adf5d2f270eb"
+   }
   },
   {
    "id": "qwen3.6-35b-a3b",
@@ -1243,7 +1313,8 @@
    "context": 262144,
    "caps": [
     "thinking",
-    "tools"
+    "tools",
+    "vision"
    ],
    "files": [
     {
@@ -1258,7 +1329,13 @@
      "size": 20542732576,
      "sha256": "f4ffe03c9139e6a905a5d346f77d9fabdd179367c3280dfd005d1e75ca5ed8c8"
     }
-   ]
+   ],
+   "encoder": {
+    "quant": "bf16",
+    "file": "mmproj-Qwen3.6-35B-A3B-BF16.gguf",
+    "size": 902822144,
+    "sha256": "360c746ddf38fb67c06f83a0a88742492aa231e59e335cd980e6302f59ea6089"
+   }
   },
   {
    "id": "qwen4-35b-a3b",

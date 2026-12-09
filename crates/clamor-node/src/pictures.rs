@@ -99,14 +99,39 @@ pub fn is_encoder_name(name: &str) -> bool {
 
 /// Whether Clamor can show pictures to a model family (with an image encoder file).
 pub fn family_sees(arch: &str) -> bool {
-    [Projector::Gemma3, Projector::Qwen3VL].into_iter().any(|p| fits(p, arch))
+    [Projector::Gemma3, Projector::Qwen3VL, Projector::Gemma4].into_iter().any(|p| fits(p, arch))
+}
+
+/// Whether an encoder of type `kind` (the file's projector type) serves model family `arch`.
+pub fn encoder_serves(kind: &str, arch: &str) -> bool {
+    let p = match kind {
+        "gemma3" => Projector::Gemma3,
+        "qwen3vl_merger" => Projector::Qwen3VL,
+        "gemma4v" => Projector::Gemma4,
+        _ => return false,
+    };
+    fits(p, arch)
 }
 
 /// Which model families an encoder type serves.
 fn fits(p: Projector, arch: &str) -> bool {
     match p {
         Projector::Gemma3 => arch == "gemma3",
-        Projector::Qwen3VL => arch == "qwen3vl" || arch == "qwen3vlmoe",
+        // Qwen3.5/3.6 use Qwen3-VL's encoder (without deepstack layers).
+        Projector::Qwen3VL => matches!(arch, "qwen3vl" | "qwen3vlmoe" | "qwen35" | "qwen35moe"),
+        Projector::Gemma4 => arch == "gemma4",
+    }
+}
+
+#[cfg(test)]
+mod serves_tests {
+    use super::encoder_serves;
+
+    #[test]
+    fn encoders_serve_their_families() {
+        assert!(encoder_serves("qwen3vl_merger", "qwen35") && encoder_serves("qwen3vl_merger", "qwen35moe") && encoder_serves("gemma4v", "gemma4"));
+        // Gemma 4 12B's encoder is of another kind; Gemma 3's doesn't fit Gemma 4.
+        assert!(!encoder_serves("gemma4uv", "gemma4") && !encoder_serves("gemma3", "gemma4") && !encoder_serves("gemma4v", "llama"));
     }
 }
 

@@ -50,9 +50,10 @@ fn free_port() -> u16 {
 /// A run of `n` consecutive free ports (data ports for the stages). Chosen from 20000-32000,
 /// below every OS's ephemeral range: ports from that range get reused for the test processes'
 /// own outgoing connections (seen on macOS and Windows CI). Tests in this binary run in
-/// parallel, so ranges handed out here are remembered and never given out twice.
+/// parallel, so ranges handed out here are remembered (start and length: a run of 64 for
+/// private rings is mostly unbound until used) and never given out twice.
 fn free_port_run(n: u16) -> u16 {
-    static TAKEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+    static TAKEN: std::sync::Mutex<Vec<(u16, u16)>> = std::sync::Mutex::new(Vec::new());
     let mut seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos() as u64 ^ (std::process::id() as u64) << 20;
     for _ in 0..500 {
         seed ^= seed << 13;
@@ -60,15 +61,36 @@ fn free_port_run(n: u16) -> u16 {
         seed ^= seed << 17;
         let base = 20_000 + (seed % 12_000) as u16;
         let mut taken = TAKEN.lock().unwrap();
-        if taken.iter().any(|&t| base < t + n && t < base + n) {
+        if taken.iter().any(|&t| overlaps(t, (base, n))) {
             continue;
         }
         if (0..n).all(|i| TcpListener::bind(("0.0.0.0", base + i)).is_ok()) {
-            taken.push(base);
+            taken.push((base, n));
             return base;
         }
     }
     panic!("no free port run");
+}
+
+/// Whether port runs (start, length) share a port.
+fn overlaps(a: (u16, u16), b: (u16, u16)) -> bool {
+    a.0 < b.0 + b.1 && b.0 < a.0 + a.1
+}
+
+#[test]
+fn port_runs_given_out_never_overlap() {
+    // Before: only a run's start was remembered and compared with the new run's length, so a
+    // single port could land inside an earlier run of 64 (a flaky "Address already in use").
+    assert!(overlaps((21600, 64), (21636, 1)));
+    assert!(overlaps((21636, 1), (21600, 64)));
+    assert!(!overlaps((21600, 64), (21664, 4)));
+    assert!(!overlaps((21664, 4), (21600, 64)));
+    let runs: Vec<(u16, u16)> = (0..40).map(|i| { let n = if i % 3 == 0 { 64 } else { 1 + i % 4 }; (free_port_run(n), n) }).collect();
+    for (i, a) in runs.iter().enumerate() {
+        for b in &runs[i + 1..] {
+            assert!(!overlaps(*a, *b), "{a:?} and {b:?}");
+        }
+    }
 }
 
 struct Proc(Child, &'static str, PathBuf);
@@ -2350,6 +2372,10 @@ fn pictures_reach_a_split_model() {
     assert_eq!((pic["width"].as_u64(), pic["height"].as_u64()), (Some(40), Some(30)));
     let (st, back) = http_binary(portal, "GET", &format!("/api/pictures/{}", pic["id"].as_str().unwrap()), b"");
     assert_eq!((st, back.as_slice()), (200, picture.as_slice()), "kept as sent (small enough)");
+    // Chats pick words with the person's answer style: "precise" picks the likeliest word, so the
+    // reply is the same every run (with "balanced" the tiny model sometimes picked "end" first and
+    // the reply was empty: a flaky failure on CI).
+    assert_eq!(http(portal, "POST", "/api/me/prefs", Some(json!({ "answer_style": "precise" }))).0, 200);
     let (_, c) = http(portal, "POST", "/api/chats", None);
     let chat = c["id"].as_str().unwrap().to_string();
     let (st, text) = http_raw(portal, "POST", &format!("/api/chats/{chat}/messages"), Some(json!({ "content": question, "pictures": [pic] })));
@@ -2358,7 +2384,6 @@ fn pictures_reach_a_split_model() {
     assert!(lines.iter().any(|l| l["status"] == "Looking at the picture\u{2026}"), "{text}");
     let done = &lines.last().unwrap()["done"];
     assert!(done["error"].is_null(), "{done}");
-    // (Chats pick words with the person's answer style, not greedily: the API above checks the words.)
     assert!(!done["content"].as_str().unwrap_or_default().is_empty(), "{done}");
     let (_, conv) = http(portal, "GET", &format!("/api/chats/{chat}"), None);
     assert_eq!(conv["messages"][0]["pictures"][0]["id"], pic["id"]);

@@ -186,6 +186,7 @@ fn main() {
     let device: usize = flag("--device").and_then(|s| s.parse().ok()).unwrap_or(CPU_DEVICE);
     let g = GgufFile::open(&path).expect("open");
     let tok = Tokenizer::from_gguf(&g).expect("tokenizer");
+    let ends = end_tokens(&g);
     let hp = LlamaHparams::from_gguf(&g).expect("hyperparameters");
     let vocab = tok.vocab_size();
     let l = hp.n_layer;
@@ -202,8 +203,11 @@ fn main() {
         for (a, b) in layer_max.iter_mut().zip(&r.layer_max) {
             *a = a.max(*b);
         }
-        // A run of 8 invisible words: the model (or Clamor) is broken, whatever the variants say.
-        let longest = r.words.split(|&w| !tok.is_control(w)).map(|s| s.len()).max().unwrap_or(0);
+        // A run of 8 invisible words before the reply ends: the model (or Clamor) is broken,
+        // whatever the variants say. After the end word the app stops, and what the model writes
+        // there is no reply (Gemma 4 goes on with control words after "Paris.<turn|>").
+        let reply = r.words.iter().position(|w| ends.contains(w)).map_or(&r.words[..], |i| &r.words[..i]);
+        let longest = reply.split(|&w| !tok.is_control(w)).map(|s| s.len()).max().unwrap_or(0);
         if longest >= 8 || r.logits.iter().flatten().any(|x| !x.is_finite()) {
             failures.push(format!("reference, {label}: {longest} invisible words in a row or non-finite logits"));
         }

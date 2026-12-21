@@ -24,6 +24,7 @@ mod neighbour;
 mod people;
 mod pipeline;
 mod pictures;
+mod scans;
 mod portal;
 mod private;
 mod share;

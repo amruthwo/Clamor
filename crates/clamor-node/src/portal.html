@@ -254,6 +254,12 @@ details.think summary::-webkit-details-marker { display:none; }
 .tool-uses { display:flex; flex-wrap:wrap; gap:6px; margin:6px 0 2px; }
 .tool-ask { display:grid; gap:12px; margin:4px 0 8px; max-width:560px; }
 .tool-args { margin:0; padding:10px 12px; border-radius:12px; background:var(--surface-container-high); font-size:13px; overflow:auto; max-height:200px; white-space:pre-wrap; word-break:break-word; }
+.spinner { display:inline-block; width:16px; height:16px; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; animation:turn .8s linear infinite; vertical-align:-3px; flex:none; }
+.spinner.sm { width:12px; height:12px; vertical-align:-2px; }
+@keyframes turn { to { transform:rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spinner { animation-duration:2.4s; } }
+.file-chip.reading .muted { display:inline-flex; align-items:center; gap:6px; flex:none; overflow:visible; }
+.file-chip.reading > span:nth-of-type(1) { min-width:3em; }
 .live-status { display:inline-flex; align-items:center; gap:8px; color:var(--on-surface-variant); font-size:14px; margin:2px 0 8px; }
 .sources { display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }
 .sources a { display:inline-flex; gap:6px; align-items:center; max-width:100%; padding:4px 10px; border-radius:14px; background:var(--surface-container-high); color:var(--on-surface); font-size:13px; text-decoration:none; }
@@ -1727,6 +1733,7 @@ async function addFiles(list) {
         const r = await fetch('/api/extract?name=' + encodeURIComponent(file.name), { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: file });
         if (!r.ok) { snack(await r.text()); continue; }
         const d = await r.json();
+        if (d.pages && d.pages.length) { readScanned(file.name.replace(/[\n\r]/g, ' ').slice(0, 120), d); continue; }
         attached.push({ name: file.name.replace(/[\n\r]/g, ' ').slice(0, 120), text: d.text });
         if (d.truncated) snack(`${file.name}: only the first 512 KB of its text is used`);
       } catch (e) { snack(`Couldn't read ${file.name}`); }
@@ -1741,6 +1748,52 @@ async function addFiles(list) {
   attached.slice(before).forEach(readAhead);
   renderAttached();
 }
+// A PDF with scanned pages (pictures of pages, drawn on this device): pages with text as they
+// are; each scanned page kept on the coordinator and written out by a model that can see, one
+// page at a time. Stop keeps the pages read so far.
+async function readScanned(name, d) {
+  const scans = d.pages.filter(p => p.picture);
+  const withText = d.pages.filter(p => p.text);
+  const why = isPrivate(chatId) ? 'Scanned pages in private chats come later'
+    : !(o.models || []).some(m => m.sees && m.state === 'ready') ? `${name} is scanned (pictures of pages): start a model that can see pictures to read it (Models → Find a model → Vision)` : null;
+  if (why) {
+    if (withText.length) { attached.push({ name, text: withText.map(p => p.text).join('\n') }); renderAttached(); snack(`${why}. Only its ${withText.length} page${withText.length > 1 ? 's' : ''} with text ${withText.length > 1 ? 'are' : 'is'} attached.`); }
+    else snack(why);
+    return;
+  }
+  const f = { name, text: '', reading: { done: 0, total: scans.length }, ctl: new AbortController() };
+  attached.push(f); renderAttached();
+  const m = chatModel();
+  const model = m && !m.auto && m.sees ? m.name : null;
+  const out = [], unread = [];
+  for (const p of d.pages) {
+    if (p.text) { out.push(p.text); continue; }
+    if (f.ctl.signal.aborted) { unread.push(p.page); continue; }
+    try {
+      const bytes = Uint8Array.from(atob(p.picture), c => c.charCodeAt(0));
+      let r = await fetch('/api/pictures?name=' + encodeURIComponent(`${name}, page ${p.page}`), { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: bytes, signal: f.ctl.signal });
+      if (!r.ok) throw new Error(await r.text());
+      const ref = await r.json();
+      r = await fetch(`/api/pictures/${encodeURIComponent(ref.id)}/read`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model }), signal: f.ctl.signal });
+      if (!r.ok) throw new Error(await r.text());
+      out.push(`[Page ${p.page}, read from a scan]\n${(await r.json()).text}`);
+      f.reading.done++; renderAttached();
+    } catch (e) {
+      unread.push(p.page);
+      if (!f.ctl.signal.aborted) { snack(`${name}, page ${p.page}: ${e.message || e}`); f.ctl.abort(); }
+    }
+  }
+  if (!attached.includes(f)) return;
+  if (unread.length) out.push(`[Scanned pages not read: ${unread.join(', ')}]`);
+  if (d.skipped) out.push(`[${d.skipped} more scanned pages were left out: Clamor reads at most 50 scanned pages of a document]`);
+  f.text = out.join('\n\n');
+  if (f.text.length > 512 * 1024) { f.text = f.text.slice(0, 512 * 1024); snack(`${name}: only the first 512 KB of its text is used`); }
+  delete f.reading; delete f.ctl;
+  renderAttached(); readAhead(f);
+  if (f.text.replace(/\[[^\]]*\]/g, '').trim().length < 2) snack(`${name}: no text was found on its pages`);
+}
+window.stopReading = i => { attached[i]?.ctl?.abort(); };
+window.removeAttached = i => { attached[i]?.ctl?.abort(); attached.splice(i, 1); renderAttached(); };
 // A long document, with an embedding model running: start reading it now, so the question about
 // it is answered sooner (never in private chats: their files stay on this device).
 function readAhead(f) {
@@ -1749,7 +1802,9 @@ function readAhead(f) {
 }
 function renderAttached() {
   $('attach-row').hidden = !attached.length && !pictures.length;
-  $('attach-row').innerHTML = pictures.map((p, i) => `<span class="pic-chip" title="${esc(p.ref.name || 'Picture')}"><img src="${esc(p.local)}" alt=""><button type="button" class="icon-btn st" title="Remove" onclick="URL.revokeObjectURL(pictures[${i}].local);pictures.splice(${i},1);renderAttached()">${ic('close', 's16')}</button></span>`).join('') + attached.map((f, i) => `<span class="file-chip">${ic('description', 's18')}<span>${esc(f.name)}</span><span class="muted">${kb(f.text.length)}</span><button type="button" class="icon-btn st" title="Remove" onclick="attached.splice(${i},1);renderAttached()">${ic('close', 's18')}</button></span>`).join('');
+  $('attach-row').innerHTML = pictures.map((p, i) => `<span class="pic-chip" title="${esc(p.ref.name || 'Picture')}"><img src="${esc(p.local)}" alt=""><button type="button" class="icon-btn st" title="Remove" onclick="URL.revokeObjectURL(pictures[${i}].local);pictures.splice(${i},1);renderAttached()">${ic('close', 's16')}</button></span>`).join('') + attached.map((f, i) => f.reading
+    ? `<span class="file-chip reading">${ic('description', 's18')}<span>${esc(f.name)}</span><span class="muted"><span class="spinner sm"></span> Reading page ${Math.min(f.reading.done + 1, f.reading.total)} of ${f.reading.total}…</span><button type="button" class="btn text st" style="height:28px;padding:0 8px" title="Stop reading: keep the pages read so far" onclick="stopReading(${i})">Stop</button><button type="button" class="icon-btn st" title="Remove" onclick="removeAttached(${i})">${ic('close', 's18')}</button></span>`
+    : `<span class="file-chip">${ic('description', 's18')}<span>${esc(f.name)}</span><span class="muted">${kb(f.text.length)}</span><button type="button" class="icon-btn st" title="Remove" onclick="removeAttached(${i})">${ic('close', 's18')}</button></span>`).join('');
 }
 $('attach').onclick = () => $('attach-input').click();
 $('attach-input').onchange = e => { addFiles([...e.target.files]); e.target.value = ''; };
@@ -1918,6 +1973,7 @@ $('composer').onsubmit = async e => {
   e.preventDefault();
   const typed = $('say').value.trim();
   if ((!typed && !attached.length && !pictures.length) || sending) return;
+  if (attached.some(f => f.reading)) { snack('Wait until the scanned pages are read (or press Stop)'); return; }
   const text = typed + attached.map(f => `\n\n--- file: ${f.name} ---\n${f.text.replace(/\s+$/, '')}\n--- end of ${f.name} ---`).join('');
   const pics = pictures;
   attached = []; pictures = []; renderAttached();

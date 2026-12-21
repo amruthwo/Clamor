@@ -97,7 +97,7 @@ that drops off can rejoin later without benchmarking again.
 |---|---|
 | **Swarms** | Start one on any computer; devices join with a QR code, a one-time code, the passphrase (never sent over the network) or by asking; they find the swarm on the local network and rejoin by themselves |
 | **Models** | Llama 3.x, Qwen2.5, Qwen3 and SmolLM2 (and others built the same way), split across devices; one device needs the file, the others fetch their share. Checked against a reference implementation. A catalog of 24 models with predicted speeds for your swarm and verified downloads |
-| **Chat** | Group, personal and private chats, streaming replies with Stop, each person's preferences |
+| **Chat** | Group, personal and private chats, streaming replies with Stop, each person's preferences; documents (also scanned PDFs, read by a model that can see) and pictures |
 | **Apps** | Desktop app (Linux: Flatpak, .deb, .rpm, AppImage; macOS; Windows) and an Android app, the same Material 3 design on every screen size; they update themselves when you agree |
 | **Security** | Encrypted connections between devices, device keys, people with roles, sign-in for browsers |
 | **Command line** | `clamor-node` for servers and scripts (Linux, macOS, Windows, Android in Termux), updates itself (signed) |
@@ -107,7 +107,7 @@ Tried by hand: Linux on an Apple M1 (Fedora Asahi, including GPU inference with 
 Ultra. The macOS and Windows apps are built by CI but not yet tried on real machines. CUDA builds are
 compile-checked only.
 
-**Coming next:** scanned PDFs, using your
+**Coming next:** using your
 swarm away from home, and Clamor improving itself ("Molt").
 
 ## Try it

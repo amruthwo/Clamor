@@ -2350,6 +2350,10 @@ fn pictures_reach_a_split_model() {
     assert_eq!((pic["width"].as_u64(), pic["height"].as_u64()), (Some(40), Some(30)));
     let (st, back) = http_binary(portal, "GET", &format!("/api/pictures/{}", pic["id"].as_str().unwrap()), b"");
     assert_eq!((st, back.as_slice()), (200, picture.as_slice()), "kept as sent (small enough)");
+    // Chats pick words with the person's answer style: "precise" picks the likeliest word, so the
+    // reply is the same every run (with "balanced" the tiny model sometimes picked "end" first and
+    // the reply was empty: a flaky failure on CI).
+    assert_eq!(http(portal, "POST", "/api/me/prefs", Some(json!({ "answer_style": "precise" }))).0, 200);
     let (_, c) = http(portal, "POST", "/api/chats", None);
     let chat = c["id"].as_str().unwrap().to_string();
     let (st, text) = http_raw(portal, "POST", &format!("/api/chats/{chat}/messages"), Some(json!({ "content": question, "pictures": [pic] })));
@@ -2358,7 +2362,6 @@ fn pictures_reach_a_split_model() {
     assert!(lines.iter().any(|l| l["status"] == "Looking at the picture\u{2026}"), "{text}");
     let done = &lines.last().unwrap()["done"];
     assert!(done["error"].is_null(), "{done}");
-    // (Chats pick words with the person's answer style, not greedily: the API above checks the words.)
     assert!(!done["content"].as_str().unwrap_or_default().is_empty(), "{done}");
     let (_, conv) = http(portal, "GET", &format!("/api/chats/{chat}"), None);
     assert_eq!(conv["messages"][0]["pictures"][0]["id"], pic["id"]);

@@ -72,6 +72,34 @@ pub struct Sampling {
     /// Subtracted once per time a token has been written (OpenAI's frequency penalty).
     pub frequency_penalty: f32,
 }
+
+/// The words that end a reply: the file's end-of-text/turn ids, and ends of a turn it may not
+/// declare.
+pub fn end_tokens(g: &GgufFile) -> Vec<u32> {
+    let mut ids: Vec<u32> = ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"].iter().filter_map(|k| g.get_u32(k)).collect();
+    // Ends of a turn the file may not declare: Llama 3.1+ ends a tool call with
+    // <|eom_id|> (which its GGUF does not name), so without it the model wrote the
+    // call again and again until the reply ran out. Recognised by their text, as
+    // llama.cpp does.
+    if let Some(tokens) = g.get_arr_str("tokenizer.ggml.tokens") {
+        // gpt-oss (harmony): <|end|> closes one channel's message (the thinking), not
+        // the reply; <|call|> ends a tool call.
+        let harmony = tokens.iter().any(|t| t == "<|channel|>");
+        for (i, t) in tokens.iter().enumerate() {
+            let ends = match t.as_str() {
+                "<|end|>" => !harmony,
+                "<|call|>" => harmony,
+                "<|eom_id|>" | "<|eot_id|>" | "<|im_end|>" | "<end_of_turn>" | "<|endoftext|>" | "<|end_of_text|>" | "<turn|>" => true,
+                _ => false,
+            };
+            if ends && !ids.contains(&(i as u32)) {
+                ids.push(i as u32);
+            }
+        }
+    }
+    ids
+}
+
 impl Default for Sampling {
     fn default() -> Self {
         Self { temperature: 0.0, top_k: 0, seed: 0, top_p: 0.0, presence_penalty: 0.0, frequency_penalty: 0.0 }
@@ -133,31 +161,7 @@ impl GgmlExecutor {
         }
         let eos = match opts.eos {
             Some(e) => e,
-            None => {
-                let g = GgufFile::open(path)?;
-                let mut ids: Vec<u32> = ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"].iter().filter_map(|k| g.get_u32(k)).collect();
-                // Ends of a turn the file may not declare: Llama 3.1+ ends a tool call with
-                // <|eom_id|> (which its GGUF does not name), so without it the model wrote the
-                // call again and again until the reply ran out. Recognised by their text, as
-                // llama.cpp does.
-                if let Some(tokens) = g.get_arr_str("tokenizer.ggml.tokens") {
-                    // gpt-oss (harmony): <|end|> closes one channel's message (the thinking), not
-                    // the reply; <|call|> ends a tool call.
-                    let harmony = tokens.iter().any(|t| t == "<|channel|>");
-                    for (i, t) in tokens.iter().enumerate() {
-                        let ends = match t.as_str() {
-                            "<|end|>" => !harmony,
-                            "<|call|>" => harmony,
-                            "<|eom_id|>" | "<|eot_id|>" | "<|im_end|>" | "<end_of_turn>" | "<|endoftext|>" | "<|end_of_text|>" | "<turn|>" => true,
-                            _ => false,
-                        };
-                        if ends && !ids.contains(&(i as u32)) {
-                            ids.push(i as u32);
-                        }
-                    }
-                }
-                ids
-            }
+            None => end_tokens(&GgufFile::open(path)?),
         };
         let stage = LlamaStage::load(path, layers, opts.stage)?;
         Ok(Self { stage, wire: opts.wire, sampling: opts.sampling, eos, rng: HashMap::new(), live: Arc::new(AtomicUsize::new(0)), per_request: HashMap::new(), written: HashMap::new() })

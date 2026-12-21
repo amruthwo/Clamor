@@ -29,10 +29,13 @@ if "--tekken" in sys.argv:
     from huggingface_hub import hf_hub_download
     from tokenizers import Regex, pre_tokenizers
     cfg = json.load(open(hf_hub_download(sys.argv[sys.argv.index("--tekken") + 1], "tekken.json"), encoding="utf-8"))["config"]
-    tk.pre_tokenizer = pre_tokenizers.Sequence([
-        pre_tokenizers.Split(Regex(cfg["pattern"]), behavior="isolated"),
-        pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
-    ])
+    split = pre_tokenizers.Split(Regex(cfg["pattern"]), behavior="isolated")
+    if hasattr(pre_tokenizers, "ByteLevel"):
+        tk.pre_tokenizer = pre_tokenizers.Sequence([split, pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)])
+    else:
+        # tokenizers 1.0: the byte-level step belongs to the BPE model ("byte_level").
+        assert json.loads(tk.to_str())["model"].get("byte_level"), "expected a byte-level BPE model"
+        tk.pre_tokenizer = split
 spec = json.loads(tk.to_str())
 vocab = spec["model"]["vocab"]
 added = {a["id"]: a for a in spec["added_tokens"]}
@@ -48,13 +51,21 @@ merges = [m if isinstance(m, str) else " ".join(m) for m in spec["model"]["merge
 
 corpus = json.load(open(corpus_path, encoding="utf-8"))
 cases = []
+if hasattr(tk, "compile"):
+    # tokenizers 1.0: encoding moved to a compiled tokenizer, special-token handling per call.
+    ctk = tk.compile()
+    enc = lambda text, as_text: ctk.encode(text, add_special_tokens=False, encode_special_tokens=as_text).ids
+    dec = ctk.decode
+else:
+    def enc(text, as_text):
+        tk.encode_special_tokens = as_text
+        return tk.encode(text, add_special_tokens=False).ids
+    dec = tk.decode
 for text in corpus:
-    tk.encode_special_tokens = False
-    special = tk.encode(text, add_special_tokens=False).ids
-    tk.encode_special_tokens = True
-    plain = tk.encode(text, add_special_tokens=False).ids
+    special = enc(text, False)
+    plain = enc(text, True)
     # Hugging Face's own decoding of the plain ids: what a round trip can give back at best (a
     # vocabulary without a token for a character drops it: Hunyuan's has no "\r").
-    cases.append({"text": text, "special": special, "plain": plain, "decoded": tk.decode(plain, skip_special_tokens=False)})
+    cases.append({"text": text, "special": special, "plain": plain, "decoded": dec(plain, skip_special_tokens=False)})
 json.dump({"tokens": tokens, "merges": merges, "types": types, "cases": cases}, open(out_path, "w", encoding="utf-8"))
 print(f"{src}: {n} tokens, {len(merges)} merges, {len(cases)} cases")

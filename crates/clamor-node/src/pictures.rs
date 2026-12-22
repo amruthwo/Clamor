@@ -69,6 +69,30 @@ pub fn save(config_dir: &Path, bytes: &[u8], name: &str) -> Result<PictureRef, S
     Ok(PictureRef { id, width: w, height: h, name })
 }
 
+/// How long a picture no conversation refers to is kept: long enough to be attached and sent (and
+/// for an API request using it to finish).
+pub const UNUSED_GRACE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Remove pictures no conversation uses (`in_use`): those in `gone` (just deleted with their
+/// conversation) at once, others once older than `grace`. A scanned page's text goes with its
+/// picture; half-written files go too. The number of pictures removed.
+pub fn sweep(config_dir: &Path, in_use: &std::collections::HashSet<String>, gone: &std::collections::HashSet<String>, grace: std::time::Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir(config_dir)) else { return 0 };
+    let mut removed = 0;
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some(id) = name.get(..64).filter(|i| valid_id(i)) else { continue };
+        if in_use.contains(id) {
+            continue;
+        }
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age >= grace);
+        if (gone.contains(id) || old) && std::fs::remove_file(e.path()).is_ok() && name.len() == 64 {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 fn jpeg(img: &Rgb) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
@@ -249,6 +273,33 @@ pub async fn encode(config_dir: &Path, encoder: &Path, device: usize, threads: u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_no_chat_uses_are_removed() {
+        use std::collections::HashSet;
+        let dir = std::env::temp_dir().join(format!("clamor-pictures-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let png = |shade: u8| {
+            let mut out = Vec::new();
+            image::ImageEncoder::write_image(image::codecs::png::PngEncoder::new(&mut out), &vec![shade; 4 * 4 * 3], 4, 4, image::ExtendedColorType::Rgb8).unwrap();
+            out
+        };
+        let (kept, deleted, fresh) = (save(&dir, &png(10), "a").unwrap().id, save(&dir, &png(20), "b").unwrap().id, save(&dir, &png(30), "c").unwrap().id);
+        let text = super::dir(&dir).join(format!("{deleted}.read-0123456789abcdef.txt"));
+        std::fs::write(&text, "page text").unwrap();
+        std::fs::write(super::dir(&dir).join("notes.txt"), "not a picture").unwrap();
+        let in_use: HashSet<String> = [kept.clone()].into();
+        // A chat with `deleted` was deleted: it goes at once, with its text; `fresh` (no chat yet:
+        // just attached) stays for now.
+        assert_eq!(sweep(&dir, &in_use, &[deleted.clone()].into(), UNUSED_GRACE), 1);
+        assert!(load(&dir, &deleted).is_none() && !text.exists());
+        assert!(load(&dir, &kept).is_some() && load(&dir, &fresh).is_some());
+        // Later (here: no grace), unused pictures go; used ones and other files stay.
+        assert_eq!(sweep(&dir, &in_use, &HashSet::new(), std::time::Duration::ZERO), 1);
+        assert!(load(&dir, &fresh).is_none() && load(&dir, &kept).is_some());
+        assert!(super::dir(&dir).join("notes.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn pictures_are_kept_once_and_shrunk() {

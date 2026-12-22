@@ -130,6 +130,15 @@ pub async fn serve(bind: String, tls_bind: String, shared: Shared) -> anyhow::Re
     // Away from home (Buoy): the same routes, for approved devices, over iroh.
     let buoy_port = shared.lock().unwrap().buoy.port;
     tokio::spawn(crate::buoy::run_home(shared.clone(), app.clone(), buoy_port));
+    // Pictures left over (API requests, attachments never sent, old messages dropped): hourly.
+    let s2 = shared.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(crate::pictures::UNUSED_GRACE);
+        loop {
+            tick.tick().await;
+            tidy_pictures(&s2.lock().unwrap(), Default::default());
+        }
+    });
 
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     println!("web portal on http://{bind}/ (encrypted: https, port {tls_port})");
@@ -1417,7 +1426,9 @@ async fn person_remove(State(shared): State<Shared>, Extension(caller): Extensio
         return Err((StatusCode::FORBIDDEN, "only the owner can remove an admin".into()));
     }
     let keys = sw.auth.remove_person(&id);
+    let gone = sw.chats.pictures_of_person(&id);
     sw.chats.remove_person(&id);
+    tidy_pictures(&sw, gone);
     let gone: Vec<NodeId> = sw.nodes.iter().filter(|(_, e)| e.key.as_ref().is_some_and(|k| keys.contains(k))).map(|(n, _)| n.clone()).collect();
     for n in &gone {
         if let Some(tx) = sw.nodes.get(n).and_then(|e| e.tx.clone()) {
@@ -1511,8 +1522,22 @@ async fn delete_chat(State(shared): State<Shared>, Extension(caller): Extension<
     if c.owner.is_none() {
         return Err((StatusCode::BAD_REQUEST, "the group conversation cannot be deleted".into()));
     }
+    let gone = sw.chats.pictures_of(&id);
     sw.chats.delete(&id);
+    tidy_pictures(&sw, gone);
     Ok(Json(json!({ "ok": true })))
+}
+
+/// Pictures go with the last conversation using them (`gone`: those just deleted or cleared;
+/// others no conversation uses after `pictures::UNUSED_GRACE`).
+fn tidy_pictures(sw: &crate::coordinator::Swarm, gone: std::collections::HashSet<String>) {
+    let (dir, in_use) = (sw.auth.config_dir.clone(), sw.chats.pictures_in_use());
+    tokio::task::spawn_blocking(move || {
+        let n = crate::pictures::sweep(&dir, &in_use, &gone, crate::pictures::UNUSED_GRACE);
+        if n > 0 {
+            println!("removed {n} picture(s) no chat uses any more");
+        }
+    });
 }
 
 #[derive(Deserialize)]
@@ -1793,7 +1818,9 @@ async fn clear_group(State(shared): State<Shared>, Extension(caller): Extension<
     if sw.generating.contains_key(crate::chats::GROUP) {
         return Err((StatusCode::CONFLICT, "the model is still answering: stop it or wait".into()));
     }
+    let gone = sw.chats.pictures_of(crate::chats::GROUP);
     sw.chats.clear(crate::chats::GROUP);
+    tidy_pictures(&sw, gone);
     println!("{} cleared the group chat", caller.name);
     Ok(Json(json!({ "ok": true })))
 }

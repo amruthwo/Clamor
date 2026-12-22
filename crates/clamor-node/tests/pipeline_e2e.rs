@@ -2826,3 +2826,86 @@ fn coming_home_is_noticed_within_seconds() {
     drop(coord);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Private chats on a person's other device: Bea's second device (added with "Add one of my
+/// devices") gets her private chats once both devices are linked by hand (same code on both),
+/// not before; the coordinator only ever holds them encrypted; a chat deleted on one goes on the
+/// other.
+#[test]
+fn private_chats_follow_a_person_to_their_linked_devices() {
+    let dir = std::env::temp_dir().join(format!("clamor-node-private-sync-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    if python_fixture(&dir).is_none() {
+        return;
+    }
+    let models = dir.display().to_string();
+    let empty = dir.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let (ctrl, portal, tls_port, data, da, db) = (free_port(), free_port(), free_port(), free_port_run(64), free_port(), free_port());
+    let (ctrl_s, portal_s, tls_s, data_s, da_s, db_s) = (format!("127.0.0.1:{ctrl}"), format!("127.0.0.1:{portal}"), format!("127.0.0.1:{tls_port}"), data.to_string(), format!("127.0.0.1:{da}"), format!("127.0.0.1:{db}"));
+    let coord_cfg = cfg_dir(&dir, "coordinator");
+    let coord = spawn(&dir, "coordinator", &["coordinator", "--swarm", "home", "--passphrase", "sync-test", "--id", "coord", "--bind", &ctrl_s, "--portal", &portal_s, "--portal-tls", &tls_s, "--models", &models, "--data-port", &data_s, "--quick-bench", "--no-update-check", "--config-dir", &coord_cfg, "--participation", "full", "--allow-battery"]);
+    wait_for("the portal", Duration::from_secs(120), &[&coord], || TcpStream::connect(("127.0.0.1", portal)).is_ok());
+    let a = spawn(&dir, "a", &["join", &ctrl_s, "--passphrase", "sync-test", "--name", "Bea", "--dashboard", &da_s, "--id", "a", "--models", &empty.display().to_string(), "--cache-dir", &dir.join("cache-a").display().to_string(), "--no-update-check", "--no-mdns", "--config-dir", &cfg_dir(&dir, "a"), "--participation", "full", "--allow-battery"]);
+    let ready = |id: &str| http(portal, "GET", "/api/roster", None).1["nodes"].as_array().is_some_and(|ns| ns.iter().any(|n| n["id"] == id && n["state"] == "ready"));
+    wait_for("a", Duration::from_secs(90), &[&coord, &a], || ready("a"));
+    // Bea adds her second device from the first one.
+    wait_for("a's dashboard", Duration::from_secs(30), &[&coord, &a], || http(da, "GET", "/api/me", None).0 == 200);
+    let (st, inv) = http(da, "POST", "/api/invite", Some(json!({ "kind": "device" })));
+    assert_eq!(st, 200, "{inv}");
+    let code = inv["code"].as_str().unwrap().replace('-', " ");
+    let b = spawn(&dir, "b", &["join", &ctrl_s, "--code", &code, "--dashboard", &db_s, "--id", "b", "--models", &empty.display().to_string(), "--cache-dir", &dir.join("cache-b").display().to_string(), "--no-update-check", "--no-mdns", "--config-dir", &cfg_dir(&dir, "b"), "--participation", "full", "--allow-battery"]);
+    let all = [&coord, &a, &b];
+    wait_for("b", Duration::from_secs(90), &all, || ready("b"));
+    let sync = |port: u16| http(port, "GET", "/api/private/sync", None).1;
+    // Each sees the other; a made the chat key (first), b waits for a link.
+    wait_for("both devices see each other", Duration::from_secs(60), &all, || sync(da)["devices"].as_array().is_some_and(|d| d.len() == 1) && sync(db)["devices"].as_array().is_some_and(|d| d.len() == 1));
+    let (sa, sb) = (sync(da), sync(db));
+    assert_eq!(sa["on"], true, "on by default: {sa}");
+    assert_eq!(sa["state"], "synced", "{sa}");
+    assert_eq!(sb["state"], "waiting", "{sb}");
+    assert_eq!(sa["devices"][0]["code"], sb["devices"][0]["code"], "both show the same code");
+    let (a_ed, b_ed) = (sb["devices"][0]["ed"].as_str().unwrap().to_string(), sa["devices"][0]["ed"].as_str().unwrap().to_string());
+
+    // A private chat on a.
+    let (st, r) = http(portal, "POST", "/api/pipeline", Some(json!({ "model": "tiny.gguf", "ctx": 64, "stages": [{ "node": "coord", "layers": [0, 2] }, { "node": "a", "layers": [2, 4] }] })));
+    assert_eq!(st, 200, "{r}");
+    wait_for("the pipeline", Duration::from_secs(180), &all, || http(portal, "GET", "/api/pipeline", None).1["ready"] == true);
+    assert_eq!(http(da, "POST", "/api/private/open", None).0, 200);
+    wait_for("private chats", Duration::from_secs(120), &all, || {
+        let (_, r) = http(da, "GET", "/api/private/status", None);
+        assert_ne!(r["state"], "failed", "{r}");
+        r["state"] == "ready"
+    });
+    let (_, c) = http(da, "POST", "/api/private/chats", None);
+    let id = c["id"].as_str().unwrap().to_string();
+    let secret = "walrus-lantern-pebble";
+    let (st, text) = http_raw(da, "POST", &format!("/api/private/chats/{id}/messages"), Some(json!({ "content": secret })));
+    assert_eq!(st, 200, "{text}");
+    let b_has = || http(db, "GET", "/api/private/chats", None).1["conversations"].as_array().is_some_and(|cs| cs.iter().any(|c| c["id"] == id.as_str() && c["count"] == 2));
+
+    // Linked on one side only: nothing yet.
+    assert_eq!(http(da, "POST", "/api/private/sync/link", Some(json!({ "ed": b_ed }))).0, 200);
+    std::thread::sleep(Duration::from_secs(25));
+    assert!(!b_has(), "b hasn't linked a: it takes no key from it");
+    assert_eq!(sync(db)["state"], "waiting");
+    // Both sides: b gets the chat.
+    assert_eq!(http(db, "POST", "/api/private/sync/link", Some(json!({ "ed": a_ed }))).0, 200);
+    wait_for("the chat on b", Duration::from_secs(60), &all, b_has);
+    let (_, conv) = http(db, "GET", &format!("/api/private/chats/{id}"), None);
+    assert_eq!(conv["messages"][0]["content"], secret, "{conv}");
+    assert_eq!(conv["title"], secret);
+    assert_eq!(sync(db)["devices"][0]["has_key"], true);
+
+    // The coordinator holds it only sealed: not in its files, not in its log.
+    let leaked = walk(Path::new(&coord_cfg)).into_iter().filter(|p| std::fs::read(p).is_ok_and(|b| String::from_utf8_lossy(&b).contains(secret))).collect::<Vec<_>>();
+    assert!(leaked.is_empty(), "the coordinator stored the private text: {leaked:?}");
+    assert!(!coord.log().contains(secret));
+    assert!(walk(Path::new(&coord_cfg)).iter().any(|p| p.to_string_lossy().contains("sync-")), "it does keep the sealed pieces");
+
+    // Deleted on b: gone on a too.
+    assert_eq!(http(db, "DELETE", &format!("/api/private/chats/{id}"), None).0, 200);
+    wait_for("the chat gone on a", Duration::from_secs(60), &all, || http(da, "GET", &format!("/api/private/chats/{id}"), None).0 == 404);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -5,7 +5,8 @@
 //! layers in between with the stages they already have loaded (`RingJoin`). Words go in and
 //! come out only here: the other devices, the coordinator included, see numbers in the middle
 //! of the model. The conversations are kept on this device too, served by its own dashboard
-//! (`dashproxy.rs`), never sent to the coordinator.
+//! (`dashproxy.rs`), never sent to the coordinator as text (sync.rs gives the person's other
+//! devices a copy sealed with a key only those devices hold).
 //!
 //! Away from home (Buoy), the device can't reach the middle's devices (nor they it): its two
 //! links go through the coordinator over Buoy (`open_away`), still TLS between this device and
@@ -57,6 +58,10 @@ pub struct Private {
     /// How this device loads its ends, and its settings (from the last time it was home).
     pub engine: Option<(EngineConfig, Policy)>,
     pub config_dir: std::path::PathBuf,
+    /// The swarm the conversations belong to.
+    pub swarm_id: Option<String>,
+    /// Private chats on this person's other devices (sync.rs): what it last heard.
+    pub sync_view: crate::sync::View,
 }
 
 pub type Shared = Arc<Mutex<Private>>;
@@ -65,7 +70,7 @@ pub type Shared = Arc<Mutex<Private>>;
 pub const ME: &str = "me";
 
 pub fn new(config_dir: std::path::PathBuf) -> Shared {
-    Arc::new(Mutex::new(Private { state: State::Off, ring: None, head: None, tokenizer: None, n_ctx: 0, layers: None, stages: Vec::new(), chats: None, generating: HashMap::new(), control: None, engine: None, config_dir }))
+    Arc::new(Mutex::new(Private { state: State::Off, ring: None, head: None, tokenizer: None, n_ctx: 0, layers: None, stages: Vec::new(), chats: None, generating: HashMap::new(), control: None, engine: None, config_dir, swarm_id: None, sync_view: Default::default() }))
 }
 
 impl Private {
@@ -87,6 +92,7 @@ impl Private {
     /// Joined (or rejoined) swarm `swarm_id`: its private conversations.
     pub fn swarm(&mut self, swarm_id: &str) {
         self.chats = Some(Chats::load(&self.config_dir.join("private"), swarm_id));
+        self.swarm_id = Some(swarm_id.to_string());
     }
 }
 

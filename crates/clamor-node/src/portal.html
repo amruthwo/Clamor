@@ -560,6 +560,7 @@ pre.log { margin:0; padding:12px 14px; border-radius:12px; background:var(--surf
         <div id="banners-settings"></div>
         <div class="card hero row" style="gap:16px;flex-wrap:nowrap" id="me-card"></div>
         <div id="this-device-wrap"><div class="section-title" id="this-device-title">This device</div><div class="list" id="this-device"></div></div>
+        <div id="sync-wrap" hidden><div class="section-title">Private chats on your devices</div><div class="list" id="sync-here"></div></div>
         <div id="away-wrap" hidden><div class="section-title">Buoy · away from home</div><div class="list" id="away-here"></div></div>
         <div><div class="section-title">Swarm</div><div class="list">
           <button class="item st" onclick="inviteSheet('device')"><svg class="i lead-icon"><use href="#i-mobile_arrow_down"/></svg><div class="text"><span class="h">Add one of my devices</span><span class="s">A one-time code, linked to you</span></div><svg class="i trail"><use href="#i-chevron_right"/></svg></button>
@@ -1456,7 +1457,7 @@ function renderSettings() {
     $('this-device').innerHTML = deviceSettingsHtml(here, 'td');
     bindDeviceSettings(here, 'td');
   }
-  renderAwayHere();
+  renderAwayHere(); renderSync();
   const coord = roster.nodes.find(n => n.is_coordinator);
   // In the app: this device's Clamor (the app updates it); in a browser: the coordinator's.
   $('version').textContent = 'Clamor ' + ((inApp && appState.version) || coord?.build?.version || '');
@@ -1599,6 +1600,7 @@ async function loadChats() {
   chatList = await api('/api/chats');
   if (privateHere === null) privateHere = (await fetch('/api/private/status').catch(() => ({ ok: false }))).ok;
   if (privateHere) privateList = (await fetch('/api/private/chats').then(r => r.ok ? r.json() : { conversations: [] })).conversations;
+  loadSync();
   renderChatList();
 }
 function chatListHtml() {
@@ -2206,6 +2208,48 @@ window.checkHere = async el => {
   try { const r = await fetch('/api/here/check', { method: 'POST' }).then(r => r.json()); hereCheck = (r.ok ? '✓ ' : '✗ ') + r.message + (r.ms ? ` (${(r.ms / 1000).toFixed(1)} s)` : ''); } catch (e) { hereCheck = '✗ ' + (e.message || e); }
   el.disabled = false; renderAwayHere();
 };
+let syncInfo = null;
+// Private chats on the person's other devices (sync.rs): on by default; keys go only between
+// devices linked by hand, after checking both show the same code.
+function renderSync() {
+  const s = syncInfo, box = $('sync-here');
+  $('sync-wrap').hidden = !s;
+  const unlinked = s && s.on ? (s.devices || []).filter(d => !d.linked) : [];
+  $('settings-dot').hidden = !unlinked.length;
+  if (!s || !box) return;
+  const state = !s.on ? 'Off: private chats stay on this device only'
+    : s.state === 'waiting' ? 'Link this device with one of your others (below) to see your private chats here'
+    : s.state === 'error' ? "Couldn't sync just now: " + (s.message || '') + '. Clamor keeps trying.'
+    : s.state === 'synced' ? ((s.devices || []).some(d => d.linked) ? "On: on your linked devices, encrypted so the coordinator (and its owner) can't read them" : 'On: link your other devices below to see your private chats on them')
+    : 'On';
+  const devs = !s.on ? '' : (s.devices || []).map(d => `<div class="item">${ic('mobile', 'lead-icon')}<div class="text"><span class="h">${esc(d.name || 'A device')}</span><span class="s">${d.linked ? (d.has_key ? 'Linked: private chats go both ways' : 'Linked here: press Link on ' + esc(d.name || 'it') + ' too') : 'Not linked yet'}</span></div><button class="btn ${d.linked ? 'text' : 'tonal'} st" onclick="${d.linked ? 'unlinkDevice' : 'linkDevice'}('${esc(d.ed)}')">${d.linked ? 'Unlink' : 'Link'}</button></div>`).join('');
+  box.innerHTML = `<label class="item st">${ic('lock', 'lead-icon')}<div class="text"><span class="h">Sync my private chats</span><span class="s">${esc(state)}</span></div><span class="switch"><input type="checkbox" ${s.on ? 'checked' : ''} onchange="setSync(this.checked, this)"></span></label>` + devs
+    + (s.on && !(s.devices || []).length ? `<div class="item"><div class="text"><span class="s">Your other devices show here once they are in the swarm with the Clamor app (Add one of my devices).</span></div></div>` : '');
+}
+const syncDevice = ed => (syncInfo?.devices || []).find(d => d.ed === ed);
+const postJson = (url, body) => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+window.linkDevice = async ed => {
+  const d = syncDevice(ed); if (!d) return;
+  const name = d.name || 'that device';
+  if (!await confirmDialog(`Link with ${name}?`, `Code: ${d.code}. Open Settings on ${name}: it must show the same code. Press Link there too. If the codes differ, don't link: something is in between.`, 'Codes match')) return;
+  const r = await postJson('/api/private/sync/link', { ed, link: true });
+  snack(r.ok ? `Linked with ${name}` : await r.text()); loadSync();
+};
+window.unlinkDevice = async ed => {
+  const d = syncDevice(ed); if (!d) return;
+  if (!await confirmDialog(`Unlink ${d.name || 'this device'}?`, 'This device stops handing it your chat key. What it already has stays on it.', 'Unlink', true)) return;
+  await postJson('/api/private/sync/link', { ed, link: false });
+  loadSync();
+};
+window.setSync = async (on, el) => {
+  if (!on && !await confirmDialog('Stop syncing private chats?', 'New private chats on this device stay here only. Chats already on your other devices stay there.', 'Stop syncing', true)) { el.checked = true; return; }
+  await postJson('/api/private/sync', { on });
+  loadSync();
+};
+async function loadSync() {
+  syncInfo = privateHere ? await fetch('/api/private/sync').then(r => r.ok ? r.json() : null).catch(() => null) : null;
+  renderSync();
+}
 async function refresh() {
   if (busy) return; busy = true;
   try {
@@ -2234,6 +2278,8 @@ async function refresh() {
     if (screen === 'models') loadCatalog(false);
     if (me.role !== 'member') renderCoord();
     if (!chatList) await loadChats();
+    // Private chats from this person's other devices arrive by themselves (sync.rs).
+    else if (privateHere) { const n = JSON.stringify(privateList.map(c => [c.id, c.count, c.title])); privateList = (await fetch('/api/private/chats').then(r => r.ok ? r.json() : { conversations: privateList })).conversations; if (JSON.stringify(privateList.map(c => [c.id, c.count, c.title])) !== n) renderChatList(); loadSync(); }
     loadThread(false);
   } catch (e) {
     snack('Cannot reach the swarm: ' + (e.message || e));

@@ -161,6 +161,8 @@ pub async fn join(mut addr: String, creds: Credentials, id: Option<String>, mut 
     if let Some(bind) = &creds.dashboard {
         if crate::dashproxy::serve(bind, dash.clone(), private.clone()).await? {
             println!("the swarm's dashboard is at http://{bind}/ on this device");
+            // Its private chats on the person's other devices too (sync.rs).
+            tokio::spawn(crate::sync::run(dash.clone(), private.clone()));
         } else {
             println!("{bind} is taken: not serving the swarm's dashboard on this device");
         }

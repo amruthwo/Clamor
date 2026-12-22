@@ -28,6 +28,9 @@ hex = "0.4.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 self-replace = "1.5.1"
 sha2 = "0.11.1"
+# Private chats synced across a person's devices (src/sync.rs): X25519 and ChaCha20-Poly1305.
+curve25519-dalek = "5.0.0"
+ring = "0.17"
 tar = "0.4.46"
 ureq = "3.5.2"
 zip = { version = "9.6.0", default-features = false, features = ["deflate"] }

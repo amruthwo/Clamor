@@ -32,8 +32,9 @@ computer, so your personal chats already stay on it.
 ## What it protects, and what it does not
 
 **Protected:** what you write and what the model answers. It is never sent anywhere as text,
-and never stored anywhere but on your device. The swarm's owner cannot read it in the
-coordinator's files, because it is not there.
+and stored readable only on your own devices (the coordinator keeps a sealed copy for your other
+devices that it cannot open; see below). The swarm's owner cannot read it in the
+coordinator's files.
 
 **Not hidden:**
 
@@ -48,12 +49,32 @@ coordinator's files, because it is not there.
 So: private from the other people in the swarm, including whoever runs it, unless someone makes
 a deliberate technical effort to reconstruct it.
 
+## On all your devices
+
+Your private chats follow you to your other devices in the swarm (on by default; **Settings →
+Private chats on your devices**). Each person has a **chat key** that only their own devices
+hold. Every change (a new chat, a message, a deletion) goes to the coordinator sealed with that
+key: the coordinator keeps the sealed pieces so your devices catch up even if they are never on
+at the same time, but it cannot read them. Your devices merge what the others wrote; two devices
+writing while apart lose nothing.
+
+**Linking a new device, once.** Add the device with **Add one of my devices**, then press **Link**
+on both devices: each shows a six-digit code, and the codes must match. Only then does one hand
+the chat key to the other. The check matters because the coordinator keeps the list of your
+devices: if someone added a device of their own under your name, its code would not match yours.
+Don't link if the codes differ.
+
+What sync does not hide from the coordinator: that your devices sync, when, and how much.
+Deleted chats leave the coordinator when your devices next tidy up the log (straight after the
+deletion when one of them is online). A device you unlink keeps what it already had; there is no
+way to take it back from a device, so unlink and remove a lost device from the swarm.
+
+Switch **Sync my private chats** off on a device to keep its new private chats on it only.
+
 ## Good to know
 
 - Your device needs room for its two ends of the model, and does the heaviest per-word work at
   the very end of the model, so a private chat can be a little slower than a normal one.
-- Private chats are kept per swarm on each device. They do not (yet) follow you to your other
-  devices.
 - **Away from home** ([Buoy](away-from-home.md)), private chats still work, more slowly: the
   coordinator passes the numbers between your device and the devices at home, encrypted end to end
   so it can't read them. Use private chats once at home first: that is when your device gets its

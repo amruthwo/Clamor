@@ -47,6 +47,8 @@ pub async fn serve(bind: &str, target: Shared, private: crate::private::Shared) 
         .route("/api/private/status", get(private_status))
         .route("/api/private/open", post(private_open))
         .route("/api/private/close", post(private_close))
+        .route("/api/private/sync", get(sync_status).post(sync_set))
+        .route("/api/private/sync/link", post(sync_link))
         .route("/api/private/chats", get(private_list).post(private_new))
         .route("/api/private/chats/{id}", get(private_get).delete(private_delete))
         .route("/api/private/chats/{id}/messages", post(private_send))
@@ -132,6 +134,23 @@ async fn forward(State(target): State<Shared>, req: Request) -> Response {
         Err(e) if t.away.is_none() && !t.home => (StatusCode::BAD_GATEWAY, format!("cannot reach the swarm: this device is away from home, and the swarm's owner has not switched Buoy on ({e:#})")).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, format!("cannot reach the coordinator's dashboard: {e:#}")).into_response(),
     }
+}
+
+/// A request from this device itself to the coordinator's API (signed as this device), the way
+/// the dashboard's go: on the local network at home, else over Buoy. Returns status and body.
+pub async fn call(target: &Shared, method: &str, path_q: &str, body: Vec<u8>) -> Result<(u16, Vec<u8>)> {
+    let t = target.read().unwrap().clone().ok_or_else(|| anyhow::anyhow!("not connected to the swarm yet"))?;
+    let r = Outgoing { method, path_q, content_type: Some("application/json"), body: &body };
+    let lan = if t.home || t.away.is_none() { Some(send_lan(&t, &r).await) } else { None };
+    let resp = match (lan, &t.away) {
+        (Some(Ok(resp)), _) => resp,
+        (Some(Err(e)), None) => return Err(e),
+        (_, Some(away)) => exchange(away.open().await?, &t, &r).await?,
+        (None, None) => unreachable!(),
+    };
+    let status = resp.status().as_u16();
+    let bytes = to_bytes(resp.into_body(), 64 << 20).await?;
+    Ok((status, bytes.to_vec()))
 }
 
 /// A request to pass on.
@@ -241,6 +260,68 @@ async fn exchange<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send
 
 // ---------------------------------------------------------------- private chats, on this device
 
+/// GET /api/private/sync: this device's private chats on the person's other devices.
+async fn sync_status(State(p): P) -> axum::Json<serde_json::Value> {
+    let p = p.lock().unwrap();
+    let on = match (&p.swarm_id, p.config_dir.as_path()) {
+        (Some(id), dir) => crate::sync::DeviceState::load(dir, id).on,
+        _ => true,
+    };
+    let mut v = serde_json::to_value(&p.sync_view).unwrap();
+    v["on"] = on.into();
+    if v["state"] == "" {
+        v["state"] = "starting".into();
+    }
+    axum::Json(v)
+}
+
+#[derive(serde::Deserialize)]
+struct SyncSet {
+    on: bool,
+}
+
+/// POST /api/private/sync {on}: sync this device's private chats with the person's others, or not.
+async fn sync_set(State(p): P, axum::Json(req): axum::Json<SyncSet>) -> Result<axum::Json<serde_json::Value>, ApiError> {
+    let mut p = p.lock().unwrap();
+    let id = p.swarm_id.clone().ok_or((StatusCode::SERVICE_UNAVAILABLE, "not connected to the swarm yet".to_string()))?;
+    crate::sync::DeviceState::update(&p.config_dir, &id, |st| st.on = req.on);
+    if !req.on {
+        p.sync_view = crate::sync::View { state: "off", ..Default::default() };
+    }
+    crate::sync::nudge();
+    Ok(axum::Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(serde::Deserialize)]
+struct SyncLink {
+    ed: String,
+    #[serde(default = "yes")]
+    link: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// POST /api/private/sync/link {ed, link}: the person checked that both devices show the same
+/// code (link), or unlinks a device. Keys go only between linked devices.
+async fn sync_link(State(p): P, axum::Json(req): axum::Json<SyncLink>) -> Result<axum::Json<serde_json::Value>, ApiError> {
+    let p = p.lock().unwrap();
+    let id = p.swarm_id.clone().ok_or((StatusCode::SERVICE_UNAVAILABLE, "not connected to the swarm yet".to_string()))?;
+    if !p.sync_view.devices.iter().any(|d| d.ed == req.ed) {
+        return Err((StatusCode::NOT_FOUND, "not one of your devices that sync private chats".into()));
+    }
+    crate::sync::DeviceState::update(&p.config_dir, &id, |st| {
+        st.linked.retain(|l| *l != req.ed);
+        st.boxed.remove(&req.ed);
+        if req.link {
+            st.linked.push(req.ed);
+        }
+    });
+    crate::sync::nudge();
+    Ok(axum::Json(serde_json::json!({ "ok": true })))
+}
+
 type ApiError = (StatusCode, String);
 type P = State<crate::private::Shared>;
 
@@ -307,7 +388,9 @@ async fn private_list(State(p): P) -> Result<axum::Json<serde_json::Value>, ApiE
 async fn private_new(State(p): P) -> Result<axum::Json<serde_json::Value>, ApiError> {
     let mut p = p.lock().unwrap();
     let c = p.chats.as_mut().ok_or((StatusCode::SERVICE_UNAVAILABLE, "not connected to the swarm yet".to_string()))?;
-    Ok(axum::Json(serde_json::json!({ "id": c.create(crate::private::ME, clamor_proto::unix_now()) })))
+    let id = c.create(crate::private::ME, clamor_proto::unix_now());
+    crate::sync::nudge();
+    Ok(axum::Json(serde_json::json!({ "id": id })))
 }
 
 fn open(p: &crate::private::Private, id: &str) -> Result<crate::chats::Conversation, ApiError> {
@@ -331,6 +414,7 @@ async fn private_delete(State(p): P, axum::extract::Path(id): axum::extract::Pat
     let mut p = p.lock().unwrap();
     open(&p, &id)?;
     p.chats.as_mut().unwrap().delete(&id);
+    crate::sync::nudge();
     Ok(axum::Json(serde_json::json!({ "ok": true })))
 }
 
@@ -372,6 +456,7 @@ async fn private_send(State(p): P, axum::extract::Path(id): axum::extract::Path<
             let msg = failed(e);
             if let Some(c) = shared.lock().unwrap().chats.as_mut() {
                 c.append(&id, msg.clone());
+                crate::sync::nudge();
             }
             let _ = tx.send(Progress { done: Some(msg), ..Default::default() });
         }

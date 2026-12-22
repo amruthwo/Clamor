@@ -53,7 +53,8 @@ pub async fn serve(bind: &str, target: Shared, private: crate::private::Shared) 
         .route("/api/private/chats/{id}/stop", post(private_stop))
         // Documents are read here too, on this device: a file attached in the app never leaves it.
         .route("/api/extract", post(crate::extract::handler).layer(axum::extract::DefaultBodyLimit::max(crate::extract::MAX_FILE + (1 << 20))))
-        .with_state(private);
+        .with_state(private)
+        .layer(axum::Extension(target.clone()));
     let here = axum::Router::new().route("/api/here", get(here)).with_state(target.clone());
     let app = axum::Router::new().fallback(forward).with_state(target).merge(local).merge(here);
     tokio::spawn(async move {
@@ -212,21 +213,42 @@ async fn private_status(State(p): P) -> axum::Json<serde_json::Value> {
     axum::Json(serde_json::json!({ "available": true, "state": state, "message": message, "ring": p.ring, "layers_here": p.layers }))
 }
 
-async fn private_open(State(p): P) -> Result<axum::Json<serde_json::Value>, ApiError> {
-    let mut p = p.lock().unwrap();
-    let ctl = p.control.clone().ok_or((StatusCode::SERVICE_UNAVAILABLE, "not connected to the swarm".to_string()))?;
+async fn private_open(State(shared): P, axum::Extension(target): axum::Extension<Shared>) -> Result<axum::Json<serde_json::Value>, ApiError> {
+    let mut p = shared.lock().unwrap();
     if matches!(p.state, crate::private::State::Ready | crate::private::State::Starting) {
         return Ok(axum::Json(serde_json::json!({ "ok": true })));
     }
+    // Away from home: over Buoy, through the coordinator (slower).
+    if !p.at_home() {
+        let away = target.read().unwrap().as_ref().and_then(|t| t.away.clone()).ok_or((StatusCode::SERVICE_UNAVAILABLE, "not connected to the swarm".to_string()))?;
+        p.state = crate::private::State::Starting;
+        drop(p);
+        tokio::spawn(async move {
+            if let Err(e) = crate::private::open_away(away, shared.clone()).await {
+                eprintln!("private chats away from home: {e:#}");
+                let mut p = shared.lock().unwrap();
+                p.stop();
+                p.state = crate::private::State::Failed(format!("{e:#}"));
+            }
+        });
+        return Ok(axum::Json(serde_json::json!({ "ok": true, "away": true })));
+    }
+    let ctl = p.control.clone().ok_or((StatusCode::SERVICE_UNAVAILABLE, "not connected to the swarm".to_string()))?;
     ctl.send(clamor_proto::Message::PrivateOpen).map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "not connected to the swarm".to_string()))?;
     p.state = crate::private::State::Starting;
     Ok(axum::Json(serde_json::json!({ "ok": true })))
 }
 
-async fn private_close(State(p): P) -> axum::Json<serde_json::Value> {
+async fn private_close(State(p): P, axum::Extension(target): axum::Extension<Shared>) -> axum::Json<serde_json::Value> {
     let mut p = p.lock().unwrap();
-    if let Some(ctl) = &p.control {
-        let _ = ctl.send(clamor_proto::Message::PrivateClose);
+    if p.at_home() {
+        if let Some(ctl) = &p.control {
+            let _ = ctl.send(clamor_proto::Message::PrivateClose);
+        }
+    } else if let Some(away) = target.read().unwrap().as_ref().and_then(|t| t.away.clone()) {
+        tokio::spawn(async move {
+            let _ = away.request("POST", "/api/buoy/private/close", None).await;
+        });
     }
     p.stop();
     p.state = crate::private::State::Off;

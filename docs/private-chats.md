@@ -54,3 +54,7 @@ a deliberate technical effort to reconstruct it.
   the very end of the model, so a private chat can be a little slower than a normal one.
 - Private chats are kept per swarm on each device. They do not (yet) follow you to your other
   devices.
+- **Away from home** ([Buoy](away-from-home.md)), private chats still work, more slowly: the
+  coordinator passes the numbers between your device and the devices at home, encrypted end to end
+  so it can't read them. Use private chats once at home first: that is when your device gets its
+  part of the model.

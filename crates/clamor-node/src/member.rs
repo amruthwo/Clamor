@@ -160,9 +160,15 @@ pub async fn join(mut addr: String, creds: Credentials, id: Option<String>, mut 
     let mut swarm_id: Option<String> = None;
     // Away from home, the dashboard on this device works over Buoy from the start (if the swarm
     // has it on), without waiting to reach the coordinator on the local network.
-    if let Some(t) = remembered_target(&creds, &addr) {
+    if let Some((t, sid)) = remembered_target(&creds, &addr) {
         if t.away.is_some() {
             println!("the swarm's dashboard on this device also works away from home (Buoy)");
+            // Private chats too: its conversations, and how it loads its ends.
+            let id2 = NodeId(String::new());
+            let class = tokio::task::spawn_blocking(move || probe::probe_node(id2).class).await?;
+            let mut p = private.lock().unwrap();
+            p.swarm(&sid);
+            p.engine = Some((engine.clone(), overrides.for_swarm(&sid, class).unwrap_or_else(|| Policy::default_for(class))));
         }
         *dash.write().unwrap() = Some(t);
     }
@@ -344,6 +350,8 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
     let owner_policy = overrides.for_swarm(&sid, class);
     write_msg(&mut wr, &Message::OwnerPolicy { policy: owner_policy }).await?;
     let mut policy = owner_policy.unwrap_or_else(|| Policy::default_for(class));
+    // Private chats away from home load this device's ends with these.
+    private.lock().unwrap().engine = Some((engine.clone(), policy));
     let mut pause = crate::neighbour::PauseState::default();
     let mut paused_reason: Option<String> = None;
     // Something the owner should know about the last settings change (e.g. needs a restart).
@@ -474,6 +482,7 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
                         println!("settings updated: {}", describe_policy(&p));
                         crate::neighbour::save_settings(&sid, &p);
                         policy = p;
+                        private.lock().unwrap().engine = Some((engine.clone(), policy));
                     }
                     Message::Approved { keys } => set_allowed(allowed, &keys, &ch.coordinator_key),
                     Message::Ping { seq, sent_unix_ms } => {
@@ -626,14 +635,14 @@ fn away_from(key: &ed25519_dalek::SigningKey, coordinator_key: &str, hint: Optio
 
 /// The dashboard proxy's target from the remembered swarm (the one last reached at `addr`, else
 /// the most recent), before the coordinator is reached: not at home, Buoy if it was on.
-fn remembered_target(creds: &Credentials, addr: &str) -> Option<crate::dashproxy::Target> {
+fn remembered_target(creds: &Credentials, addr: &str) -> Option<(crate::dashproxy::Target, String)> {
     let all = crate::auth::MemberProfile::all(&creds.config_dir);
     let p = all.iter().find(|p| p.addresses.iter().any(|a| a == addr)).or_else(|| all.iter().max_by_key(|p| p.last_joined_unix))?;
     let fp = clamor_transport::tls::parse_fingerprint(p.portal_tls_fp.as_deref()?).ok()?;
     let host = p.addresses.first()?.rsplit_once(':').map(|(h, _)| h.trim_matches(['[', ']']).to_string())?;
     let key = creds.device.swarm_key(&p.swarm_id);
     let away = away_from(&key, &p.coordinator_key, p.buoy.clone());
-    Some(crate::dashproxy::Target { host, port: p.portal_tls_port?, fingerprint: fp, key, home: false, away })
+    Some((crate::dashproxy::Target { host, port: p.portal_tls_port?, fingerprint: fp, key, home: false, away }, p.swarm_id.clone()))
 }
 
 /// Devices this node's share server answers: the swarm's approved devices and its coordinator.

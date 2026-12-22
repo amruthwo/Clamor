@@ -22,8 +22,15 @@ Clamor calls this **Buoy**. It is **off until the swarm's owner switches it on**
 
 ## What works away from home
 
-In the app on your phone or computer, everything works as at home except **private chats**,
-which need you at home for now. The app shows "Away from home · Buoy connected" while it is away.
+In the app on your phone or computer, everything works as at home. The app shows "Away from
+home · Buoy connected" while it is away.
+
+**Private chats** work too, more slowly. At home, your device and the devices running the middle
+of the model pass numbers straight to each other. Away from home they can't reach each other, so
+the coordinator passes them along, still encrypted between your device and theirs: the coordinator
+can't read them, the same as at home. Every word crosses the internet twice, so replies come
+slower. Your device needs its part of the model, which it gets the first time you use private
+chats **at home** and then keeps.
 
 Apps on a computer that joined the swarm (coding tools, scripts) keep using
 `http://127.0.0.1:7421` on that computer: it is the swarm's dashboard and API on that device, and
@@ -85,6 +92,5 @@ reach home until it has been home once.
 
 ## Not yet
 
-- Private chats away from home.
 - Joining a new device from away (devices join at home).
 - `clamor-node relay` (running your own relay with Clamor itself); use iroh-relay for now.

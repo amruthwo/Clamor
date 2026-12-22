@@ -238,12 +238,90 @@ impl Away {
         c.as_ref().and_then(|(_, conn)| turned_away(conn)).unwrap_or(e)
     }
 
+    /// One request home; the whole response (status and body). For small requests made by this
+    /// device itself (not the dashboard's, which `dashproxy` streams).
+    pub async fn request(&self, method: &str, path: &str, body: Option<&serde_json::Value>) -> Result<(u16, Vec<u8>)> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let body = body.map(|b| b.to_string()).unwrap_or_default();
+        let mut s = self.open().await?;
+        let auth = crate::auth::sign_share_request(&self.key, &format!("{method} {path}"));
+        let head = format!("{method} {path} HTTP/1.0\r\nHost: clamor\r\n{}: {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", crate::auth::SHARE_AUTH_HEADER, body.len());
+        s.write_all(head.as_bytes()).await?;
+        s.write_all(body.as_bytes()).await?;
+        s.flush().await?;
+        let mut raw = Vec::new();
+        match tokio::time::timeout(Duration::from_secs(120), s.read_to_end(&mut raw)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return Err(self.explain(e.into()).await),
+            Err(_) => anyhow::bail!("no answer from home in 2 minutes"),
+        }
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| anyhow!("bad response from home"))?;
+        let status = String::from_utf8_lossy(&raw[..split]).lines().next().and_then(|l| l.split(' ').nth(1)).and_then(|c| c.parse().ok()).ok_or_else(|| anyhow!("bad status line"))?;
+        Ok((status, raw[split + 4..].to_vec()))
+    }
+
+    /// A raw two-way link home for `path` (an HTTP upgrade), once the coordinator has the other
+    /// end: what the coordinator sent after its answer, and the stream. Waits up to `wait`.
+    pub async fn link(&self, path: &str, wait: Duration) -> Result<(Vec<u8>, tokio::io::Join<iroh::endpoint::RecvStream, iroh::endpoint::SendStream>)> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = self.open().await?;
+        let auth = crate::auth::sign_share_request(&self.key, &format!("POST {path}"));
+        let head = format!("POST {path} HTTP/1.1\r\nHost: clamor\r\nConnection: Upgrade\r\nUpgrade: clamor-link\r\n{}: {auth}\r\nContent-Length: 0\r\n\r\n", crate::auth::SHARE_AUTH_HEADER);
+        s.write_all(head.as_bytes()).await?;
+        s.flush().await?;
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let split = loop {
+            if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i;
+            }
+            let n = tokio::time::timeout(wait, s.read(&mut buf)).await.map_err(|_| anyhow!("timed out"))??;
+            if n == 0 {
+                return Err(self.explain(anyhow!("the connection home closed")).await);
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if raw.len() > 64 << 10 {
+                anyhow::bail!("bad response from home");
+            }
+        };
+        let head = String::from_utf8_lossy(&raw[..split]).to_string();
+        let status: u16 = head.lines().next().and_then(|l| l.split(' ').nth(1)).and_then(|c| c.parse().ok()).ok_or_else(|| anyhow!("bad status line"))?;
+        if status != 101 {
+            // The refusal's text (HTTP/1.1 keeps the stream open: read just its length).
+            let len = head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse::<usize>().ok())).unwrap_or(0).min(64 << 10);
+            let mut rest = raw[split + 4..].to_vec();
+            while rest.len() < len {
+                match tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await {
+                    Ok(Ok(n)) if n > 0 => rest.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            return Err(LinkRefused { status, message: String::from_utf8_lossy(&rest).trim().to_string() }.into());
+        }
+        Ok((raw[split + 4..].to_vec(), s))
+    }
+
     /// "direct", "relayed", or None when not connected.
     pub async fn path(&self) -> Option<&'static str> {
         let c = self.conn.lock().await;
         c.as_ref().filter(|(_, conn)| conn.close_reason().is_none()).map(|(_, conn)| path_of(conn))
     }
 }
+
+/// The coordinator answered a link request with something other than "go ahead".
+#[derive(Debug)]
+pub struct LinkRefused {
+    pub status: u16,
+    pub message: String,
+}
+
+impl std::fmt::Display for LinkRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.message, self.status)
+    }
+}
+
+impl std::error::Error for LinkRefused {}
 
 // ------------------------------------------------------------------- coordinator side
 
@@ -431,12 +509,15 @@ async fn serve_connection(shared: crate::coordinator::Shared, app: axum::Router,
         tokio::spawn(async move {
             let io = hyper_util::rt::TokioIo::new(tokio::io::join(recv, send));
             let svc = hyper_util::service::TowerToHyperService::new(app);
-            let _ = hyper::server::conn::http1::Builder::new().serve_connection(io, svc).await;
+            // Upgrades: a private ring's links (see `api_ring_link`).
+            let _ = hyper::server::conn::http1::Builder::new().serve_connection(io, svc).with_upgrades().await;
         });
     }
     let mut sw = shared.lock().unwrap();
     if sw.buoy.conns.get(&key_hex).is_some_and(|(_, c)| c.stable_id() == conn.stable_id()) {
         sw.buoy.conns.remove(&key_hex);
+        // Its private ring's links went through this connection.
+        crate::pipeline::close_away(&mut sw, &key);
     }
     drop(sw);
     refresh_visitors(&shared);
@@ -463,7 +544,11 @@ mod tests {
         let auth = crate::coordinator::SwarmAuth::new(profile, key, dir.to_path_buf());
         let shared: crate::coordinator::Shared = Arc::new(std::sync::Mutex::new(crate::coordinator::Swarm::new("t".into(), auth, clamor_proto::NodeId("coord".into()), engine, 0, true, None)));
         let who = |axum::Extension(c): axum::Extension<crate::access::Caller>| async move { c.person };
-        let app = axum::Router::new().route("/who", axum::routing::get(who)).layer(axum::middleware::from_fn_with_state(shared.clone(), crate::access::layer)).with_state(shared.clone());
+        let app = axum::Router::new()
+            .route("/who", axum::routing::get(who))
+            .route("/api/buoy/private", axum::routing::post(api_private_open))
+            .route("/api/buoy/ring/{ring}/{end}", axum::routing::post(api_ring_link))
+            .layer(axum::middleware::from_fn_with_state(shared.clone(), crate::access::layer)).with_state(shared.clone());
         tokio::spawn(run_home(shared.clone(), app, 0));
         for _ in 0..100 {
             if shared.lock().unwrap().buoy.status.state == "on" {
@@ -490,6 +575,25 @@ mod tests {
         let text = String::from_utf8_lossy(&out).to_string();
         let status = text.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
         Ok((status, text.split("\r\n\r\n").nth(1).unwrap_or_default().to_string()))
+    }
+
+    /// Private chats away from home: the links of a ring are only for that ring's own device (here
+    /// there is none), and asking for a ring says plainly why there can't be one.
+    #[tokio::test]
+    async fn private_ring_links_are_only_for_their_own_ring() {
+        let dir = std::env::temp_dir().join(format!("clamor-buoy-ring-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (shared, a, _) = home(&dir).await;
+        let from_a = away(&shared, &a);
+        let e = from_a.link("/api/buoy/ring/7/tail", Duration::from_secs(10)).await.unwrap_err();
+        assert_eq!(e.downcast_ref::<LinkRefused>().map(|r| r.status), Some(404), "{e:#}");
+        let e = from_a.link("/api/buoy/ring/7/elsewhere", Duration::from_secs(10)).await.unwrap_err();
+        assert_eq!(e.downcast_ref::<LinkRefused>().map(|r| r.status), Some(404), "{e:#}");
+        let (status, body) = from_a.request("POST", "/api/buoy/private", Some(&serde_json::json!({ "tls_fp": "ab".repeat(32) }))).await.unwrap();
+        assert_eq!((status, String::from_utf8_lossy(&body).contains("no model is running")), (409, true), "{}", String::from_utf8_lossy(&body));
+        let (status, _) = from_a.request("POST", "/api/buoy/private", Some(&serde_json::json!({ "tls_fp": "not a fingerprint" }))).await.unwrap();
+        assert_eq!(status, 400);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -622,4 +726,94 @@ pub async fn api_device(axum::extract::State(shared): axum::extract::State<crate
     sw.auth.save();
     sw.buoy.changed.notify_one();
     Ok(serde_json::json!({ "ok": true }).into())
+}
+
+// ------------------------------------------------------------ private chats away from home
+
+#[derive(Deserialize)]
+pub struct PrivateReq {
+    /// The asker's TLS certificate: the middle's devices pin it for the ring's links.
+    tls_fp: String,
+}
+
+type Caller = axum::Extension<crate::access::Caller>;
+type ViaExt = Option<axum::Extension<crate::access::Via>>;
+
+/// The asking device's key, when the request came over Buoy, and its id.
+fn away_device(caller: &crate::access::Caller, via: &ViaExt) -> Result<([u8; 32], clamor_proto::NodeId), (axum::http::StatusCode, String)> {
+    let Some(axum::Extension(crate::access::Via::Buoy(key))) = via else {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "only for devices away from home".into()));
+    };
+    let device = caller.device.clone().ok_or((axum::http::StatusCode::BAD_REQUEST, "only for devices".to_string()))?;
+    Ok((*key, clamor_proto::NodeId(device)))
+}
+
+/// POST /api/buoy/private: a private ring for a device away from home. Its assignment comes back
+/// in the answer (the `PrivateAssign` message a device at home gets on its control connection).
+pub async fn api_private_open(axum::extract::State(shared): axum::extract::State<crate::coordinator::Shared>, axum::Extension(caller): Caller, via: ViaExt, axum::Json(req): axum::Json<PrivateReq>) -> Result<axum::Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let (key, device) = away_device(&caller, &via)?;
+    if clamor_transport::tls::parse_fingerprint(&req.tls_fp).is_err() {
+        return Err((axum::http::StatusCode::BAD_REQUEST, "bad certificate fingerprint".into()));
+    }
+    let engine = shared.lock().unwrap().engine.clone();
+    let m = crate::pipeline::open_private_for(&shared, &engine, &device, Some(crate::pipeline::AwayAsker { key, tls_fp: req.tls_fp })).map_err(|e| (axum::http::StatusCode::CONFLICT, format!("{e:#}")))?;
+    Ok(axum::Json(serde_json::to_value(m).unwrap_or_default()))
+}
+
+/// POST /api/buoy/private/close
+pub async fn api_private_close(axum::extract::State(shared): axum::extract::State<crate::coordinator::Shared>, axum::Extension(caller): Caller, via: ViaExt) -> Result<axum::Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let (key, _) = away_device(&caller, &via)?;
+    crate::pipeline::close_away(&mut shared.lock().unwrap(), &key);
+    Ok(axum::Json(serde_json::json!({ "ok": true })))
+}
+
+/// POST /api/buoy/ring/{ring}/{end} (an upgrade): one of a private ring's two links, passed
+/// along by the coordinator. "head": the asker's head to the first middle stage (dialled now).
+/// "tail": the last middle stage to the asker's tail (the next connection it makes, up to 10
+/// minutes). The bytes are TLS between the asker and that stage: the coordinator can't read them.
+pub async fn api_ring_link(axum::extract::State(shared): axum::extract::State<crate::coordinator::Shared>, axum::Extension(caller): Caller, via: ViaExt, axum::extract::Path((ring, end)): axum::extract::Path<(u32, String)>, mut req: axum::extract::Request) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let (key, _) = match away_device(&caller, &via) {
+        Ok(k) => k,
+        Err(e) => return e.into_response(),
+    };
+    let Some(on_upgrade) = req.extensions_mut().remove::<hyper::upgrade::OnUpgrade>() else {
+        return (axum::http::StatusCode::BAD_REQUEST, "expected an upgrade").into_response();
+    };
+    let found = {
+        let sw = shared.lock().unwrap();
+        sw.pipelines.iter().flat_map(|p| p.rings.iter()).find(|r| r.ring == ring).and_then(|r| r.away.as_ref()).filter(|a| a.key == key).map(|a| (a.head_to.clone(), a.tails.clone()))
+    };
+    let Some((head_to, tails)) = found else {
+        return (axum::http::StatusCode::NOT_FOUND, "no such private ring").into_response();
+    };
+    let tcp = match end.as_str() {
+        "head" => match tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect(&head_to)).await {
+            Ok(Ok(t)) => t,
+            Ok(Err(e)) => return (axum::http::StatusCode::BAD_GATEWAY, format!("cannot reach the first part of the ring: {e}")).into_response(),
+            Err(_) => return (axum::http::StatusCode::GATEWAY_TIMEOUT, "cannot reach the first part of the ring".to_string()).into_response(),
+        },
+        "tail" => {
+            let mut rx = tails.lock().await;
+            match tokio::time::timeout(Duration::from_secs(600), rx.recv()).await {
+                Ok(Some(t)) => t,
+                Ok(None) => return (axum::http::StatusCode::NOT_FOUND, "the private ring has ended").into_response(),
+                Err(_) => return (axum::http::StatusCode::GATEWAY_TIMEOUT, "no connection yet").into_response(),
+            }
+        }
+        _ => return (axum::http::StatusCode::NOT_FOUND, "no such link").into_response(),
+    };
+    let _ = tcp.set_nodelay(true);
+    tokio::spawn(async move {
+        let Ok(up) = on_upgrade.await else { return };
+        let mut up = hyper_util::rt::TokioIo::new(up);
+        let mut tcp = tcp;
+        let _ = tokio::io::copy_bidirectional(&mut up, &mut tcp).await;
+    });
+    axum::response::Response::builder()
+        .status(axum::http::StatusCode::SWITCHING_PROTOCOLS)
+        .header(axum::http::header::CONNECTION, "upgrade")
+        .header(axum::http::header::UPGRADE, "clamor-link")
+        .body(axum::body::Body::empty())
+        .unwrap()
 }

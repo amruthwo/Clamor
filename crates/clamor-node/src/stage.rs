@@ -132,6 +132,8 @@ pub struct Assignment {
     /// Speculative decoding (the coordinator's head stage only): a small model of the same
     /// family that guesses words ahead, loaded next to this stage.
     pub draft: Option<std::path::PathBuf>,
+    /// Compute threads asked for by the coordinator (Molt), within the owner's share.
+    pub threads: Option<u32>,
 }
 
 pub struct Started {
@@ -235,7 +237,7 @@ pub async fn start(cfg: &EngineConfig, a: &Assignment, progress: impl FnMut(u64,
         stage: StageOptions {
             device: 0,
             n_ctx: a.n_ctx,
-            n_threads: crate::neighbour::threads_for(&a.policy, cfg.threads, clamor_engine_ggml::default_threads()),
+            n_threads: stage_threads(&a.policy, cfg.threads, a.threads),
             embed: Some(a.embed),
             // Half the memory of f32, so long contexts fit (within ~0.1% of exact; same tokens).
             kv_type: clamor_engine_ggml::KvType::F16,
@@ -299,6 +301,11 @@ pub async fn start(cfg: &EngineConfig, a: &Assignment, progress: impl FnMut(u64,
     })
     .await
     .with_context(|| format!("loading layers {}..{} of {}", a.layer_start, a.layer_end, a.model))?;
+    let mut exec = exec;
+    // Test hook: a slow device (so Molt has something to find), this long per layer per word.
+    if let Some(ms) = std::env::var("CLAMOR_TEST_SLOW_MS_PER_LAYER").ok().and_then(|v| v.parse::<u64>().ok()) {
+        exec.slow = Some(Duration::from_millis(ms * (a.layer_end - a.layer_start) as u64));
+    }
     let load_ms = t0.elapsed().as_millis() as u64;
 
     // Test hook: listen somewhere else, so the previous stage cannot reach this one (a firewall).
@@ -400,6 +407,15 @@ impl Drop for StopOnDrop {
 #[derive(Clone)]
 pub struct ComputeThread {
     jobs: std::sync::mpsc::Sender<Job>,
+    /// Test hook (CLAMOR_TEST_SLOW_MS_PER_LAYER): a slow device, this long per word.
+    slow: Option<Duration>,
+}
+
+/// A stage's compute threads: what the coordinator asked for (Molt), never more than the owner's
+/// processor share allows; else the share.
+pub fn stage_threads(policy: &clamor_proto::Policy, explicit: usize, asked: Option<u32>) -> usize {
+    let most = crate::neighbour::threads_for(policy, explicit, clamor_engine_ggml::default_threads());
+    asked.map(|t| (t as usize).clamp(1, most)).unwrap_or(most)
 }
 
 enum Job {
@@ -477,7 +493,7 @@ impl ComputeThread {
                 }
             })?;
         loaded_rx.await.map_err(|_| anyhow!("the compute thread stopped while loading"))??;
-        Ok(Self { jobs })
+        Ok(Self { jobs, slow: None })
     }
 }
 
@@ -487,6 +503,9 @@ impl StageExecutor for ComputeThread {
             StageInput::Tokens(t) => OwnedInput::Tokens(t.to_vec()),
             StageInput::Acts(a) => OwnedInput::Acts(a),
         };
+        if let Some(d) = self.slow {
+            std::thread::sleep(d);
+        }
         let (reply, answer) = std::sync::mpsc::sync_channel(1);
         self.jobs.send(Job::Forward { request, pos, input, reply }).map_err(|_| anyhow!("the compute thread has stopped"))?;
         answer.recv().map_err(|_| anyhow!("the compute thread has stopped"))?

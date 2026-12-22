@@ -129,6 +129,11 @@ pub struct Pipeline {
     /// A start without the blamed device was tried: done once.
     #[serde(skip)]
     pub retried: bool,
+    /// Started with what Molt learned for it (a layout or thread counts it measured faster).
+    pub tuned: bool,
+    /// Compute threads asked of each device (Molt), by node id.
+    #[serde(skip)]
+    pub threads: HashMap<String, u32>,
     /// Its stages were told to stop (it failed): done once.
     #[serde(skip)]
     pub stages_stopped: bool,
@@ -254,6 +259,9 @@ pub struct StageSpec {
     pub node: String,
     /// `[start, end)` layer range.
     pub layers: [u32; 2],
+    /// The GPU to run it on (an engine device name from the node's benchmark); None: its CPU.
+    #[serde(default)]
+    pub device: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -291,6 +299,13 @@ pub struct PipelineRequest {
     /// How many times it was started again after a failure.
     #[serde(default)]
     pub attempt: u32,
+    /// Compute threads per device (by node id), within each owner's processor share; devices
+    /// left out choose for themselves. Molt's tries set it; what Molt learned fills it otherwise.
+    #[serde(default)]
+    pub threads: HashMap<String, u32>,
+    /// Leave out what Molt learned for this model (its baseline and its tries).
+    #[serde(default)]
+    pub plain: bool,
 }
 
 /// Whether a model can go back to an earlier position (a KV cache can; a recurrent state cannot).
@@ -604,10 +619,17 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
     let mut planner_nodes: Option<Vec<plan::PlanNode>> = None;
     let mut replans = 0;
     // The GPU each planned stage runs on (by node); a node absent here runs on its CPU.
-    let mut devices: HashMap<NodeId, String> = HashMap::new();
+    let mut devices: HashMap<NodeId, String>;
+    // What Molt learned for this model: used when the planner picks the same devices.
+    let learned = if req.stages.is_none() && !req.plain { shared.lock().unwrap().molt.learned(&req.model) } else { None };
+    let mut use_learned = learned.as_ref().is_some_and(|l| !l.stages.is_empty());
+    let mut tuned = false;
     let (layout, max_requests, needs) = loop {
         let layout: Vec<(NodeId, u32, u32)> = match &req.stages {
-            Some(specs) => specs.iter().map(|s| (NodeId(s.node.clone()), s.layers[0], s.layers[1])).collect(),
+            Some(specs) => {
+                devices = specs.iter().filter_map(|s| s.device.clone().map(|d| (NodeId(s.node.clone()), d))).collect();
+                specs.iter().map(|s| (NodeId(s.node.clone()), s.layers[0], s.layers[1])).collect()
+            }
             None => {
                 if planner_nodes.is_none() {
                     let sw = shared.lock().unwrap();
@@ -644,7 +666,19 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
                     bail!("the planner found no layout that fits: {}", p.notes.join("; "));
                 }
                 devices = p.stages.iter().filter_map(|s| s.device.clone().map(|d| (s.node.clone(), d))).collect();
-                p.stages.iter().map(|s| (s.node.clone(), s.layer_start, s.layer_end)).collect()
+                let planned: Vec<(NodeId, u32, u32)> = p.stages.iter().map(|s| (s.node.clone(), s.layer_start, s.layer_end)).collect();
+                let planned = normalize(planned, &coordinator, hp.n_layer)?;
+                // Molt measured another split of the same devices faster: use it.
+                match learned.as_ref().filter(|_| use_learned).and_then(|l| l.layout_for(&planned, &devices, hp.n_layer)) {
+                    Some(l) => {
+                        tuned = true;
+                        l
+                    }
+                    None => {
+                        tuned = false;
+                        planned
+                    }
+                }
             }
         };
         let layout = normalize(layout, &coordinator, hp.n_layer)?;
@@ -686,6 +720,12 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
         };
         match fit_requests(&plans) {
             Ok(r) => break (layout, r, plans.iter().map(|(_, m, _)| Some(m.need(r))).collect()),
+            // What Molt learned no longer fits (less memory free now): the planner's layout.
+            Err((_, why)) if tuned => {
+                println!("{}: the layout Molt learned does not fit now ({why}): using the planner's", req.model);
+                use_learned = false;
+                tuned = false;
+            }
             Err((0, why)) if with_encoder => {
                 println!("{}: no room for its image encoder on the coordinator ({why}): it will not see pictures", req.model);
                 with_encoder = false;
@@ -769,6 +809,14 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
         sw.next_epoch += 1;
         let session = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
         let act_dtype = req.act_dtype.unwrap_or(ActDType::F16);
+        // Thread counts: asked for, else what Molt learned (only with its layout's devices).
+        let mut threads: HashMap<String, u32> = req.threads.clone();
+        if threads.is_empty() && !req.plain && req.stages.is_none() {
+            if let Some(l) = learned.as_ref() {
+                threads = l.threads.iter().filter(|(n, _)| layout.iter().any(|(x, a, b)| &x.0 == *n && b > a)).map(|(n, t)| (n.clone(), *t)).collect();
+                tuned |= !threads.is_empty();
+            }
+        }
         let assigns: Vec<Assignment> = layout
             .iter()
             .enumerate()
@@ -802,6 +850,7 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
                 policy: sw.nodes.get(node).map(|e| e.report.policy).unwrap_or_else(|| Policy::default_for(DeviceClass::Desktop)),
                 // The coordinator's head guesses with the draft model (every stage understands it).
                 draft: if i == 0 && layout.iter().all(|(n, _, _)| *n == sw.coordinator || sw.nodes.get(n).and_then(|e| e.build.as_ref()).is_some_and(|b| b.features.iter().any(|f| f == "specdec"))) { draft.as_ref().map(|d| d.0.clone()) } else { None },
+                threads: threads.get(&node.0).copied(),
             })
             .collect();
         if let Some((i, (node, _, _))) = layout.iter().enumerate().find(|(i, (node, _, _))| !holders.contains(node) && assigns[*i].source.is_none()) {
@@ -865,6 +914,8 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
             retried: false,
             draft_model: None,
             drafting: false,
+            tuned,
+            threads: threads.clone(),
         });
         if assigns[0].draft.is_some() {
             if let Some(p) = sw.pipelines.last_mut() {
@@ -902,6 +953,7 @@ pub async fn start(shared: &Shared, req: PipelineRequest) -> Result<()> {
                 keep_others: true,
                 upstream_tls: a.upstream_tls.clone(),
                 downstream_tls: a.downstream_tls.clone(),
+                threads: a.threads,
             });
         }
     }
@@ -1221,7 +1273,7 @@ mod tests {
     #[test]
     fn failure_blames_the_cause_not_the_knock_on_effects() {
         let st = |n: &str| PipeStage { node: id(n), layer_start: 0, layer_end: 0, addr: String::new(), status: StageStatus::Loading, need_bytes: 0, device: None, ms: None, sent_max: None };
-        let mut p = Pipeline { model: "m".into(), epoch: 2, n_ctx: 8, n_layer: 4, tail_block: 4, table_on_disk: false, embedding: false, act_dtype: ActDType::F16, stages: vec![st("c"), st("a"), st("b")], first_failure: None, failure_is_cause: false, tokenizer: None, local_stats: None, tokenizer_note: None, head: None, local: None, local_exec: None, rings: Vec::new(), model_id: None, spec: None, request_settings: false, encoder: None, group: 2, speed_hint: 0.0, stages_stopped: false, local_path: None, request: None, blamed: None, note: None, retried: false, draft_model: None, drafting: false };
+        let mut p = Pipeline { model: "m".into(), epoch: 2, n_ctx: 8, n_layer: 4, tail_block: 4, table_on_disk: false, embedding: false, act_dtype: ActDType::F16, stages: vec![st("c"), st("a"), st("b")], first_failure: None, failure_is_cause: false, tokenizer: None, local_stats: None, tokenizer_note: None, head: None, local: None, local_exec: None, rings: Vec::new(), model_id: None, spec: None, request_settings: false, encoder: None, group: 2, speed_hint: 0.0, stages_stopped: false, local_path: None, request: None, blamed: None, note: None, retried: false, draft_model: None, drafting: false, tuned: false, threads: Default::default() };
         p.mark_failed(2, 0, None, "ring broken: tail link closed".into(), false);
         p.mark_failed(2, 1, Some(&id("a")), "upstream link closed".into(), false);
         assert_eq!(p.failure().as_deref(), Some("stage 0 (c): ring broken: tail link closed"), "only knock-on effects so far: the first");

@@ -23,6 +23,7 @@ mod member;
 mod sync;
 mod neighbour;
 mod people;
+mod molt;
 mod pipeline;
 mod pictures;
 pub mod buoy;

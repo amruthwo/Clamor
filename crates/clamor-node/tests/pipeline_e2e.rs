@@ -2909,3 +2909,87 @@ fn private_chats_follow_a_person_to_their_linked_devices() {
     wait_for("the chat gone on a", Duration::from_secs(60), &all, || http(da, "GET", &format!("/api/private/chats/{id}"), None).0 == 404);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Molt: with one device slow (a test hook makes b's layers take 30 ms each per word), Molt moves
+/// a layer off b, keeps it only because it is faster AND writes the same words, logs it in plain
+/// words; Undo puts the model back as it was. Answers match numpy's greedy all along.
+#[test]
+fn molt_moves_layers_off_a_slow_device_and_undo_puts_them_back() {
+    let dir = std::env::temp_dir().join(format!("clamor-node-molt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let Some(greedy) = python_fixture(&dir) else { return };
+    let models = dir.display().to_string();
+    let (ctrl, portal, data) = (free_port(), free_port(), free_port_run(16));
+    let (ctrl_s, portal_s, data_s) = (format!("127.0.0.1:{ctrl}"), format!("127.0.0.1:{portal}"), data.to_string());
+    // Molt only runs when asked here (idle for a day first), looks often and measures briefly.
+    let molt_env: &[(&str, &str)] = &[("CLAMOR_TEST_MOLT_TICK_MS", "300"), ("CLAMOR_TEST_MOLT_IDLE_SECS", "86400"), ("CLAMOR_TEST_MOLT_WORDS", "16"), ("CLAMOR_TEST_MOLT_TRIALS", "2")];
+    let coord = spawn_env(&dir, "coordinator", &["coordinator", "--passphrase", "tiny-test-words", "--id", "coord", "--bind", &ctrl_s, "--portal", &portal_s, "--models", &models, "--data-port", &data_s, "--quick-bench", "--no-update-check", "--config-dir", &cfg_dir(&dir, "coordinator"), "--participation", "full", "--allow-battery", "--priority", "normal"], molt_env);
+    wait_for("the portal", Duration::from_secs(120), &[&coord], || TcpStream::connect(("127.0.0.1", portal)).is_ok());
+    let a = spawn(&dir, "member-a", &["join", &ctrl_s, "--passphrase", "tiny-test-words", "--id", "a", "--models", &models, "--no-update-check", "--config-dir", &cfg_dir(&dir, "member-a"), "--participation", "full", "--allow-battery", "--priority", "normal"]);
+    let b = spawn_env(&dir, "member-b", &["join", &ctrl_s, "--passphrase", "tiny-test-words", "--id", "b", "--models", &models, "--no-update-check", "--config-dir", &cfg_dir(&dir, "member-b"), "--participation", "full", "--allow-battery", "--priority", "normal"], &[("CLAMOR_TEST_SLOW_MS_PER_LAYER", "30")]);
+    let all = [&coord, &a, &b];
+    wait_for("members to finish the muster", Duration::from_secs(120), &all, || {
+        let (_, r) = http(portal, "GET", "/api/roster", None);
+        let nodes = r["nodes"].as_array().cloned().unwrap_or_default();
+        ["a", "b"].iter().all(|id| nodes.iter().any(|n| n["id"] == *id && n["state"] == "ready"))
+    });
+    let (st, r) = http(portal, "POST", "/api/pipeline", Some(json!({ "model": "tiny.gguf", "ctx": 64, "stages": [{ "node": "a", "layers": [0, 2] }, { "node": "b", "layers": [2, 4] }] })));
+    assert_eq!(st, 200, "{r}");
+    let wait_ready = |what: &str| {
+        wait_for(what, Duration::from_secs(180), &all, || {
+            let (_, r) = http(portal, "GET", "/api/pipeline", None);
+            assert!(r["failure"].is_null(), "pipeline failed: {r}");
+            r["ready"] == true
+        })
+    };
+    wait_ready("the pipeline");
+    let answer = || {
+        let (st, r) = http(portal, "POST", "/api/generate", Some(json!({ "tokens": PROMPT, "max_new": N_GEN })));
+        assert_eq!(st, 200, "{r}");
+        r["tokens"].as_array().unwrap().iter().map(|t| t.as_u64().unwrap() as u32).collect::<Vec<u32>>()
+    };
+    assert_eq!(answer(), greedy);
+    let layout = || {
+        let (_, r) = http(portal, "GET", "/api/pipeline", None);
+        r["pipeline"]["stages"].as_array().unwrap().iter().filter(|s| s["layer_end"].as_u64() > s["layer_start"].as_u64()).map(|s| (s["node"].as_str().unwrap().to_string(), s["layer_start"].as_u64().unwrap(), s["layer_end"].as_u64().unwrap())).collect::<Vec<_>>()
+    };
+    let before = layout();
+    assert_eq!(before, vec![("a".to_string(), 0, 2), ("b".to_string(), 2, 4)]);
+
+    let (st, r) = http(portal, "POST", "/api/molt/run", None);
+    assert_eq!(st, 200, "{r}");
+    let mut molt = Value::Null;
+    wait_for("Molt to finish", Duration::from_secs(400), &all, || {
+        let (_, r) = http(portal, "GET", "/api/molt", None);
+        molt = r.clone();
+        r["doing"].is_null() && r["queue"].as_array().is_some_and(|q| q.is_empty()) && r["recent"].as_array().is_some_and(|j| !j.is_empty())
+    });
+    let log = molt["log"].as_array().unwrap();
+    assert!(!log.is_empty(), "Molt kept nothing: {molt}");
+    let first = log.last().unwrap();
+    assert_eq!(first["what"], "Moved 1 layer from b to a", "{molt}");
+    assert!(first["after_speed"].as_f64().unwrap() >= first["before_speed"].as_f64().unwrap() * 1.05, "{molt}");
+    assert_eq!(first["undone"], false);
+    let tries = molt["last_run"]["tried"].as_array().unwrap();
+    assert_eq!(tries[0]["outcome"], "kept", "{molt}");
+    wait_ready("the tuned pipeline");
+    let tuned = layout();
+    assert_eq!(tuned[0], ("a".to_string(), 0, 3), "a layer moved off the slow device: {tuned:?}");
+    assert_eq!(http(portal, "GET", "/api/pipeline", None).1["pipeline"]["tuned"], true, "the model shows it was tuned");
+    assert_eq!(answer(), greedy, "a tuned model writes the same words");
+
+    // Undo: back to the layout it had, the change marked undone.
+    let id = first["id"].as_u64().unwrap();
+    let (st, r) = http(portal, "POST", "/api/molt/undo", Some(json!({ "id": id })));
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["reloading"], json!(["tiny.gguf"]), "{r}");
+    wait_for("the model to go back", Duration::from_secs(240), &all, || {
+        let (_, m) = http(portal, "GET", "/api/molt", None);
+        let (_, p) = http(portal, "GET", "/api/pipeline", None);
+        m["doing"].is_null() && p["ready"] == true && layout() == before
+    });
+    let (_, m) = http(portal, "GET", "/api/molt", None);
+    assert!(m["log"].as_array().unwrap().iter().all(|c| c["undone"] == true), "{m}");
+    assert_eq!(answer(), greedy);
+}

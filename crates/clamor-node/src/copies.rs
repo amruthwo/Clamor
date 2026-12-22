@@ -177,7 +177,7 @@ fn tidy_and_choose(sw: &mut Swarm) -> Option<(u32, NodeId, PipelineRequest)> {
             model: cg.model.clone(),
             ctx: Some(cg.n_ctx),
             act_dtype: Some(cg.act_dtype),
-            stages: Some(vec![StageSpec { node: node.0.clone(), layers: [0, cg.n_layer] }]),
+            stages: Some(vec![StageSpec { node: node.0.clone(), layers: [0, cg.n_layer], device: None }]),
             sampling: cg.sampling,
             ignore_limits: false,
             add: true,
@@ -186,6 +186,8 @@ fn tidy_and_choose(sw: &mut Swarm) -> Option<(u32, NodeId, PipelineRequest)> {
             exclude: Vec::new(),
             attempt: 0,
             draft: Some(false),
+            threads: Default::default(),
+            plain: false,
         };
         return Some((g, node, req));
     }

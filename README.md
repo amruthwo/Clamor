@@ -54,9 +54,16 @@ passes work between them.
   swarm's model with an API key. See [connecting apps](docs/api.md).
 - **Share it with the household**: people have their own names and devices, with owner, admin and member roles.
   See [people](docs/people.md).
+- **Let it tune itself**: while nobody is using the swarm, Molt tries small changes (a few layers moved off the
+  slowest device, fewer threads on a busy processor) and keeps only those measured faster, twice, that still give
+  the same answers. Every change is listed in plain words with an Undo. See [Molt](docs/molt.md).
 
 <p align="center">
   <img src="assets/screenshots/phones.png" width="100%" alt="The Clamor app on a phone: the group chat; the Swarm tab with health, devices and people; Models with predicted speeds and filters; and the Coordinator tab for the swarm's owner.">
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/molt.png" width="62%" alt="Molt on a phone: Changes Molt kept, two moves of 2 layers from Mini PC to Living room PC, 15.3 to 16.5 and 16.5 to 18.3 words per second, each with Undo; and Molt's last run, listing four tries: two kept, one not faster, one not faster the second time.">
 </p>
 
 ## How it works

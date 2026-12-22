@@ -129,6 +129,9 @@ pub fn required(method: &Method, path: &str) -> Option<Role> {
         | ("POST", ["api", "mcp", _, "refresh"])
         | ("POST", ["api", "buoy", "devices", _])
         | ("POST", ["api", "buoy", "check"])
+        | ("POST", ["api", "molt", "settings"])
+        | ("POST", ["api", "molt", "run"])
+        | ("POST", ["api", "molt", "undo"])
         | ("DELETE", ["api", "pipeline"]) => Some(Role::Admin),
         _ => Some(Role::Member),
     }
@@ -187,6 +190,9 @@ mod tests {
         assert_eq!(required(&post, "/api/buoy/devices/k"), Some(Role::Admin));
         assert_eq!(required(&get, "/api/buoy"), Some(Role::Member));
         assert_eq!(required(&get, "/api/joins"), Some(Role::Admin));
+        assert_eq!(required(&post, "/api/molt/undo"), Some(Role::Admin), "Molt's changes: admins undo them");
+        assert_eq!(required(&get, "/api/molt"), Some(Role::Member), "everyone sees what Molt did");
+        assert_eq!(required(&post, "/api/molt/device"), Some(Role::Member), "a device's owner decides for it");
         assert_eq!(required(&post, "/api/joins/j/approve"), Some(Role::Admin));
         assert_eq!(required(&get, "/api/anything-new"), Some(Role::Member), "unknown routes are not open");
         assert!(Role::Owner > Role::Admin && Role::Admin > Role::Member);

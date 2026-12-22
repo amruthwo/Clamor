@@ -59,6 +59,11 @@ pub async fn serve(bind: String, tls_bind: String, shared: Shared) -> anyhow::Re
         .route("/api/nodes/{id}/name", post(set_device_name))
         .route("/api/pipeline", get(pipeline_status).post(pipeline_start).delete(pipeline_stop))
         .route("/api/pipeline/draft", post(set_drafting))
+        .route("/api/molt", get(crate::molt::status))
+        .route("/api/molt/settings", post(crate::molt::set_settings))
+        .route("/api/molt/run", post(crate::molt::run_now))
+        .route("/api/molt/undo", post(crate::molt::undo))
+        .route("/api/molt/device", post(crate::molt::set_device))
         .route("/api/generate", post(generate))
         .route("/api/chat", post(chat))
         .route("/v1/models", get(crate::openai::models))
@@ -279,7 +284,7 @@ fn row(entry: &NodeEntry, id: &NodeId, coordinator: &NodeId, sw: &crate::coordin
 }
 
 /// The person a device belongs to: the owner for the coordinator itself, else by its key.
-fn device_person(sw: &crate::coordinator::Swarm, id: &NodeId, entry: &NodeEntry) -> Option<String> {
+pub(crate) fn device_person(sw: &crate::coordinator::Swarm, id: &NodeId, entry: &NodeEntry) -> Option<String> {
     if *id == sw.coordinator {
         return sw.auth.profile.people.iter().find(|p| p.role == crate::people::Role::Owner).map(|p| p.id.clone());
     }

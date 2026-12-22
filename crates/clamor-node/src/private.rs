@@ -263,6 +263,7 @@ async fn load_ends(engine: &EngineConfig, policy: Policy, e: &Ends) -> Result<(H
         downstream_tls: Some(down),
         // Private ends run on the asker's CPU.
         device: None,
+        threads: None,
         policy,
         draft: None,
     };

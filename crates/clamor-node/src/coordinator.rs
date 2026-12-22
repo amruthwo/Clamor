@@ -227,6 +227,8 @@ pub struct Swarm {
     pub next_epoch: u32,
     /// Port the coordinator shares its own models on.
     pub share_port: Option<u16>,
+    /// Molt: what it learned about running models faster, and its jobs.
+    pub molt: crate::molt::Molt,
 }
 
 impl Swarm {
@@ -237,7 +239,9 @@ impl Swarm {
         let tls_server = clamor_transport::tls::server_config(&tls, None).expect("TLS config");
         engine.tls = Some(tls.clone());
         let buoy_changed = auth.changed.clone();
+        let molt = crate::molt::Molt::load(&auth.config_dir, &auth.profile.swarm_id);
         Swarm {
+            molt,
             tls,
             tls_server, name, auth, invite: None, join_hint: String::new(), portal_tls_port: None, buoy: crate::buoy::Home { changed: buoy_changed, ..Default::default() }, joins: Vec::new(), handovers: Vec::new(), chats, mcp, rates: Default::default(), generating: Default::default(), next_ring: 0, speeds: Default::default(), coordinator, nodes: BTreeMap::new(), next_generation: 1, engine, data_port, quick_bench, pipelines: Vec::new(), copy_groups: Default::default(), copy_backoff: Default::default(), next_epoch: 1, share_port }
     }
@@ -490,6 +494,8 @@ pub async fn run_listener(bind: &str, shared: Shared) -> Result<()> {
     let listener = TcpListener::bind(bind).await?;
     // Copies of a model that fits one device, on the others with room.
     tokio::spawn(crate::copies::manage(shared.clone()));
+    // Molt: tunes running models while the swarm is idle.
+    tokio::spawn(crate::molt::run(shared.clone()));
     // Model files added to or removed from this device's folder by hand, and its parts' size.
     tokio::spawn(watch_own_storage(shared.clone()));
     println!("control plane listening on {bind}");

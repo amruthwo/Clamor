@@ -535,6 +535,7 @@ pre.log { margin:0; padding:12px 14px; border-radius:12px; background:var(--surf
         <div><div class="section-title">People</div><div class="list" id="coord-people"></div></div>
         <div><div class="section-title">Devices</div><div class="list" id="coord-devices"></div></div>
         <div><div class="section-title">Tools (MCP)</div><div class="list" id="coord-tools"></div></div>
+        <div id="molt-wrap"><div class="section-title">Molt · the swarm tunes itself</div><div class="list" id="coord-molt"></div></div>
         <div id="buoy-wrap"><div class="section-title">Buoy · away from home</div><div class="list" id="coord-buoy"></div></div>
         <div><div class="section-title">Swarm</div><div class="list">
           <div class="item"><svg class="i lead-icon"><use href="#i-badge"/></svg><div class="text"><span class="h" id="coord-name"></span><span class="s">The swarm's name</span></div></div>
@@ -566,6 +567,7 @@ pre.log { margin:0; padding:12px 14px; border-radius:12px; background:var(--surf
           <button class="item st" onclick="inviteSheet('device')"><svg class="i lead-icon"><use href="#i-mobile_arrow_down"/></svg><div class="text"><span class="h">Add one of my devices</span><span class="s">A one-time code, linked to you</span></div><svg class="i trail"><use href="#i-chevron_right"/></svg></button>
           <button class="item st" id="signout" hidden onclick="signOut()"><svg class="i lead-icon"><use href="#i-logout"/></svg><div class="text"><span class="h">Sign out</span><span class="s">Of this browser</span></div></button>
         </div></div>
+        <div id="molt-dev-wrap" hidden><div class="section-title">Molt</div><div class="list" id="molt-devices"></div></div>
         <div><div class="section-title">Connect apps</div><div class="list">
           <button class="item st" onclick="connectSheet()"><svg class="i lead-icon"><use href="#i-qr_code_2"/></svg><div class="text"><span class="h">Open on another device</span><span class="s">A phone or computer's browser on this network: scan or type the address</span></div><svg class="i trail"><use href="#i-chevron_right"/></svg></button>
           <button class="item st" onclick="apiSheet()"><svg class="i lead-icon"><use href="#i-key"/></svg><div class="text"><span class="h">API keys</span><span class="s">Let coding assistants and chat apps use your swarm (OpenAI-compatible)</span></div><svg class="i trail"><use href="#i-chevron_right"/></svg></button>
@@ -812,6 +814,8 @@ async function removeNow(id, now) {
 }
 // Models being copied off leaving devices: a banner with progress while it happens.
 let handovers = [];
+// Molt: what it tuned, its log and settings (/api/molt).
+let molt = null;
 function handoverBanners() {
   return handovers.filter(h => h.state === 'copying' || (h.state === 'failed' && Date.now() / 1000 - h.started_unix < 600)).map(h => h.state === 'failed'
     ? `<div class="banner warn" style="margin:8px 0">${ic('error')}<div class="text"><b>Couldn't copy ${esc(niceName(h.name))} off ${esc(dn(h.from))}</b>, so it stays in the swarm. ${esc(h.error || '')}</div></div>`
@@ -995,6 +999,71 @@ function copiesText(m) {
   const names = ready.flatMap(c => c.devices).map(dn);
   return (names.length ? ' · copies on ' + names.join(', ') : '') + (starting ? ` · ${starting} cop${starting === 1 ? 'y' : 'ies'} starting` : '');
 }
+// ------------------------------------------------------------------ Molt
+// "Tuned by Molt · 3.5 → 4.6 words/s · What changed" on the running model's card.
+function moltLine(m) {
+  if (!molt) return '';
+  const x = (molt.models || []).find(y => y.model === m.name);
+  if (molt.doing && (!x || !x.changes)) return `<p class="body-s muted" style="margin:8px 0 0">${ic('tune', 's16')} Molt: ${esc(molt.doing)}</p>`;
+  if (!x || !x.changes) return '';
+  return `<div class="row" style="margin-top:8px;gap:8px;flex-wrap:nowrap"><span class="body-s muted" style="flex:1">${ic('tune', 's16')} Tuned by Molt · ${x.from.toFixed(1)} → ${x.to.toFixed(1)} words/s</span><button class="btn text sm st" onclick='moltSheet(${js(m.name)})'>What changed</button></div>`;
+}
+const whenShort = t => new Date(t * 1000).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' });
+// Molt's changes (one model's, or all), newest first, each with Undo.
+window.moltSheet = model => {
+  const admin = me.role !== 'member';
+  const list = (molt?.log || []).filter(c => !model || c.model === model);
+  const rows = list.map(c => `<div class="item"${c.undone ? ' style="opacity:.55"' : ''}>${ic('tune', 'lead-icon')}<div class="text"><span class="h" style="white-space:normal">${esc(c.what)}</span><span class="s">${model ? '' : esc(c.display) + ' · '}${c.before_speed.toFixed(1)} → ${c.after_speed.toFixed(1)} words/s · ${esc(whenShort(c.when))}${c.undone ? ' · undone' : ''}</span></div>${admin && !c.undone ? `<button class="btn outlined sm st" onclick='moltUndo(${c.id})'>Undo</button>` : ''}</div>`).join('')
+    || '<div class="item"><div class="text"><span class="s">No changes yet. Molt keeps a change only when it is faster and gives the same answers.</span></div></div>';
+  const live = list.filter(c => !c.undone).length;
+  overlay(`<h2>${model ? 'What Molt changed' : 'Changes Molt kept'}</h2><div class="body"><div class="body-s muted">${model ? esc(niceName(model)) + ': each' : 'Each'} change was measured at least ${Math.round(((molt?.min_gain || 1.05) - 1) * 100)}% faster, twice, with the same answers.${admin ? ' Undo puts the old setting back (the model reloads once).' : ' Admins can undo them.'}</div>
+    <div class="list">${rows}</div>
+    <div class="acts">${admin && !model && live > 1 ? `<button class="btn text st danger" onclick="moltUndo(null)">Undo all</button>` : ''}<button class="btn filled st" onclick="closeOverlay()">Done</button></div></div>`);
+};
+window.moltUndo = async id => {
+  const c = id == null ? null : (molt?.log || []).find(x => x.id === id);
+  const text = c ? `${c.what}. ${c.display} goes back to how it was before${c.later ? ` (and the ${plural(c.later, 'later change')} go too)` : ''}; if it is running, it reloads once.` : 'Every model goes back to how the planner lays it out; running ones reload once.';
+  if (!await confirmDialog(c ? 'Undo this change?' : 'Undo all of Molt\'s changes?', text, 'Undo')) return;
+  try { const r = await api('/api/molt/undo', 'POST', c ? { id } : { all: true }); snack(r.reloading.length ? 'Putting it back: the model reloads once' : 'Undone'); } catch (e) { snack(String(e.message || e)); }
+  refresh();
+};
+window.moltSet = async body => {
+  try { await api('/api/molt/settings', 'POST', { ...body, tz_offset_min: -new Date().getTimezoneOffset() }); } catch (e) { snack(String(e.message || e)); }
+  refresh();
+};
+window.moltRun = async () => {
+  try { await api('/api/molt/run', 'POST', {}); snack('Molt starts as soon as nobody is using the swarm'); } catch (e) { snack(String(e.message || e)); }
+  refresh();
+};
+window.moltRunSheet = () => {
+  const r = molt?.last_run; if (!r) return;
+  const rows = (r.tried || []).map(t => `<div class="item">${ic(t.outcome === 'kept' ? 'check_circle' : 'do_not_disturb_on', 'lead-icon')}<div class="text"><span class="h" style="white-space:normal">${esc(t.what)}</span><span class="s">${t.speed != null ? t.speed.toFixed(1) + ' words/s · ' : ''}${esc(t.outcome)}</span></div></div>`).join('');
+  overlay(`<h2>Molt's last run</h2><div class="body"><div class="body-s muted">${esc(whenShort(r.when))}${r.speed != null ? ` · ${esc(niceName(r.model))} started at ${r.speed.toFixed(1)} words/s` : ''}</div>${r.note ? `<div class="body-l">${esc(r.note)}</div>` : ''}${rows ? `<div class="list">${rows}</div>` : ''}<div class="acts"><button class="btn filled st" onclick="closeOverlay()">Done</button></div></div>`);
+};
+window.moltDevice = async (id, on) => {
+  try { await api('/api/molt/device', 'POST', { id, on }); } catch (e) { snack(String(e.message || e)); }
+  refresh();
+};
+function renderMolt() {
+  if (!molt) return;
+  const admin = me.role !== 'member';
+  if (admin && $('coord-molt')) {
+    const live = (molt.log || []).filter(c => !c.undone).length, r = molt.last_run;
+    const status = molt.doing ? esc(molt.doing) : molt.queue.length ? 'Waiting until nobody is using the swarm' : r ? 'Last run ' + esc(whenShort(r.when)) : 'Has not run yet';
+    $('coord-molt').innerHTML = `
+      <label class="item">${ic('tune', 'lead-icon')}<div class="text"><span class="h">Molt</span><span class="s">${molt.on ? 'Tries small changes while nobody uses the swarm, and keeps only ones that are faster and give the same answers' : 'Off: nothing changes on its own'}</span></div><span class="switch"><input type="checkbox" ${molt.on ? 'checked' : ''} onchange="moltSet({ on: this.checked })"></span></label>
+      <div class="item">${ic('schedule', 'lead-icon')}<div class="text"><span class="h">When it may run</span><div class="seg" style="margin-top:8px" id="molt-window"><button type="button" class="st" data-v="idle" aria-pressed="${molt.window === 'idle'}">When idle</button><button type="button" class="st" data-v="night" aria-pressed="${molt.window === 'night'}">Only at night</button></div><span class="s" style="margin-top:6px">${molt.window === 'night' ? 'Between 1 and 6 am, when nobody is using the swarm' : 'After 10 minutes with nobody using the swarm'}</span></div></div>
+      <div class="item${r ? ' st' : ''}"${r ? ' onclick="moltRunSheet()" style="cursor:pointer"' : ''}>${ic(molt.doing ? 'hourglass_top' : 'monitoring', 'lead-icon')}<div class="text"><span class="h">${status}</span><span class="s">${r && r.note ? esc(r.note) : 'Molt tunes models split across several devices'}</span></div><button class="btn tonal sm st" ${molt.doing || molt.queue.length ? 'disabled' : ''} onclick="event.stopPropagation(); moltRun()">Run now</button></div>
+      <button class="item st" onclick="moltSheet(null)">${ic('check_circle', 'lead-icon')}<div class="text"><span class="h">Changes Molt kept</span><span class="s">${live ? plural(live, 'change') + ' in use' : 'None yet'}</span></div><svg class="i trail"><use href="#i-chevron_right"/></svg></button>`;
+    const seg = $('molt-window');
+    bindSegs($('coord-molt'));
+    seg.addEventListener('change', () => moltSet({ window: segValue(seg) }));
+  }
+  const devs = (molt.devices || []).filter(d => !me.device || d.id === me.device || me.role === 'owner');
+  $('molt-dev-wrap').hidden = !devs.length;
+  $('molt-devices').innerHTML = devs.map(d => `<label class="item">${ic('tune', 'lead-icon')}<div class="text"><span class="h">Let Molt tune ${esc(dn(d.id))}</span><span class="s">${d.on ? 'Molt may move parts of a model to or from it, or try fewer threads, never past its memory and processor limits' : 'Off: Molt leaves it as it is'}</span></div><span class="switch"><input type="checkbox" ${d.on ? 'checked' : ''} onchange='moltDevice(${js(d.id)}, this.checked)'></span></label>`).join('');
+}
+
 function renderModels() {
   const m = o.model, admin = me.role !== 'member', last = o.speeds.length ? o.speeds[o.speeds.length - 1] : null;
   if (m) {
@@ -1005,6 +1074,7 @@ function renderModels() {
       ${m.failure ? `<p class="err" style="margin:8px 0 0">${esc(m.failure)}</p>` : ''}
       ${m.note ? `<p class="body-s muted" style="margin:8px 0 0">${ic('info', 's16')} ${esc(m.note)}</p>` : ''}
       ${m.draft ? `<label class="row" style="margin-top:8px;gap:8px;flex-wrap:nowrap"><span class="body-s muted" style="flex:1">${ic('bolt', 's16')} Speeding up with ${esc(niceName(m.draft.model))}${m.draft.guessed ? ` · ${Math.round(100 * m.draft.kept / m.draft.guessed)}% of its guesses kept` : ''}</span>${admin ? `<span class="switch"><input type="checkbox" ${m.draft.on ? 'checked' : ''} onchange='setDrafting(this.checked)'></span>` : ''}</label>` : ''}
+      ${moltLine(m)}
       <div class="row" style="margin-top:8px"><span class="body-s muted">${last ? last.toFixed(1) + ' tok/s on the last reply' : 'No replies yet'} · ${gib(m.need_bytes)} GB</span><span class="spacer"></span>${admin ? ((o.models || []).length > 1 && (o.models || []).find(x => x.name === m.name) ? `<button class="btn outlined st" onclick='stopOne(${(o.models || []).find(x => x.name === m.name).epoch}, ${js(m.name)})'>Stop</button>` : '<button class="btn outlined st" onclick="stopModel()">Stop</button>') : ''}</div>`;
   } else {
     $('running').innerHTML = `<div class="row" style="gap:16px;flex-wrap:nowrap"><div class="tile-icon big">${ic('neurology', 's32')}</div><div><div class="title-m">No model is running</div><div class="body-s muted">${admin ? 'Find one below: download it, then Start.' : 'An admin can start one.'}</div></div></div>`;
@@ -2262,6 +2332,7 @@ async function refresh() {
       me.role === 'member' ? { joins: [] } : api('/api/joins').catch(() => ({ joins: [] })),
       wantPlan ? api('/api/plan?' + q).catch(() => null) : null]);
     handovers = (await api('/api/handovers').catch(() => ({ handovers: [] }))).handovers || [];
+    molt = await api('/api/molt').catch(() => molt);
     // The app on a member device: at home, or away (over Buoy). Answered by this device itself.
     whereAmI = me.how === 'device' ? await fetch('/api/here').then(r => r.ok ? r.json() : null).catch(() => null) : null;
     sawHome(); if (whereAmI?.where === 'home') tryHomeMsg = '';
@@ -2277,6 +2348,7 @@ async function refresh() {
     renderChatHeader(); renderSwarm(); renderMap(); renderModels(); renderPlan(); renderSettings(); renderBanners();
     if (screen === 'models') loadCatalog(false);
     if (me.role !== 'member') renderCoord();
+    renderMolt();
     if (!chatList) await loadChats();
     // Private chats from this person's other devices arrive by themselves (sync.rs).
     else if (privateHere) { const n = JSON.stringify(privateList.map(c => [c.id, c.count, c.title])); privateList = (await fetch('/api/private/chats').then(r => r.ok ? r.json() : { conversations: privateList })).conversations; if (JSON.stringify(privateList.map(c => [c.id, c.count, c.title])) !== n) renderChatList(); loadSync(); }
@@ -2291,7 +2363,7 @@ addEventListener('resize', () => plan && renderPlan());
 
 // Deep links: #settings=<device> opens that device, #add-device, #prefs, #chat=<id>,
 // #swarm=<model> shows that running model on the swarm map, #models=hub[:<search>] browses
-// Hugging Face.
+// Hugging Face, #molt shows Molt's changes (#molt=run: its last run).
 refresh().then(() => {
   const h = decodeURIComponent(location.hash);
   const d = h.match(/^#settings=(.+)$/); if (d) { go('swarm'); deviceSheet(d[1]); }
@@ -2299,6 +2371,8 @@ refresh().then(() => {
   if (h === '#prefs') { go('settings'); prefsSheet(); }
   const c = h.match(/^#chat=(.+)$/); if (c) { go('chat'); openChat(c[1]); }
   const sm = h.match(/^#swarm=(.+)$/); if (sm) pickMapModel(sm[1]);
+  if (h === '#molt') { go(me && me.role !== 'member' ? 'coord' : 'models'); moltSheet(null); }
+  if (h === '#molt=run') { go('coord'); moltRunSheet(); }
   // #models=hub (or #models=hub:<search>) opens Hugging Face browsing (admins).
   const mh = h.match(/^#models=hub(?::(.*))?$/);
   if (mh && me && me.role !== 'member') {

@@ -575,6 +575,10 @@ pub enum Message {
         /// Older coordinators leave it out: a new assignment replaces whatever ran before.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         keep_others: bool,
+        /// Compute threads for this stage (Molt found fewer can be faster). The node never uses
+        /// more than its owner's processor share. None: the node's own choice.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        threads: Option<u32>,
     },
     /// Download progress of a stage's slice.
     ShardProgress {
@@ -832,6 +836,7 @@ mod tests {
             need_bytes: Some(1 << 30),
             device: Some("Vulkan0".into()),
             keep_others: true,
+            threads: Some(3),
         };
         let mut buf = Vec::new();
         write_frame(&mut buf, &msg).unwrap();

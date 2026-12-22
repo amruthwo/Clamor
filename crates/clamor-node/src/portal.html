@@ -316,6 +316,11 @@ details.think summary::-webkit-details-marker { display:none; }
 .pill-w .avs span:first-child { margin-left:0; }
 .drawer-list { display:grid; gap:2px; }
 .drawer-list .item { border-radius:28px; min-height:52px; border-top:0 !important; padding:0 16px; }
+/* Each chat in the list has its own menu (rename, save, delete): faint until pointed at. */
+.drawer-list .item { cursor:pointer; padding-right:4px; }
+.drawer-list .item .row-more { flex:none; width:40px; height:40px; border-radius:20px; border:0; background:transparent; color:var(--on-surface-variant); display:grid; place-items:center; opacity:.55; }
+.drawer-list .item:hover .row-more, .drawer-list .item[aria-current="true"] .row-more, .drawer-list .item .row-more:focus-visible { opacity:1; }
+.drawer-list .item .row-more:hover { background:color-mix(in srgb, currentColor 10%, transparent); }
 .drawer-list .item[aria-current="true"] { background:var(--secondary-container); color:var(--on-secondary-container); }
 .drawer-list .item[aria-current="true"] .s, .drawer-list .item[aria-current="true"] .lead-icon { color:var(--on-secondary-container); }
 .drawer-list .item .h { font-size:14px !important; font-weight:500; }
@@ -1604,7 +1609,7 @@ async function loadChats() {
   renderChatList();
 }
 function chatListHtml() {
-  const item = (id, icon, title) => `<button class="item st" aria-current="${id === chatId}" onclick='openChat(${js(id)})'>${ic(icon, 'lead-icon')}<div class="text"><span class="h">${esc(title)}</span></div></button>`;
+  const item = (id, icon, title) => `<div class="item st" role="button" tabindex="0" aria-current="${id === chatId}" onclick='openChat(${js(id)})' onkeydown='if (event.key === "Enter" && event.target === this) openChat(${js(id)})'>${ic(icon, 'lead-icon')}<div class="text"><span class="h">${esc(title)}</span></div><button type="button" class="row-more st" title="Rename, save or delete" aria-label="${esc(title)}: rename, save or delete" onclick='event.stopPropagation(); chatMenu(${js(id)})'><svg class="i"><use href="#i-more_vert"/></svg></button></div>`;
   return `<div class="row" style="padding:4px 8px 8px"><img class="brand-mark" src="/icon.svg" alt=""><span class="title-m" style="margin-left:4px">Clamor</span></div>
     <button class="fab st" style="margin:4px 4px 8px;box-shadow:none" onclick="newChat()">${ic('edit_square')}New chat</button>
     <div class="drawer-list"><div class="drawer-head">Shared</div>${item('group', 'groups', 'Group')}
@@ -1613,7 +1618,8 @@ function chatListHtml() {
 }
 function renderChatList() { $('chat-pane').innerHTML = chatListHtml(); }
 function openDrawer() { overlay(chatListHtml(), 'drawer'); }
-function chatMeta() {
+function chatMeta(id = chatId) {
+  const chatId = id;
   if (chatId === 'group') return ['Group', `Everyone in the swarm · ${plural(o?.people.here.length || 0, 'person', 'people')} here`];
   if (isPrivate(chatId)) return [privateList.find(c => 'p:' + c.id === chatId)?.title || 'Private chat', 'Private · stays on this device'];
   return [(chatList?.conversations || []).find(c => c.id === chatId)?.title || 'Chat', 'Only you, on any of your devices'];
@@ -1975,18 +1981,43 @@ async function loadThread(force) {
   if (!sameChat || wasEnd) toEnd(); else $('msgs').scrollTop = keep;
 }
 // A personal or private chat's menu: delete it (the group chat is everyone's and stays).
-window.chatMenu = () => {
-  const [title] = chatMeta(), group = chatId === 'group', priv = isPrivate(chatId);
-  const topic = priv ? '' : `<button class="item st" onclick="newTopic()">${ic('edit_square', 'lead-icon')}<div class="text"><span class="h">New topic</span><span class="s">The model starts fresh from here; earlier messages stay, greyed${group ? ', for everyone' : ''}</span></div></button>`;
-  const copy = `<button class="item st" onclick="saveChat()">${ic('download', 'lead-icon')}<div class="text"><span class="h">Save a copy</span><span class="s">${inApp ? 'Copies the conversation as text' : 'Downloads the conversation as a text file'}</span></div></button>`;
+// A chat's menu: from its header, or from its row in the list (`id`: that chat).
+window.chatMenu = (id = chatId) => {
+  const [title] = chatMeta(id), group = id === 'group', priv = isPrivate(id), a = js(id);
+  const topic = priv ? '' : `<button class="item st" onclick='newTopic(${a})'>${ic('edit_square', 'lead-icon')}<div class="text"><span class="h">New topic</span><span class="s">The model starts fresh from here; earlier messages stay, greyed${group ? ', for everyone' : ''}</span></div></button>`;
+  const rename = group ? '' : `<button class="item st" onclick='renameChat(${a})'>${ic('edit', 'lead-icon')}<div class="text"><span class="h">Rename</span><span class="s">${priv ? 'On this device' : 'For you, on all your devices'}</span></div></button>`;
+  const copy = `<button class="item st" onclick='saveChat(${a})'>${ic('download', 'lead-icon')}<div class="text"><span class="h">Save a copy</span><span class="s">${inApp ? 'Copies the conversation as text' : 'Downloads the conversation as a text file'}</span></div></button>`;
   const remove = group
-    ? (me.role !== 'member' ? `<button class="item st danger" onclick="clearGroup()">${ic('delete', 'lead-icon')}<div class="text"><span class="h">Clear the group chat</span><span class="s" style="color:inherit;opacity:.8">Every message goes, for everyone</span></div></button>` : '')
-    : `<button class="item st danger" onclick="deleteChat()">${ic('delete', 'lead-icon')}<div class="text"><span class="h">Delete this chat</span><span class="s" style="color:inherit;opacity:.8">${priv ? 'Removed from this device' : 'Removed for you, on all your devices'}</span></div></button>`;
-  overlay(`<h2>${esc(title)}</h2><div class="body"><div class="list">${topic}${copy}${remove}</div><div class="acts"><button class="btn text st" onclick="closeOverlay()">Close</button></div></div>`);
+    ? (me.role !== 'member' ? `<button class="item st danger" onclick='clearGroup()'>${ic('delete', 'lead-icon')}<div class="text"><span class="h">Clear the group chat</span><span class="s" style="color:inherit;opacity:.8">Every message goes, for everyone</span></div></button>` : '')
+    : `<button class="item st danger" onclick='deleteChat(${a})'>${ic('delete', 'lead-icon')}<div class="text"><span class="h">Delete this chat</span><span class="s" style="color:inherit;opacity:.8">${priv ? 'Removed from this device' : 'Removed for you, on all your devices'}</span></div></button>`;
+  overlay(`<h2>${esc(title)}</h2><div class="body"><div class="list">${topic}${rename}${copy}${remove}</div><div class="acts"><button class="btn text st" onclick="closeOverlay()">Close</button></div></div>`);
 };
-window.newTopic = async () => {
+window.newTopic = async (id = chatId) => {
   closeOverlay();
-  try { await api(chatUrl(chatId) + '/topic', 'POST'); shownKey = ''; await loadThread(true); snack('New topic: the model starts fresh from here'); } catch (e) { snack(String(e.message || e)); }
+  try {
+    await api(chatUrl(id) + '/topic', 'POST');
+    if (id === chatId) { shownKey = ''; await loadThread(true); }
+    snack('New topic: the model starts fresh from here');
+  } catch (e) { snack(String(e.message || e)); }
+};
+window.renameChat = id => {
+  const [title] = chatMeta(id);
+  overlay(`<h2>Rename chat</h2><div class="body">
+    <div class="field"><input id="rn-name" maxlength="80" placeholder=" " autocomplete="off"><label>Name</label></div>
+    <div class="body-s muted">${isPrivate(id) ? 'Only on your devices: private chats never leave them.' : 'Only you see it, on any of your devices.'}</div>
+    <div class="acts"><button class="btn text st" onclick="closeOverlay()">Cancel</button><button class="btn filled st" id="rn-ok">Rename</button></div></div>`);
+  const box = $('rn-name'); box.value = title; box.focus(); box.select();
+  const done = async () => {
+    const name = box.value.trim(); if (!name) { box.focus(); return; }
+    try {
+      await api(chatUrl(id) + '/title', 'POST', { title: name });
+      closeOverlay();
+      await loadChats(); renderChatList(); renderChatHeader();
+      snack('Renamed');
+    } catch (e) { snack(String(e.message || e)); }
+  };
+  $('rn-ok').onclick = done;
+  box.onkeydown = e => { if (e.key === 'Enter') done(); };
 };
 // The conversation as plain text: names, times, answers without their thinking.
 async function chatText(id) {
@@ -1996,10 +2027,10 @@ async function chatText(id) {
     : m.role === 'user' ? `[${when(m.at)}] ${m.by || 'You'}: ${m.content}`
     : `[${when(m.at)}] Clamor: ${m.error ? '(could not answer: ' + m.error + ')' : splitThink(m.content).answer}${(m.sources || []).length ? '\n' + m.sources.map((s, i) => `  [${i + 1}] ${s.title} ${s.url}`).join('\n') : ''}`).join('\n\n');
 }
-window.saveChat = async () => {
+window.saveChat = async (id = chatId) => {
   closeOverlay();
   try {
-    const text = await chatText(chatId), [title] = chatMeta();
+    const text = await chatText(id), [title] = chatMeta(id);
     if (inApp) { await navigator.clipboard.writeText(text); snack('Copied the conversation'); return; }
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
@@ -2012,16 +2043,17 @@ window.clearGroup = async () => {
   if (!await confirmDialog('Clear the group chat?', 'Every message goes, for everyone, and cannot be brought back. Save a copy first if you want one.', 'Clear', true)) return;
   try { await api('/api/chats/group/clear', 'POST'); shownKey = ''; await loadThread(true); snack('Group chat cleared'); } catch (e) { snack(String(e.message || e)); }
 };
-window.deleteChat = async () => {
+window.deleteChat = async (id = chatId) => {
   closeOverlay();
-  const [title] = chatMeta(), id = chatId;
+  const [title] = chatMeta(id);
   if (!await confirmDialog(`Delete “${title}”?`, 'The conversation is gone for good.', 'Delete', true)) return;
   try {
-    if (sending) await fetch(chatUrl(id) + '/stop', { method: 'POST' }).catch(() => {});
+    if (sending && id === chatId) await fetch(chatUrl(id) + '/stop', { method: 'POST' }).catch(() => {});
     await api(chatUrl(id), 'DELETE');
     snack('Chat deleted');
-    chatId = 'group'; shownKey = '';
-    await loadChats(); await loadThread(true);
+    if (id === chatId) { chatId = 'group'; shownKey = ''; }
+    await loadChats();
+    if (shownKey === '') await loadThread(true); else renderChatList();
   } catch (e) { snack(String(e.message || e)); }
 };
 window.openChat = async id => { chatId = id; closeOverlay(); shownKey = ''; renderChatList(); await loadThread(true); if (innerWidth >= 600) $('say').focus(); };

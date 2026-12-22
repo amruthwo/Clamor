@@ -1027,6 +1027,13 @@ fn people_roles_and_signing_in() {
     assert_eq!(http(portal, "GET", &format!("/api/chats/{chat}"), None).0, 404, "not even the owner opens someone's personal chat");
     assert_eq!(http(portal, "DELETE", &format!("/api/chats/{chat}"), None).0, 404);
     assert_eq!(http(dash, "GET", "/api/chats/group", None).0, 200, "the group is everyone's");
+    // Renaming (from the chat list's menu): only your own chats; the group keeps its name.
+    let (st, r) = http(dash, "POST", &format!("/api/chats/{chat}/title"), Some(json!({ "title": "  Greetings  " })));
+    assert_eq!((st, r["title"].clone()), (200, json!("Greetings")), "{r}");
+    assert_eq!(http(dash, "GET", "/api/chats", None).1["conversations"][0]["title"], "Greetings");
+    assert_eq!(http(portal, "POST", &format!("/api/chats/{chat}/title"), Some(json!({ "title": "Mine now" }))).0, 404, "not someone else's chat");
+    assert_eq!(http(dash, "POST", &format!("/api/chats/{chat}/title"), Some(json!({ "title": " " }))).0, 400, "no empty names");
+    assert_eq!(http(dash, "POST", "/api/chats/group/title", Some(json!({ "title": "Ours" }))).0, 400);
     // Deleting: Bea deletes her own chat; the group chat cannot be deleted.
     let (_, c2) = http(dash, "POST", "/api/chats", None);
     let chat2 = c2["id"].as_str().unwrap().to_string();
@@ -2903,6 +2910,11 @@ fn private_chats_follow_a_person_to_their_linked_devices() {
     assert!(leaked.is_empty(), "the coordinator stored the private text: {leaked:?}");
     assert!(!coord.log().contains(secret));
     assert!(walk(Path::new(&coord_cfg)).iter().any(|p| p.to_string_lossy().contains("sync-")), "it does keep the sealed pieces");
+
+    // Renamed on a (from the chat list's menu): the new name reaches b.
+    let (st, r) = http(da, "POST", &format!("/api/private/chats/{id}/title"), Some(json!({ "title": "Trip ideas" })));
+    assert_eq!(st, 200, "{r}");
+    wait_for("the new name on b", Duration::from_secs(60), &all, || http(db, "GET", &format!("/api/private/chats/{id}"), None).1["title"] == "Trip ideas");
 
     // Deleted on b: gone on a too.
     assert_eq!(http(db, "DELETE", &format!("/api/private/chats/{id}"), None).0, 200);

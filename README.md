@@ -45,6 +45,11 @@ passes work between them.
   admin approve it. Phones help too, while they are charging.
 - **Stay in charge of each device**: how much memory and processor Clamor may use, whether it works on battery,
   and whether it steps aside while you use the device. See [device settings](docs/device-settings.md).
+- **Show it pictures and documents**: attach photos, screenshots, Word files, spreadsheets or PDFs (scanned ones
+  too: a model that can see reads the pages). Long documents are searched with an embedding model so the parts
+  that matter fit. See [pictures](docs/vision.md).
+- **Let it use tools**: look things up online (if you switch it on) or use tools from MCP servers, asking before
+  each one. See [tools](docs/tools.md).
 - **Connect your apps**: Clamor speaks OpenAI's API, so coding assistants, chat apps and scripts can use your
   swarm's model with an API key. See [connecting apps](docs/api.md).
 - **Share it with the household**: people have their own names and devices, with owner, admin and member roles.
@@ -96,16 +101,18 @@ that drops off can rejoin later without benchmarking again.
 | | |
 |---|---|
 | **Swarms** | Start one on any computer; devices join with a QR code, a one-time code, the passphrase (never sent over the network) or by asking; they find the swarm on the local network and rejoin by themselves |
-| **Models** | Llama 3.x, Qwen2.5, Qwen3 and SmolLM2 (and others built the same way), split across devices; one device needs the file, the others fetch their share. Checked against a reference implementation. A catalog of 24 models with predicted speeds for your swarm and verified downloads |
-| **Chat** | Group, personal and private chats, streaming replies with Stop, each person's preferences; documents (also scanned PDFs, read by a model that can see) and pictures |
+| **Models** | Llama 3.x, Qwen2.5-Qwen4 (including mixtures of experts), Gemma 3 and 4, gpt-oss, Mistral Small, Devstral, Phi-4, SmolLM3, Granite, LFM2.5, Hunyuan and more ([full list](docs/models.md)), split across devices; one device needs the file, the others fetch their share. Each family is checked against a reference implementation, real files against Hugging Face's tokenizers and chat templates. Several models can run at once, with automatic copies of small ones and speculative decoding. A catalog of 42 models with predicted speeds for your swarm, plus browsing Hugging Face |
+| **Chat** | Group, personal and private chats, streaming replies with Stop, thinking on or off, each person's preferences |
+| **Pictures and documents** | Pictures for Gemma 3/4, Qwen3-VL and Qwen3.5/3.6/3.8; documents (Word, LibreOffice, Excel, PowerPoint, EPUB, PDF, text and code), scanned PDFs read by a model that can see; long documents searched with an embedding model |
+| **Tools and apps** | Tool calls for every family Clamor runs (online lookup, MCP servers); OpenAI-compatible API with chat, tools, pictures and embeddings |
 | **Apps** | Desktop app (Linux: Flatpak, .deb, .rpm, AppImage; macOS; Windows) and an Android app, the same Material 3 design on every screen size; they update themselves when you agree |
 | **Security** | Encrypted connections between devices, device keys, people with roles, sign-in for browsers |
 | **Command line** | `clamor-node` for servers and scripts (Linux, macOS, Windows, Android in Termux), updates itself (signed) |
 
 CI runs the tests on Linux (x86_64 and arm64), Windows and macOS, and builds every installer and the Android app.
-Tried by hand: Linux on an Apple M1 (Fedora Asahi, including GPU inference with Vulkan) and Android on a Galaxy S24
-Ultra. The macOS and Windows apps are built by CI but not yet tried on real machines. CUDA builds are
-compile-checked only.
+Tried by hand, as one swarm: an Apple M1 laptop on Linux (Fedora Asahi, GPU with Vulkan), a Ryzen mini PC with a
+Radeon 780M (Bazzite, the Flatpak app), an HP Spectre laptop on Windows 11 and a Galaxy S24 Ultra. The macOS app is
+built by CI but not yet tried on a real Mac. CUDA builds are compile-checked only.
 
 **Coming next:** using your
 swarm away from home, and Clamor improving itself ("Molt").

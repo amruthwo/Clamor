@@ -39,8 +39,8 @@ files. The model reads their text with your message; the chat shows each as a ch
   pages (.html), RTF and PDF (up to 20 MB each). Clamor reads out their text: paragraphs, tables
   as rows, spreadsheet sheets as comma-separated rows (up to 2,000 per sheet), slides numbered.
   Only the text goes into the chat, up to 512 KB of it.
-- A scanned PDF is pictures of pages, with no text to read; images are not supported yet (they
-  need a model that can see).
+- A scanned PDF (pictures of pages) is read by a running model that can see pictures, one page
+  at a time ("Reading page 3 of 12…", with Stop); see [Pictures](vision.md#scanned-pdfs).
 - In the app, your own device reads the files; in a private chat they never leave it. In a
   browser, the coordinator reads them.
 - A long document fills the model's context quickly: a model started with a longer context

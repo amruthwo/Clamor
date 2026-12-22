@@ -4,6 +4,10 @@
 //!
 //! Runs on whichever Clamor serves the dashboard: in the app that is the person's own device
 //! (so a private chat's files never leave it), in a browser the coordinator.
+//!
+//! Scanned PDFs: pages without text are drawn here as pictures (`Extracted::pages`); the chat
+//! then has a model that can see read each one (POST /api/pictures/<id>/read on the
+//! coordinator) and puts the pages' text together.
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use std::io::Read;
@@ -32,13 +36,38 @@ pub const MAX_TEXT: usize = 512 << 10;
 /// Spreadsheet rows read per sheet: enough to understand a sheet, not a database dump.
 const MAX_ROWS: usize = 2000;
 
-/// A document's text, what kind it was, and whether it was cut to MAX_TEXT.
+/// A document's text, what kind it was, and whether it was cut to MAX_TEXT. A PDF with pages
+/// that have no text (scanned) also lists every page in order: its text, or a picture of it to
+/// be read; `skipped` scanned pages past MAX_SCANNED were left out.
 #[derive(Debug, serde::Serialize)]
 pub struct Extracted {
     pub text: String,
     pub kind: &'static str,
     pub truncated: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<Page>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub skipped: u32,
 }
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// One page of a PDF with scanned pages: its text, or (none) a JPEG of it, base64.
+#[derive(Debug, serde::Serialize)]
+pub struct Page {
+    pub page: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub picture: Option<String>,
+}
+
+/// Most scanned pages drawn for reading: each takes a model a while to read.
+pub const MAX_SCANNED: usize = 50;
+/// Longest side of a drawn page, in pixels (as pictures attached to a chat).
+pub const SCAN_SIDE: u32 = crate::pictures::MAX_SIDE;
 
 /// The file types read here, by extension.
 pub fn supported(name: &str) -> Option<&'static str> {
@@ -73,7 +102,10 @@ pub fn extract(name: &str, bytes: &[u8]) -> Result<Extracted, String> {
         "epub" => epub(bytes)?,
         "html" | "htm" | "xhtml" => html_text(&String::from_utf8_lossy(bytes)),
         "rtf" => rtf(&String::from_utf8_lossy(bytes)),
-        "pdf" => pdf(bytes)?,
+        "pdf" => match scanned_pdf(bytes)? {
+            Some(e) => return Ok(Extracted { kind, ..e }),
+            None => pdf(bytes)?,
+        },
         _ => unreachable!(),
     };
     let text = tidy(&text);
@@ -93,7 +125,7 @@ pub fn extract(name: &str, bytes: &[u8]) -> Result<Extracted, String> {
         }
         text.truncate(end);
     }
-    Ok(Extracted { text, kind, truncated })
+    Ok(Extracted { text, kind, truncated, pages: Vec::new(), skipped: 0 })
 }
 
 /// Blank lines at most two in a row, no trailing spaces.
@@ -708,6 +740,77 @@ fn cp1252(b: u8) -> char {
     }
 }
 
+/// Whether a page's text is real text (a scanned page often has none, or a stray header).
+fn has_text(t: &str) -> bool {
+    t.chars().filter(|c| c.is_alphanumeric()).count() >= 16
+}
+
+/// A PDF with pages that have no text: every page, the scanned ones drawn as pictures. None:
+/// every page has text (read as usual).
+fn scanned_pdf(bytes: &[u8]) -> Result<Option<Extracted>, String> {
+    let b = bytes.to_vec();
+    let texts = match std::panic::catch_unwind(move || pdf_extract::extract_text_from_mem_by_pages(&b)) {
+        Ok(Ok(t)) => Some(t),
+        _ => None,
+    };
+    if texts.as_ref().is_some_and(|t| !t.is_empty() && t.iter().all(|p| has_text(p))) {
+        return Ok(None);
+    }
+    let b = bytes.to_vec();
+    let n = match std::panic::catch_unwind(move || hayro::hayro_syntax::Pdf::new(b).map(|p| p.pages().len())) {
+        Ok(Ok(n)) => n,
+        // Neither can read it: say so as before.
+        _ => return match texts {
+            Some(_) => Ok(None),
+            None => Err("could not read the PDF (it may be damaged or use features Clamor cannot read)".into()),
+        },
+    };
+    let text_of = |i: usize| texts.as_ref().and_then(|t| t.get(i)).filter(|t| has_text(t)).map(|t| tidy(t));
+    let scans: Vec<usize> = (0..n).filter(|&i| text_of(i).is_none()).collect();
+    let (draw, skipped) = scans.split_at(scans.len().min(MAX_SCANNED));
+    let pictures = draw_pages(bytes, draw)?;
+    let mut pages = Vec::new();
+    let mut text = String::new();
+    for i in 0..n {
+        if let Some(t) = text_of(i) {
+            text.push_str(&t);
+            text.push('\n');
+            pages.push(Page { page: i as u32 + 1, text: Some(t), picture: None });
+        } else if let Some(k) = draw.iter().position(|&d| d == i) {
+            pages.push(Page { page: i as u32 + 1, text: None, picture: Some(base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &pictures[k])) });
+        }
+    }
+    Ok(Some(Extracted { text, kind: "PDF", truncated: false, pages, skipped: skipped.len() as u32 }))
+}
+
+/// Pages `which` (from 0) of a PDF as JPEGs, SCAN_SIDE on their longest side, on white.
+fn draw_pages(bytes: &[u8], which: &[usize]) -> Result<Vec<Vec<u8>>, String> {
+    let b = bytes.to_vec();
+    let which = which.to_vec();
+    let drawn = std::panic::catch_unwind(move || -> Result<Vec<Vec<u8>>, String> {
+        let pdf = hayro::hayro_syntax::Pdf::new(b).map_err(|_| "could not draw the PDF's pages".to_string())?;
+        let pages: Vec<_> = pdf.pages().iter().collect();
+        let cache = hayro::RenderCache::new();
+        let settings = hayro::hayro_interpret::InterpreterSettings::default();
+        which
+            .iter()
+            .map(|&i| {
+                let page = pages.get(i).ok_or("no such page")?;
+                let (w, h) = page.render_dimensions();
+                let k = SCAN_SIDE as f32 / w.max(h).max(1.0);
+                let px = hayro::render(page, &cache, &settings, &hayro::RenderSettings::default(), &hayro::PixmapSettings { x_scale: k, y_scale: k, bg_color: hayro::vello_cpu::color::palette::css::WHITE });
+                // Premultiplied RGBA on an opaque white page: the colour channels are the colours.
+                let rgb: Vec<u8> = px.data_as_u8_slice().chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+                let mut out = Vec::new();
+                let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85);
+                image::ImageEncoder::write_image(enc, &rgb, px.width() as u32, px.height() as u32, image::ExtendedColorType::Rgb8).map_err(|e| format!("could not draw page {}: {e}", i + 1))?;
+                Ok(out)
+            })
+            .collect()
+    });
+    drawn.unwrap_or_else(|_| Err("could not draw the PDF's pages (it may be damaged or use features Clamor cannot read)".into()))
+}
+
 /// PDF: the text layer. A malformed file can make the parser panic; that is caught and reported.
 fn pdf(bytes: &[u8]) -> Result<String, String> {
     let b = bytes.to_vec();
@@ -722,6 +825,97 @@ fn pdf(bytes: &[u8]) -> Result<String, String> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// A PDF of pages in order: Some(text) a page with that text, None a page that is only a
+    /// picture (a 64 x 64 grey checkerboard), as a scanner makes.
+    fn pdf_of(pages: &[Option<&str>]) -> Vec<u8> {
+        let mut objs: Vec<Vec<u8>> = Vec::new();
+        let n = pages.len();
+        // 1 catalog, 2 pages, 3 font, then per page: page, contents, (picture).
+        let mut kids = Vec::new();
+        let mut next = 4;
+        let mut bodies = Vec::new();
+        for p in pages {
+            kids.push(format!("{next} 0 R"));
+            let (page, contents, pic) = (next, next + 1, next + 2);
+            next += if p.is_some() { 2 } else { 3 };
+            match p {
+                Some(t) => {
+                    let s = format!("BT /F1 14 Tf 72 720 Td ({t}) Tj ET");
+                    bodies.push((page, format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {contents} 0 R >>").into_bytes()));
+                    bodies.push((contents, [format!("<< /Length {} >>\nstream\n", s.len()).into_bytes(), s.into_bytes(), b"\nendstream".to_vec()].concat()));
+                }
+                None => {
+                    let s = "q 540 0 0 720 36 36 cm /Im1 Do Q";
+                    let px: Vec<u8> = (0..64 * 64).map(|i| if ((i % 64) / 8 + (i / 64) / 8) % 2 == 0 { 40 } else { 220 }).collect();
+                    bodies.push((page, format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im1 {pic} 0 R >> >> /Contents {contents} 0 R >>").into_bytes()));
+                    bodies.push((contents, [format!("<< /Length {} >>\nstream\n", s.len()).into_bytes(), s.as_bytes().to_vec(), b"\nendstream".to_vec()].concat()));
+                    bodies.push((pic, [format!("<< /Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length {} >>\nstream\n", px.len()).into_bytes(), px, b"\nendstream".to_vec()].concat()));
+                }
+            }
+        }
+        objs.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+        objs.push(format!("<< /Type /Pages /Kids [{}] /Count {n} >>", kids.join(" ")).into_bytes());
+        objs.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec());
+        bodies.sort_by_key(|b| b.0);
+        objs.extend(bodies.into_iter().map(|b| b.1));
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut at = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            at.push(out.len());
+            out.extend(format!("{} 0 obj\n", i + 1).bytes());
+            out.extend(o);
+            out.extend(b"\nendobj\n");
+        }
+        let xref = out.len();
+        out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).bytes());
+        for a in at {
+            out.extend(format!("{a:010} 00000 n \n").bytes());
+        }
+        out.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).bytes());
+        out
+    }
+
+    #[test]
+    fn scanned_pages_are_drawn_as_pictures_in_order() {
+        // Before: a PDF with no text was refused ("a scanned PDF is pictures of pages").
+        let letter = "Dear neighbour, the kettle you ordered has arrived at the shop today.";
+        let e = extract("letter.pdf", &pdf_of(&[Some(letter), None, Some("Second letter page with more than enough words on it."), None])).unwrap();
+        assert_eq!(e.kind, "PDF");
+        assert_eq!(e.pages.iter().map(|p| (p.page, p.text.is_some(), p.picture.is_some())).collect::<Vec<_>>(), vec![(1, true, false), (2, false, true), (3, true, false), (4, false, true)]);
+        assert!(e.pages[0].text.as_deref().unwrap().contains("kettle"), "{:?}", e.pages[0].text);
+        assert!(e.text.contains("kettle") && e.text.contains("Second letter"), "text pages are also given as text: {:?}", e.text);
+        let jpeg = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, e.pages[1].picture.as_ref().unwrap()).unwrap();
+        let img = image::load_from_memory(&jpeg).unwrap();
+        assert_eq!(img.height(), SCAN_SIDE, "drawn at the size pictures are kept");
+        assert_eq!(img.width(), SCAN_SIDE * 612 / 792);
+        // The checkerboard is drawn (dark and light squares), on a white page.
+        let g = img.to_luma8();
+        let (w, h) = (g.width(), g.height());
+        assert!(g.get_pixel(5, 5)[0] > 245, "white margin");
+        let inside: Vec<u8> = (0..20).map(|i| g.get_pixel(w / 4 + i * 30, h / 2)[0]).collect();
+        assert!(inside.iter().any(|&v| v < 80) && inside.iter().any(|&v| v > 180), "{inside:?}");
+
+        let only = extract("scan.pdf", &pdf_of(&[None])).unwrap();
+        assert_eq!((only.pages.len(), only.text.as_str(), only.skipped), (1, "", 0));
+        // A PDF with text on every page is read as before.
+        let plain = extract("plain.pdf", &pdf_of(&[Some(letter)])).unwrap();
+        assert!(plain.pages.is_empty() && plain.text.contains("kettle"));
+    }
+
+    #[test]
+    fn at_most_fifty_scanned_pages_are_drawn() {
+        let e = extract("long.pdf", &pdf_of(&vec![None; MAX_SCANNED + 3])).unwrap();
+        assert_eq!(e.pages.len(), MAX_SCANNED);
+        assert_eq!(e.skipped, 3);
+        assert_eq!(e.pages.last().unwrap().page, MAX_SCANNED as u32);
+    }
+
+    #[test]
+    fn a_stray_header_is_not_a_text_page() {
+        assert!(!has_text("  12  \n  Page 3 "));
+        assert!(has_text("The kettle has arrived at the shop."));
+    }
 
     fn zipped(files: &[(&str, &str)]) -> Vec<u8> {
         let mut buf = std::io::Cursor::new(Vec::new());

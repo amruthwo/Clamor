@@ -91,6 +91,7 @@ pub async fn serve(bind: String, tls_bind: String, shared: Shared) -> anyhow::Re
         .route("/api/docsearch/read", post(read_document))
         .route("/api/pictures", post(upload_picture).layer(axum::extract::DefaultBodyLimit::max(crate::pictures::MAX_BYTES + (1 << 20))))
         .route("/api/pictures/{id}", get(get_picture))
+        .route("/api/pictures/{id}/read", post(crate::scans::read_page))
         .route("/api/chats/group/clear", post(clear_group))
         .route("/api/me/prefs", post(set_prefs))
         .route("/api/update/check", post(update_check))

@@ -44,6 +44,30 @@ them when you ask follow-up questions, as long as they fit its memory of the con
 - **Private chats:** not yet. Their words never leave your device, and the image encoder would
   have to run on your device too.
 
+## Scanned PDFs
+
+A scanned PDF is pictures of pages, with no text in it. When you attach one, Clamor has a running
+model that can see read it:
+
+- **Where:** your device (in the app; the coordinator in a browser) draws each page without text
+  as a picture, 1536 pixels on its longer side. Pages that do have text are used as they are.
+- **Reading:** the pictures go to the coordinator, and the chat's model (or, if it can't see, the
+  first running model that can) writes out each page's text, in order. The chip shows "Reading
+  page 3 of 12…"; **Stop** keeps the pages read so far, and the document then says which pages
+  were not read. Up to 50 scanned pages per document.
+- **Time:** about 11 seconds per page with Qwen3.5 0.8B on an M1's GPU, most of it the model
+  writing the text; on a CPU, more than a minute per page (the picture side is slow there).
+- **Kept:** each page's text is kept with its picture on the coordinator (per model), so attaching
+  the same document again is quick.
+- **Then:** the text joins your message like any document (a long one is searched with an
+  embedding model, as other documents).
+- **No model that sees:** the chat asks you to start one (Models → Find a model → Vision) and
+  attaches only the pages with text.
+- **Private chats:** not yet, as for pictures; pages with text are attached.
+- **How good:** small models read clean print well (a typed invoice, word for word, with Qwen3.5
+  0.8B). Handwriting, small print and complex layouts need a bigger model. A reading can still
+  be wrong: check figures that matter against the page.
+
 ## Through the API
 
 Send pictures the way OpenAI's API takes them: `image_url` parts with a `data:` URL.

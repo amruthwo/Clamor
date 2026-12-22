@@ -2280,7 +2280,7 @@ fn png(seed: u32) -> Vec<u8> {
 /// through the API (data: URL), gets numpy's greedy reply for the same prompt with the picture's
 /// image words in place, which only holds if the member also lets the picture's words see each
 /// other both ways; through a chat (uploaded first) it is answered and kept with the message. Without the encoder the model does not see,
-/// and says so.
+/// and says so. A kept picture of a scanned page is read once and kept.
 #[test]
 fn pictures_reach_a_split_model() {
     let dir = std::env::temp_dir().join(format!("clamor-node-pictures-{}", std::process::id()));
@@ -2333,8 +2333,8 @@ fn pictures_reach_a_split_model() {
         let (_, r) = http(portal, "GET", "/api/roster", None);
         r["nodes"].as_array().is_some_and(|ns| ns.iter().any(|n| n["id"] == "a" && n["state"] == "ready"))
     });
-    let start = || {
-        let (st, r) = http(portal, "POST", "/api/pipeline", Some(json!({ "model": "g3.gguf", "ctx": 256, "stages": [{ "node": "coord", "layers": [0, 3] }, { "node": "a", "layers": [3, 6] }] })));
+    let start = |ctx: u32| {
+        let (st, r) = http(portal, "POST", "/api/pipeline", Some(json!({ "model": "g3.gguf", "ctx": ctx, "stages": [{ "node": "coord", "layers": [0, 3] }, { "node": "a", "layers": [3, 6] }] })));
         assert_eq!(st, 200, "{r}");
         wait_for("the model", Duration::from_secs(180), &all, || {
             let (_, r) = http(portal, "GET", "/api/pipeline", None);
@@ -2342,7 +2342,7 @@ fn pictures_reach_a_split_model() {
             r["ready"] == true
         });
     };
-    start();
+    start(256);
     let (_, o) = http(portal, "GET", "/api/overview", None);
     assert_eq!(o["models"][0]["sees"], true, "{}", o["models"]);
 
@@ -2389,14 +2389,32 @@ fn pictures_reach_a_split_model() {
     assert_eq!(conv["messages"][0]["pictures"][0]["id"], pic["id"]);
     assert_eq!(http(portal, "POST", &format!("/api/chats/{chat}/messages"), Some(json!({ "content": "x", "pictures": [{ "id": "0".repeat(64), "width": 1, "height": 1 }] }))).0, 400, "a picture never uploaded");
 
+    // A scanned page (a kept picture) read by the model: written out once, then kept. (The page
+    // prompt does not fit 256 words of context with this model's one-byte words.)
+    start(1024);
+    let page = format!("/api/pictures/{}/read", pic["id"].as_str().unwrap());
+    let (st, first) = http(portal, "POST", &page, Some(json!({ "model": "g3.gguf" })));
+    assert_eq!(st, 200, "{first}");
+    assert_eq!((first["model"].as_str(), first["cached"].as_bool()), (Some("g3.gguf"), Some(false)), "{first}");
+    let (st, again) = http(portal, "POST", &page, Some(json!({})));
+    assert_eq!(st, 200, "{again}");
+    assert_eq!(again["cached"], true, "read once: {again}");
+    assert_eq!(again["text"], first["text"]);
+    assert_eq!(http(portal, "POST", &format!("/api/pictures/{}/read", "0".repeat(64)), Some(json!({}))).0, 404, "a picture never uploaded");
+
     // Without its encoder the model does not see, and a picture is refused in plain words.
     std::fs::remove_file(&encoder).unwrap();
-    start();
+    start(256);
     let (_, o) = http(portal, "GET", "/api/overview", None);
     assert_eq!(o["models"][0]["sees"], false);
     let (st, r) = ask(&picture);
     assert_eq!(st, 400, "{r}");
     assert!(r["error"]["message"].as_str().unwrap_or_default().contains("cannot see pictures"), "{r}");
+    // Nor can it read scanned pages (none is read yet with no model that sees).
+    let other_page = { let (_, b) = http_binary(portal, "POST", "/api/pictures?name=two.png", &png(other_seed)); serde_json::from_slice::<Value>(&b).unwrap() };
+    let (st, r) = http_raw(portal, "POST", &format!("/api/pictures/{}/read", other_page["id"].as_str().unwrap()), Some(json!({})));
+    assert_eq!(st, 409, "{r}");
+    assert!(r.contains("start one that can"), "{r}");
 }
 
 /// Qwen3-VL pictures across the network: the member needs each picture's grid (its words' RoPE

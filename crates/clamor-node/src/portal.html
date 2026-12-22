@@ -1762,7 +1762,7 @@ async function shrinkPicture(file) {
   return await new Promise(res => c.toBlob(res, 'image/jpeg', 0.9));
 }
 async function addPicture(file) {
-  if (isPrivate(chatId)) { snack('Pictures in private chats come later'); return; }
+  if (isPrivate(chatId)) { snack("Private chats can't take pictures yet: this device would have to read the picture itself, which isn't built yet. Pictures work in your other chats."); return; }
   const m = chatModel();
   if ((!m || m.auto) ? !(o.models || []).some(x => x.sees) : !m.sees) { snack('The model in this chat can\'t see pictures. Start one that can (Models → Find a model → Vision).'); return; }
   if (pictures.length >= 8) { snack('Up to 8 pictures in a message'); return; }
@@ -1810,7 +1810,7 @@ async function addFiles(list) {
 async function readScanned(name, d) {
   const scans = d.pages.filter(p => p.picture);
   const withText = d.pages.filter(p => p.text);
-  const why = isPrivate(chatId) ? 'Scanned pages in private chats come later'
+  const why = isPrivate(chatId) ? `${name} is scanned (pictures of pages), and private chats can't read pictures yet`
     : !(o.models || []).some(m => m.sees && m.state === 'ready') ? `${name} is scanned (pictures of pages): start a model that can see pictures to read it (Models → Find a model → Vision)` : null;
   if (why) {
     if (withText.length) { attached.push({ name, text: withText.map(p => p.text).join('\n') }); renderAttached(); snack(`${why}. Only its ${withText.length} page${withText.length > 1 ? 's' : ''} with text ${withText.length > 1 ? 'are' : 'is'} attached.`); }

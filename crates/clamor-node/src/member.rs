@@ -158,8 +158,21 @@ pub async fn join(mut addr: String, creds: Credentials, id: Option<String>, mut 
     let id = NodeId(id.unwrap_or_else(|| probe::default_node_id().0));
     let mut backoff = 2u64;
     let mut swarm_id: Option<String> = None;
+    // Away from home, the dashboard on this device works over Buoy from the start (if the swarm
+    // has it on), without waiting to reach the coordinator on the local network.
+    if let Some(t) = remembered_target(&creds, &addr) {
+        if t.away.is_some() {
+            println!("the swarm's dashboard on this device also works away from home (Buoy)");
+        }
+        *dash.write().unwrap() = Some(t);
+    }
     loop {
-        match session(&addr, &creds, &allowed, &dash, &private, &mut swarm_id, &id, bench_port, share_port, &mut backoff, &engine, &update_flag, updates.auto, overrides).await {
+        let outcome = session(&addr, &creds, &allowed, &dash, &private, &mut swarm_id, &id, bench_port, share_port, &mut backoff, &engine, &update_flag, updates.auto, overrides).await;
+        // No longer connected on the local network: the dashboard goes over Buoy (if on).
+        if let Some(t) = dash.write().unwrap().as_mut() {
+            t.home = false;
+        }
+        match outcome {
             Ok(Exit::Update) => {
                 // Returns only if the update failed; then carry on with this version.
                 if let Err(e) = update::update_and_restart().await {
@@ -265,11 +278,15 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
             set_allowed(allowed, &auth.approved_keys, &ch.coordinator_key);
             if let (Some(port), Some(fp)) = (auth.portal_tls_port, auth.portal_tls_fp.as_deref().and_then(|f| clamor_transport::tls::parse_fingerprint(f).ok())) {
                 let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr).trim_matches(['[', ']']).to_string();
-                *dash.write().unwrap() = Some(crate::dashproxy::Target { host, port, fingerprint: fp, key: key.clone() });
+                let mut d = dash.write().unwrap();
+                // Keep the way home over Buoy (and its connection) if it has not changed.
+                let away = d.as_ref().filter(|t| t.key.verifying_key() == key.verifying_key()).and_then(|t| t.away.clone()).filter(|a| Some(a.hint()) == auth.buoy.as_ref());
+                let away = away.or_else(|| away_from(&key, &ch.coordinator_key, auth.buoy.clone()));
+                *d = Some(crate::dashproxy::Target { host, port, fingerprint: fp, key: key.clone(), home: true, away });
             }
             *swarm_id = Some(ch.swarm_id.clone());
             // Remember the swarm: its coordinator's key, and where it was reached.
-            let mut p = profile.unwrap_or_else(|| crate::auth::MemberProfile { swarm_id: ch.swarm_id.clone(), name: ch.swarm_name.clone(), coordinator_key: String::new(), addresses: Vec::new(), last_joined_unix: 0 });
+            let mut p = profile.unwrap_or_else(|| crate::auth::MemberProfile { swarm_id: ch.swarm_id.clone(), name: ch.swarm_name.clone(), coordinator_key: String::new(), addresses: Vec::new(), last_joined_unix: 0, portal_tls_port: None, portal_tls_fp: None, buoy: None });
             let first = p.coordinator_key.is_empty();
             p.name = ch.swarm_name.clone();
             p.coordinator_key = ch.coordinator_key.clone();
@@ -277,6 +294,9 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
             p.addresses.insert(0, addr.to_string());
             p.addresses.truncate(8);
             p.last_joined_unix = unix_now();
+            p.portal_tls_port = auth.portal_tls_port;
+            p.portal_tls_fp = auth.portal_tls_fp.clone();
+            p.buoy = auth.buoy.clone();
             if let Err(e) = p.save(&creds.config_dir) {
                 eprintln!("could not remember this swarm: {e:#}");
             }
@@ -576,6 +596,18 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
                         let _ = write_msg(&mut wr, &Message::Drained).await;
                         return Ok(Exit::Drained);
                     }
+                    Message::Buoy { hint } => {
+                        // How to reach home away from home changed (or Buoy was switched on or off).
+                        if let Some(mut p) = swarm_id.as_deref().and_then(|s| crate::auth::MemberProfile::load(&creds.config_dir, s)) {
+                            let key = creds.device.swarm_key(&p.swarm_id);
+                            if let Some(t) = dash.write().unwrap().as_mut() {
+                                t.away = away_from(&key, &p.coordinator_key, hint.clone());
+                            }
+                            println!("{}", if hint.is_some() { "this device can use the swarm away from home (Buoy)" } else { "Buoy (away from home) is off" });
+                            p.buoy = hint;
+                            let _ = p.save(&creds.config_dir);
+                        }
+                    }
                     Message::TaskAssign { task } => {
                         let output = serde_json::json!({ "error": "task execution is not implemented in v0.1" });
                         write_msg(&mut wr, &Message::TaskResult { task_id: task.id, ok: false, output }).await?;
@@ -585,6 +617,23 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
             }
         }
     }
+}
+
+/// The way home over Buoy, from what the coordinator said (None: Buoy is off).
+fn away_from(key: &ed25519_dalek::SigningKey, coordinator_key: &str, hint: Option<BuoyHint>) -> Option<std::sync::Arc<crate::buoy::Away>> {
+    hint.and_then(|h| crate::buoy::Away::new(key.clone(), coordinator_key, h).ok()).map(std::sync::Arc::new)
+}
+
+/// The dashboard proxy's target from the remembered swarm (the one last reached at `addr`, else
+/// the most recent), before the coordinator is reached: not at home, Buoy if it was on.
+fn remembered_target(creds: &Credentials, addr: &str) -> Option<crate::dashproxy::Target> {
+    let all = crate::auth::MemberProfile::all(&creds.config_dir);
+    let p = all.iter().find(|p| p.addresses.iter().any(|a| a == addr)).or_else(|| all.iter().max_by_key(|p| p.last_joined_unix))?;
+    let fp = clamor_transport::tls::parse_fingerprint(p.portal_tls_fp.as_deref()?).ok()?;
+    let host = p.addresses.first()?.rsplit_once(':').map(|(h, _)| h.trim_matches(['[', ']']).to_string())?;
+    let key = creds.device.swarm_key(&p.swarm_id);
+    let away = away_from(&key, &p.coordinator_key, p.buoy.clone());
+    Some(crate::dashproxy::Target { host, port: p.portal_tls_port?, fingerprint: fp, key, home: false, away })
 }
 
 /// Devices this node's share server answers: the swarm's approved devices and its coordinator.

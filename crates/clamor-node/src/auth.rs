@@ -178,6 +178,9 @@ pub struct CoordinatorProfile {
     /// approvals and settings refer to it); screens show this name instead.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub device_names: std::collections::BTreeMap<String, String>,
+    /// Using the swarm away from home (Buoy): off until the owner switches it on.
+    #[serde(default)]
+    pub buoy: crate::buoy::Settings,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -189,6 +192,9 @@ pub struct ApprovedDevice {
     /// The person it belongs to (`Person::id`).
     #[serde(default)]
     pub person: String,
+    /// Not allowed to use the swarm away from home (Buoy), even when Buoy is on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stay_home: bool,
 }
 
 /// What a device keeps about a swarm it joined.
@@ -201,6 +207,15 @@ pub struct MemberProfile {
     /// Where the coordinator was reached, most recent first.
     pub addresses: Vec<String>,
     pub last_joined_unix: u64,
+    /// The coordinator's encrypted dashboard (port, pinned certificate), for the dashboard on
+    /// this device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portal_tls_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portal_tls_fp: Option<String>,
+    /// How to reach the coordinator away from home (Buoy), as it last said; None: Buoy is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buoy: Option<clamor_proto::BuoyHint>,
 }
 
 fn swarms_dir(config_dir: &Path) -> PathBuf {
@@ -218,7 +233,7 @@ impl CoordinatorProfile {
     /// The swarm this device coordinates under `name`, or a new one (new id, passphrase).
     pub fn load_or_create(config_dir: &Path, name: &str, passphrase: Option<&str>) -> Result<Self> {
         let existing = Self::all(config_dir).into_iter().find(|p| p.name == name);
-        let mut p = existing.unwrap_or_else(|| CoordinatorProfile { swarm_id: hex::encode(random_bytes::<16>()), name: name.into(), passphrase: generate_passphrase(), approved: Vec::new(), people: Vec::new(), device_names: Default::default() });
+        let mut p = existing.unwrap_or_else(|| CoordinatorProfile { swarm_id: hex::encode(random_bytes::<16>()), name: name.into(), passphrase: generate_passphrase(), approved: Vec::new(), people: Vec::new(), device_names: Default::default(), buoy: Default::default() });
         p.normalize();
         if let Some(pp) = passphrase {
             let pp = normalize_passphrase(pp);

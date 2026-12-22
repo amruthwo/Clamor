@@ -2584,3 +2584,52 @@ fn gemma4_pictures_reach_a_split_model() {
     let (st, r) = http(portal, "POST", "/v1/chat/completions", Some(json!({ "model": "g4.gguf", "max_tokens": 2, "temperature": 0, "messages": [{ "role": "user", "content": [{ "image_url": { "url": url }, "type": "image_url" }, { "type": "text", "text": question }] }] })));
     assert_eq!(st, 200, "{r}");
 }
+
+/// Away from home (Buoy): a member that joined at home and was told Buoy is on keeps its
+/// dashboard working after it can no longer reach the coordinator on the local network (here: a
+/// dead address), over a direct Buoy connection (no relay in tests), as itself. Kept at home by
+/// an admin, it is refused in plain words.
+#[test]
+fn the_dashboard_works_away_from_home_over_buoy() {
+    let dir = std::env::temp_dir().join(format!("clamor-node-buoy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let models = dir.display().to_string();
+    let (ctrl, portal, tls, buoy, data, dash, dead) = (free_port(), free_port(), free_port(), free_port(), free_port_run(4), free_port(), free_port());
+    let (ctrl_s, portal_s, tls_s, buoy_s, data_s, dash_s) = (format!("127.0.0.1:{ctrl}"), format!("127.0.0.1:{portal}"), format!("127.0.0.1:{tls}"), buoy.to_string(), data.to_string(), format!("127.0.0.1:{dash}"));
+    let coord = spawn(&dir, "coordinator", &["coordinator", "--swarm", "t", "--passphrase", "tiny-test-words", "--id", "coord", "--bind", &ctrl_s, "--portal", &portal_s, "--portal-tls", &tls_s, "--buoy-port", &buoy_s, "--models", &models, "--data-port", &data_s, "--quick-bench", "--no-update-check", "--config-dir", &cfg_dir(&dir, "coordinator"), "--participation", "full", "--allow-battery"]);
+    wait_for("the portal", Duration::from_secs(120), &[&coord], || TcpStream::connect(("127.0.0.1", portal)).is_ok());
+    let member = |addr: &str| spawn(&dir, "m", &["join", addr, "--passphrase", "tiny-test-words", "--id", "m", "--dashboard", &dash_s, "--models", &models, "--no-update-check", "--no-mdns", "--config-dir", &cfg_dir(&dir, "m"), "--participation", "full", "--allow-battery"]);
+    let m = member(&ctrl_s);
+    wait_for("m joins", Duration::from_secs(120), &[&coord, &m], || {
+        let (_, r) = http(portal, "GET", "/api/roster", None);
+        r["nodes"].as_array().is_some_and(|ns| ns.iter().any(|n| n["id"] == "m" && n["state"] == "ready"))
+    });
+    let (_, here) = http(dash, "GET", "/api/here", None);
+    assert_eq!((here["where"].as_str(), here["buoy"].as_bool()), (Some("home"), Some(false)), "{here}");
+
+    // The owner (the coordinator machine) switches Buoy on; the member is told at once.
+    let (st, r) = http(portal, "POST", "/api/buoy", Some(json!({ "on": true, "relay": { "kind": "none" } })));
+    assert_eq!(st, 200, "{r}");
+    wait_for("the member hears Buoy is on", Duration::from_secs(30), &[&coord, &m], || http(dash, "GET", "/api/here", None).1["buoy"] == true);
+
+    // Away from home: the coordinator's address no longer answers.
+    drop(m);
+    let m = member(&format!("127.0.0.1:{dead}"));
+    wait_for("the dashboard over Buoy", Duration::from_secs(60), &[&coord, &m], || http(dash, "GET", "/api/me", None).0 == 200);
+    let (_, me) = http(dash, "GET", "/api/me", None);
+    assert_eq!((me["how"].as_str(), me["device"].as_str()), (Some("device"), Some("m")), "as itself: {me}");
+    let (_, here) = http(dash, "GET", "/api/here", None);
+    assert_eq!((here["where"].as_str(), here["path"].as_str()), (Some("away"), Some("direct")), "{here}");
+    let (_, b) = http(portal, "GET", "/api/buoy", None);
+    assert_eq!(b["status"]["visitors"].as_array().map(|v| v.len()), Some(1), "{b}");
+
+    // Kept at home by an admin: refused, and told why.
+    let key = b["devices"][0]["key"].as_str().unwrap().to_string();
+    let (st, r) = http(portal, "POST", &format!("/api/buoy/devices/{key}"), Some(json!({ "allowed": false })));
+    assert_eq!(st, 200, "{r}");
+    wait_for("m is turned away", Duration::from_secs(30), &[&coord, &m], || http_raw(dash, "GET", "/api/me", None).1.contains("does not let this device in"));
+    drop(m);
+    drop(coord);
+    let _ = std::fs::remove_dir_all(&dir);
+}

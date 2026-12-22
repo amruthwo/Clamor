@@ -38,6 +38,10 @@ hayro = "0.10"
 mdns-sd = "0.21.7"
 qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+# Buoy (away from home): connections dialed by key, hole punching, relay fallback. No UPnP (portmapper off).
+iroh = { version = "1.7", default-features = false, features = ["tls-ring-ml-kem"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio", "service", "server"] }
 
 [features]
 # GPU backends for pipeline stages (pick with --device).

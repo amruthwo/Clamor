@@ -331,6 +331,20 @@ pub struct WelcomeAuth {
     pub portal_tls_port: Option<u16>,
     #[serde(default)]
     pub portal_tls_fp: Option<String>,
+    /// How to reach the coordinator away from home (Buoy), when it is on; None: off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buoy: Option<BuoyHint>,
+}
+
+/// How a device reaches its coordinator away from home (Buoy): the coordinator's Buoy endpoint
+/// is its swarm key (already pinned by every device), found through `relay` (the relay server
+/// it is connected to, if any) or directly at one of `addrs`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuoyHint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
+    #[serde(default)]
+    pub addrs: Vec<String>,
 }
 
 /// A model file a node holds and can share.
@@ -593,6 +607,10 @@ pub enum Message {
         model: String,
         epoch: u32,
     },
+
+    /// Coordinator -> devices with feature "buoy": how to reach it away from home changed
+    /// (switched on or off, another relay). None: Buoy is off.
+    Buoy { hint: Option<BuoyHint> },
 
     // --- private chats: a ring whose ends run on the asker's device ---
     /// Device -> coordinator: set up a private ring for this device (on the running pipeline).

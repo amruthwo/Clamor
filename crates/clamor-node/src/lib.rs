@@ -24,6 +24,7 @@ mod neighbour;
 mod people;
 mod pipeline;
 mod pictures;
+pub mod buoy;
 mod scans;
 mod portal;
 mod private;
@@ -125,6 +126,9 @@ enum Cmd {
         /// The encrypted (HTTPS) dashboard; members' apps use it. Another free port if taken.
         #[arg(long, default_value = "0.0.0.0:7424")]
         portal_tls: String,
+        /// UDP port for using the swarm away from home (Buoy), when the owner switches it on.
+        #[arg(long, default_value_t = buoy::DEFAULT_PORT)]
+        buoy_port: u16,
         /// The swarm's passphrase. Default: the one this swarm already has, or five random
         /// words for a new swarm (printed at start). Devices need it only for their first join.
         #[arg(long, alias = "token", env = "CLAMOR_PASSPHRASE", hide_env_values = true)]
@@ -431,7 +435,7 @@ async fn run(cmd: Cmd, priority: Option<Priority>) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Coordinator { swarm, bind, portal, portal_tls, passphrase, id, engine, data_port, quick_bench, updates, policy, no_mdns } => {
+        Cmd::Coordinator { swarm, bind, portal, portal_tls, buoy_port, passphrase, id, engine, data_port, quick_bench, updates, policy, no_mdns } => {
             let id = NodeId(id.unwrap_or_else(|| probe::default_node_id().0));
             let config_dir = neighbour::config_dir();
             let profile = auth::CoordinatorProfile::load_or_create(&config_dir, &swarm, passphrase.as_deref())?;
@@ -457,6 +461,7 @@ async fn run(cmd: Cmd, priority: Option<Priority>) -> Result<()> {
             let share_port = share::serve(DEFAULT_SHARE_PORT, engine.models_dir.clone(), swarm_auth.allowed.clone()).await?;
             let shared = Arc::new(Mutex::new(coordinator::Swarm::new(swarm, swarm_auth, id.clone(), engine, data_port, quick_bench, Some(share_port))));
             shared.lock().unwrap().join_hint = join_hint(&bind);
+            shared.lock().unwrap().buoy.port = buoy_port;
             coordinator::register_self(shared.clone(), id, policy.overrides(priority)).await;
             tokio::spawn(coordinator::bench_self(shared.clone()));
             tokio::spawn(coordinator::reaper(shared.clone()));

@@ -195,6 +195,10 @@ pub struct ApprovedDevice {
     /// Not allowed to use the swarm away from home (Buoy), even when Buoy is on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stay_home: bool,
+    /// The Buoy relay this device was last told about (`buoy::relay_label`): it knows the way home
+    /// while that is still the relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buoy_relay: Option<String>,
 }
 
 /// What a device keeps about a swarm it joined.

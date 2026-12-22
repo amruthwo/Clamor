@@ -118,7 +118,7 @@ impl SwarmAuth {
                 id
             }
         };
-        self.profile.approved.push(crate::auth::ApprovedDevice { key: key.into(), name: name.into(), approved_unix: unix_now(), person, stay_home: false });
+        self.profile.approved.push(crate::auth::ApprovedDevice { key: key.into(), name: name.into(), approved_unix: unix_now(), person, stay_home: false, buoy_relay: None });
         self.save();
         self.refresh_allowed();
     }
@@ -711,6 +711,9 @@ async fn handle_conn(stream: TcpStream, addr: SocketAddr, shared: Shared) -> Res
             welcome_auth.portal_tls_port = sw.portal_tls_port;
             welcome_auth.portal_tls_fp = Some(sw.tls.fingerprint_hex());
             welcome_auth.buoy = sw.buoy.status.hint.clone().filter(|_| sw.auth.profile.buoy.on);
+            if let Some(h) = &welcome_auth.buoy {
+                crate::buoy::told(&mut sw.auth, &device_key, h);
+            }
             Admission::Ok { generation, swarm, coordinator, cached_bench: cached, quick: sw.quick_bench }
         }
     };

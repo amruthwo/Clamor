@@ -55,7 +55,7 @@ pub async fn serve(bind: &str, target: Shared, private: crate::private::Shared) 
         .route("/api/extract", post(crate::extract::handler).layer(axum::extract::DefaultBodyLimit::max(crate::extract::MAX_FILE + (1 << 20))))
         .with_state(private)
         .layer(axum::Extension(target.clone()));
-    let here = axum::Router::new().route("/api/here", get(here)).with_state(target.clone());
+    let here = axum::Router::new().route("/api/here", get(here)).route("/api/here/check", post(check_away)).with_state(target.clone());
     let app = axum::Router::new().fallback(forward).with_state(target).merge(local).merge(here);
     tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
@@ -129,6 +129,24 @@ async fn send_lan(t: &Target, r: &Outgoing<'_>) -> Result<Response> {
 }
 
 /// One request over its own HTTP/1.0 connection (no chunked encoding to undo).
+/// POST /api/here/check: can this device reach home the way it would from away (through the
+/// relay only)? For checking at home, before leaving. Answered by the coordinator, as this device.
+async fn check_away(State(target): State<Shared>) -> axum::Json<serde_json::Value> {
+    let Some(away) = target.read().unwrap().as_ref().and_then(|t| t.away.clone()) else {
+        return axum::Json(serde_json::json!({ "ok": false, "message": "Buoy is off: the swarm's owner can switch it on (Coordinator, Buoy)" }));
+    };
+    let check = away.relay_only();
+    let t0 = std::time::Instant::now();
+    let r = check.request("GET", "/api/me", None).await;
+    let ms = t0.elapsed().as_millis() as u64;
+    check.close().await;
+    axum::Json(match r {
+        Ok((200, _)) => serde_json::json!({ "ok": true, "ms": ms, "message": if away.hint().relay.is_some() { "This device can reach home from anywhere, through the relay" } else { "This device can reach home directly (no relay)" } }),
+        Ok((status, body)) => serde_json::json!({ "ok": false, "ms": ms, "message": format!("{} ({status})", String::from_utf8_lossy(&body).trim()) }),
+        Err(e) => serde_json::json!({ "ok": false, "ms": ms, "message": match &away.hint().relay { Some(u) => format!("Not through the relay ({u}): {e:#}"), None => format!("{e:#}") } }),
+    })
+}
+
 async fn exchange<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(mut tls: S, t: &Target, r: &Outgoing<'_>) -> Result<Response> {
     let (method, path_q, body) = (r.method, r.path_q, r.body);
     let auth = crate::auth::sign_share_request(&t.key, &format!("{method} {path_q}"));

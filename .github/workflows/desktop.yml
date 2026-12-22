@@ -28,7 +28,7 @@ jobs:
         include:
           - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, cpu: x86-64-v3, features: vulkan, bundles: "deb,rpm,appimage", flatpak: true }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, cpu: armv8.2-a+dotprod+fp16, features: vulkan, bundles: "deb,rpm", flatpak: true }
-          - { os: macos-15, target: aarch64-apple-darwin, cpu: generic, features: metal, bundles: dmg }
+          - { os: macos-15, target: aarch64-apple-darwin, cpu: armv8.2-a+dotprod+fp16, features: metal, bundles: dmg }
           - { os: windows-2022, target: x86_64-pc-windows-msvc, cpu: x86-64-v3, features: vulkan, bundles: nsis }
     env:
       CLAMOR_GGML_CPU: ${{ matrix.cpu }}

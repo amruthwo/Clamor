@@ -360,8 +360,8 @@ fn rejects_bad_inputs() {
 
 /// The CPU keeps quantized weights in ggml's repacked layout (about 2x faster prompts on ARM with
 /// dot-product instructions, and for Q4 types on AVX2). It must give the same answer as the plain
-/// layout: the same words, logits equal up to the order sums are added in. On 64-bit ARM (CI's
-/// Linux and macOS runners all have dot-product) the Q8_0 weights must actually be repacked.
+/// layout: the same words, logits equal up to the order sums are added in. On 64-bit ARM built with
+/// dot-product instructions the Q8_0 weights must actually be repacked.
 #[test]
 fn repacked_weights_answer_like_plain_ones() {
     if fixture().is_none() {
@@ -381,7 +381,8 @@ fn repacked_weights_answer_like_plain_ones() {
     };
     let ((n, fast), (n_plain, plain)) = (run(true), run(false));
     assert_eq!(n_plain, 0);
-    if cfg!(target_arch = "aarch64") {
+    // Q8_0 repacking on ARM needs a build with dot-product instructions (CLAMOR_GGML_CPU).
+    if cfg!(target_arch = "aarch64") && unsafe { clamor_engine_ggml::sys::ggml_cpu_has_dotprod() } != 0 {
         assert!(n > 0, "no weights were repacked");
         eprintln!("{n} weights repacked");
     }

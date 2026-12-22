@@ -66,13 +66,15 @@ pub struct SwarmAuth {
     pub pins: crate::people::PinGuard,
     /// Browsers waiting for a signed-in person to approve their sign-in code.
     pub signins: Vec<crate::people::PendingSignIn>,
+    /// Woken when the approved devices change (Buoy closes connections of revoked ones).
+    pub changed: Arc<tokio::sync::Notify>,
 }
 
 impl SwarmAuth {
     pub fn new(profile: crate::auth::CoordinatorProfile, key: ed25519_dalek::SigningKey, config_dir: std::path::PathBuf) -> Self {
         let allowed: crate::share::AllowedKeys = Default::default();
         let sessions = crate::people::Sessions::load(&config_dir, &profile.swarm_id);
-        let me = SwarmAuth { profile, key, config_dir, allowed, sessions, pins: Default::default(), signins: Vec::new() };
+        let me = SwarmAuth { profile, key, config_dir, allowed, sessions, pins: Default::default(), signins: Vec::new(), changed: Default::default() };
         me.refresh_allowed();
         me
     }
@@ -80,6 +82,7 @@ impl SwarmAuth {
         self.profile.approved.iter().map(|d| d.key.clone()).collect()
     }
     fn refresh_allowed(&self) {
+        self.changed.notify_one();
         let mut a = self.allowed.write().unwrap();
         a.clear();
         a.extend(self.approved_keys());
@@ -115,7 +118,7 @@ impl SwarmAuth {
                 id
             }
         };
-        self.profile.approved.push(crate::auth::ApprovedDevice { key: key.into(), name: name.into(), approved_unix: unix_now(), person });
+        self.profile.approved.push(crate::auth::ApprovedDevice { key: key.into(), name: name.into(), approved_unix: unix_now(), person, stay_home: false });
         self.save();
         self.refresh_allowed();
     }
@@ -188,6 +191,8 @@ pub struct Swarm {
     pub join_hint: String,
     /// Port of the encrypted (HTTPS) dashboard, once listening.
     pub portal_tls_port: Option<u16>,
+    /// Using the swarm away from home (buoy.rs): its state and connections.
+    pub buoy: crate::buoy::Home,
     /// Devices asking to join.
     pub joins: Vec<PendingJoin>,
     /// Models being copied off devices that are leaving (handover.rs).
@@ -231,9 +236,10 @@ impl Swarm {
         let mcp = Arc::new(Mutex::new(crate::mcp::Manager::load(&auth.config_dir, &auth.profile.swarm_id)));
         let tls_server = clamor_transport::tls::server_config(&tls, None).expect("TLS config");
         engine.tls = Some(tls.clone());
+        let buoy_changed = auth.changed.clone();
         Swarm {
             tls,
-            tls_server, name, auth, invite: None, join_hint: String::new(), portal_tls_port: None, joins: Vec::new(), handovers: Vec::new(), chats, mcp, rates: Default::default(), generating: Default::default(), next_ring: 0, speeds: Default::default(), coordinator, nodes: BTreeMap::new(), next_generation: 1, engine, data_port, quick_bench, pipelines: Vec::new(), copy_groups: Default::default(), copy_backoff: Default::default(), next_epoch: 1, share_port }
+            tls_server, name, auth, invite: None, join_hint: String::new(), portal_tls_port: None, buoy: crate::buoy::Home { changed: buoy_changed, ..Default::default() }, joins: Vec::new(), handovers: Vec::new(), chats, mcp, rates: Default::default(), generating: Default::default(), next_ring: 0, speeds: Default::default(), coordinator, nodes: BTreeMap::new(), next_generation: 1, engine, data_port, quick_bench, pipelines: Vec::new(), copy_groups: Default::default(), copy_backoff: Default::default(), next_epoch: 1, share_port }
     }
 
     /// "The model": the first running one (until chat and the API pick a model per request).
@@ -643,7 +649,7 @@ async fn handle_conn(stream: TcpStream, addr: SocketAddr, shared: Shared) -> Res
     let device_key = proof.device_key.clone();
     // approved_keys is filled in when the device enters the roster (same lock): from then on it
     // receives every `Approved` broadcast, so no approval can fall between the two.
-    let mut welcome_auth = WelcomeAuth { signature: cproof.signature, confirm: cproof.confirm, approved_keys: Vec::new(), portal_tls_port: None, portal_tls_fp: None };
+    let mut welcome_auth = WelcomeAuth { signature: cproof.signature, confirm: cproof.confirm, approved_keys: Vec::new(), portal_tls_port: None, portal_tls_fp: None, buoy: None };
 
     let (tx, mut rx) = unbounded_channel::<Message>();
     let id = info.id.clone();
@@ -704,6 +710,7 @@ async fn handle_conn(stream: TcpStream, addr: SocketAddr, shared: Shared) -> Res
             welcome_auth.approved_keys = sw.auth.approved_keys();
             welcome_auth.portal_tls_port = sw.portal_tls_port;
             welcome_auth.portal_tls_fp = Some(sw.tls.fingerprint_hex());
+            welcome_auth.buoy = sw.buoy.status.hint.clone().filter(|_| sw.auth.profile.buoy.on);
             Admission::Ok { generation, swarm, coordinator, cached_bench: cached, quick: sw.quick_bench }
         }
     };

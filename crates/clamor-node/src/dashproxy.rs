@@ -4,6 +4,10 @@
 //!
 //! Only this machine can use it (it listens on 127.0.0.1), and the connection to the
 //! coordinator is TLS with the certificate pinned (learned in the authenticated join).
+//!
+//! Away from home (no connection to the coordinator on the local network), requests go over
+//! Buoy instead (buoy.rs), when the owner has switched it on: the same signed request, on a QUIC
+//! stream to the coordinator's key.
 use anyhow::Result;
 use axum::body::{to_bytes, Body};
 use axum::extract::{Request, State};
@@ -20,6 +24,10 @@ pub struct Target {
     pub port: u16,
     pub fingerprint: clamor_transport::tls::Fingerprint,
     pub key: ed25519_dalek::SigningKey,
+    /// Connected to the coordinator on the local network right now (the device is at home).
+    pub home: bool,
+    /// The way home over Buoy, when the coordinator has it on.
+    pub away: Option<Arc<crate::buoy::Away>>,
 }
 
 pub type Shared = Arc<RwLock<Option<Target>>>;
@@ -46,7 +54,8 @@ pub async fn serve(bind: &str, target: Shared, private: crate::private::Shared) 
         // Documents are read here too, on this device: a file attached in the app never leaves it.
         .route("/api/extract", post(crate::extract::handler).layer(axum::extract::DefaultBodyLimit::max(crate::extract::MAX_FILE + (1 << 20))))
         .with_state(private);
-    let app = axum::Router::new().fallback(forward).with_state(target).merge(local);
+    let here = axum::Router::new().route("/api/here", get(here)).with_state(target.clone());
+    let app = axum::Router::new().fallback(forward).with_state(target).merge(local).merge(here);
     tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
             eprintln!("dashboard proxy stopped: {e}");
@@ -55,35 +64,80 @@ pub async fn serve(bind: &str, target: Shared, private: crate::private::Shared) 
     Ok(true)
 }
 
+/// GET /api/here (answered on this device): at home, away (over Buoy, and how), or cut off.
+async fn here(State(target): State<Shared>) -> axum::Json<serde_json::Value> {
+    let t = target.read().unwrap().clone();
+    let Some(t) = t else { return axum::Json(serde_json::json!({ "where": "unknown" })) };
+    if t.home {
+        return axum::Json(serde_json::json!({ "where": "home", "buoy": t.away.is_some() }));
+    }
+    let path = match &t.away {
+        Some(a) => a.path().await,
+        None => None,
+    };
+    axum::Json(serde_json::json!({ "where": "away", "buoy": t.away.is_some(), "path": path }))
+}
+
 async fn forward(State(target): State<Shared>, req: Request) -> Response {
     let Some(t) = target.read().unwrap().clone() else {
         return (StatusCode::SERVICE_UNAVAILABLE, "not connected to the swarm yet").into_response();
     };
-    match send(&t, req).await {
+    let method = req.method().clone();
+    let path_q = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
+    let content_type = req.headers().get(axum::http::header::CONTENT_TYPE).cloned();
+    let body = match to_bytes(req.into_body(), MAX_BODY).await {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::BAD_REQUEST, format!("{e}")).into_response(),
+    };
+    let r = Outgoing { method: method.as_str(), path_q: &path_q, content_type: content_type.as_ref().and_then(|v| v.to_str().ok()), body: &body };
+    // At home: the local network. Away (or if that fails): Buoy, when it is on.
+    let lan = if t.home || t.away.is_none() { Some(send_lan(&t, &r).await) } else { None };
+    let result = match (lan, &t.away) {
+        (Some(Ok(resp)), _) => Ok(resp),
+        (Some(Err(e)), None) => Err(e),
+        (_, Some(away)) => match away.open().await {
+            Ok(io) => match exchange(io, &t, &r).await {
+                Ok(resp) => Ok(resp),
+                Err(e) => Err(away.explain(e).await),
+            },
+            Err(e) => Err(away.explain(e).await),
+        },
+        (None, None) => unreachable!(),
+    };
+    match result {
         Ok(r) => r,
+        Err(e) if t.away.is_none() && !t.home => (StatusCode::BAD_GATEWAY, format!("cannot reach the swarm: this device is away from home, and the swarm's owner has not switched on using it away from home ({e:#})")).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, format!("cannot reach the coordinator's dashboard: {e:#}")).into_response(),
     }
 }
 
-/// One request over its own HTTP/1.0 connection (no chunked encoding to undo).
-async fn send(t: &Target, req: Request) -> Result<Response> {
-    let method = req.method().clone();
-    let path_q = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
-    let content_type = req.headers().get(axum::http::header::CONTENT_TYPE).cloned();
-    let body = to_bytes(req.into_body(), MAX_BODY).await?;
+/// A request to pass on.
+struct Outgoing<'a> {
+    method: &'a str,
+    path_q: &'a str,
+    content_type: Option<&'a str>,
+    body: &'a [u8],
+}
 
+/// Over the local network: TLS to the coordinator's encrypted dashboard, certificate pinned.
+async fn send_lan(t: &Target, r: &Outgoing<'_>) -> Result<Response> {
     let tcp = tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect((t.host.as_str(), t.port))).await??;
     let cfg = clamor_transport::tls::client_config(None, Some(t.fingerprint))?;
-    let mut tls = tokio_rustls::TlsConnector::from(cfg).connect(clamor_transport::tls::server_name(), tcp).await?;
+    let tls = tokio_rustls::TlsConnector::from(cfg).connect(clamor_transport::tls::server_name(), tcp).await?;
+    exchange(tls, t, r).await
+}
 
+/// One request over its own HTTP/1.0 connection (no chunked encoding to undo).
+async fn exchange<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(mut tls: S, t: &Target, r: &Outgoing<'_>) -> Result<Response> {
+    let (method, path_q, body) = (r.method, r.path_q, r.body);
     let auth = crate::auth::sign_share_request(&t.key, &format!("{method} {path_q}"));
     let mut head = format!("{method} {path_q} HTTP/1.0\r\nHost: clamor\r\n{}: {auth}\r\nContent-Length: {}\r\n", crate::auth::SHARE_AUTH_HEADER, body.len());
-    if let Some(ct) = content_type.as_ref().and_then(|v| v.to_str().ok()) {
+    if let Some(ct) = r.content_type {
         head.push_str(&format!("Content-Type: {ct}\r\n"));
     }
     head.push_str("\r\n");
     tls.write_all(head.as_bytes()).await?;
-    tls.write_all(&body).await?;
+    tls.write_all(body).await?;
     tls.flush().await?;
 
     // Read the status line and headers, then pass the body on as it arrives (a chat reply is

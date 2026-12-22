@@ -100,6 +100,8 @@ pub async fn serve(bind: String, tls_bind: String, shared: Shared) -> anyhow::Re
         .route("/api/mcp/{id}", axum::routing::delete(remove_mcp))
         .route("/api/mcp/{id}/refresh", post(refresh_mcp))
         .route("/api/joins/{id}/{decision}", post(decide_join))
+        .route("/api/buoy", get(crate::buoy::api_status).post(crate::buoy::api_set))
+        .route("/api/buoy/devices/{key}", post(crate::buoy::api_device))
         .layer(axum::middleware::from_fn_with_state(shared.clone(), crate::access::layer))
         .with_state(shared.clone());
 
@@ -121,6 +123,10 @@ pub async fn serve(bind: String, tls_bind: String, shared: Shared) -> anyhow::Re
             eprintln!("encrypted dashboard stopped: {e}");
         }
     });
+
+    // Away from home (Buoy): the same routes, for approved devices, over iroh.
+    let buoy_port = shared.lock().unwrap().buoy.port;
+    tokio::spawn(crate::buoy::run_home(shared.clone(), app.clone(), buoy_port));
 
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     println!("web portal on http://{bind}/ (encrypted: https, port {tls_port})");

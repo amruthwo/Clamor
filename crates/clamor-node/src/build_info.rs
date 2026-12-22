@@ -14,7 +14,8 @@ pub use clamor_proto::BuildInfo;
 /// image words attend to each other both ways).
 /// "grids": its stages read each picture's grid of image words from its settings (Qwen3-VL's
 /// RoPE positions by row and column).
-pub const FEATURES: &[&str] = &["handover", "params", "ringwait", "multislot", "cacheclear", "specdec", "pictures", "grids"];
+/// "buoy": takes Message::Buoy (how to reach the coordinator away from home).
+pub const FEATURES: &[&str] = &["handover", "params", "ringwait", "multislot", "cacheclear", "specdec", "pictures", "grids", "buoy"];
 
 pub fn current() -> BuildInfo {
     BuildInfo {

@@ -22,6 +22,7 @@ pub struct DeviceInfo {
 
 /// Every device in the ggml backends compiled into this binary.
 pub fn list_devices() -> Vec<DeviceInfo> {
+    crate::quiet_logs();
     let n = unsafe { sys::ggml_backend_dev_count() };
     (0..n)
         .map(|i| unsafe {

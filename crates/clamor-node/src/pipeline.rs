@@ -164,6 +164,27 @@ pub struct PrivateRing {
     /// Devices running a middle stage (the coordinator's own is `local`).
     pub members: Vec<NodeId>,
     pub local: Option<AbortHandle>,
+    /// The asker is away from home: its two links go through the coordinator (see `RingRelay`).
+    pub away: Option<RingRelay>,
+}
+
+/// A private ring whose asker is away from home (Buoy). It can't reach the middle's devices, and
+/// they can't reach it, so the coordinator passes the two links along: the asker's head dials the
+/// first middle stage through it (`head_to`), and the last middle stage dials the coordinator, which
+/// hands each connection to the asker (`tails`). Both links stay encrypted end to end (TLS pinned
+/// to the asker's certificate): the coordinator only passes bytes it cannot read.
+pub struct RingRelay {
+    /// The asker's swarm key: only its own Buoy connection may use the relay.
+    pub key: [u8; 32],
+    pub head_to: String,
+    pub tails: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<tokio::net::TcpStream>>>,
+    pub listener: AbortHandle,
+}
+
+/// The asker of a private ring, when it is away from home: its key and TLS certificate.
+pub struct AwayAsker {
+    pub key: [u8; 32],
+    pub tls_fp: String,
 }
 
 impl Pipeline {
@@ -1254,6 +1275,9 @@ pub fn end_ring(sw: &mut crate::coordinator::Swarm, r: PrivateRing, why: Option<
     if let Some(a) = r.local {
         a.abort();
     }
+    if let Some(relay) = &r.away {
+        relay.listener.abort();
+    }
     for m in &r.members {
         if let Some(tx) = sw.nodes.get(m).and_then(|e| e.tx.as_ref()) {
             let _ = tx.send(Message::RingLeave { ring: r.ring });
@@ -1277,11 +1301,31 @@ pub fn close_private(sw: &mut crate::coordinator::Swarm, asker: &NodeId) {
     }
 }
 
+/// The private rings of a device away from home end when its Buoy connection does (their links
+/// went through it).
+pub fn close_away(sw: &mut crate::coordinator::Swarm, key: &[u8; 32]) {
+    let mut rings = Vec::new();
+    for p in sw.pipelines.iter_mut() {
+        let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut p.rings).into_iter().partition(|r| r.away.as_ref().is_some_and(|a| a.key == *key));
+        p.rings = keep;
+        rings.extend(gone);
+    }
+    for r in rings {
+        end_ring(sw, r, None);
+    }
+}
+
 /// Set up a private ring for `asker` on the running pipeline: its device runs the first and
 /// last `private_layers` layers (with the embedding and the output), and the pipeline's stages
 /// run what lies between, each the part of its own layers that falls there, without loading
 /// anything again. The text never leaves the asker's device.
 pub fn open_private(shared: &Shared, engine: &crate::stage::EngineConfig, asker: &NodeId) -> Result<()> {
+    open_private_for(shared, engine, asker, None).map(|_| ())
+}
+
+/// `open_private`, also for an asker away from home (`away`): it gets its assignment back (there is
+/// no control connection to send it on) and its links go through the coordinator.
+pub fn open_private_for(shared: &Shared, engine: &crate::stage::EngineConfig, asker: &NodeId, away: Option<AwayAsker>) -> Result<Message> {
     let mut sw = shared.lock().unwrap();
     if *asker == sw.coordinator {
         bail!("chats on the coordinator's own computer already stay on it");
@@ -1322,12 +1366,21 @@ pub fn open_private(shared: &Shared, engine: &crate::stage::EngineConfig, asker:
     }
     let local_exec = p.local_exec.clone();
     let model_id = p.model_id.clone();
-    let a = sw.nodes.get(asker).ok_or_else(|| anyhow!("unknown device"))?;
-    let a_tx = a.tx.clone().ok_or_else(|| anyhow!("{asker} is not connected"))?;
-    let a_fp = a.tls_fp.clone().ok_or_else(|| anyhow!("{asker} runs a Clamor without encryption"))?;
-    let a_host = a.peer_ip.ok_or_else(|| anyhow!("{asker} has no address"))?.to_string();
-    let a_coord_host = a.coord_ip.map(|i| i.to_string());
-    let holds = a.models.iter().any(|m| m.name == model);
+    let a = sw.nodes.get(asker);
+    let (a_tx, a_fp, a_host, a_coord_host) = match &away {
+        // Away: nothing to reach it at; the coordinator stands in for it (see `RingRelay`).
+        Some(w) => (None, w.tls_fp.clone(), String::new(), Some("127.0.0.1".to_string())),
+        None => {
+            let a = a.ok_or_else(|| anyhow!("unknown device"))?;
+            (
+                Some(a.tx.clone().ok_or_else(|| anyhow!("{asker} is not connected"))?),
+                a.tls_fp.clone().ok_or_else(|| anyhow!("{asker} runs a Clamor without encryption"))?,
+                a.peer_ip.ok_or_else(|| anyhow!("{asker} has no address"))?.to_string(),
+                a.coord_ip.map(|i| i.to_string()),
+            )
+        }
+    };
+    let holds = a.is_some_and(|a| a.models.iter().any(|m| m.name == model));
     let fp_of = |n: &NodeId| -> Result<String> {
         if *n == coordinator {
             Ok(sw.tls.fingerprint_hex())
@@ -1338,9 +1391,21 @@ pub fn open_private(shared: &Shared, engine: &crate::stage::EngineConfig, asker:
     let stage_count = parts.len() as u32 + 2;
     let session = u64::from_le_bytes(crate::auth::random_bytes::<8>());
     // Ring order: asker head (0) -> parts (1..=m) -> asker tail (m+1) -> asker head.
+    let last_mid = parts[parts.len() - 1].0.clone();
+    // Away, the last middle stage dials the coordinator (at the address it knows it by).
+    let tail_host = if away.is_none() {
+        a_host.clone()
+    } else if last_mid == coordinator {
+        "127.0.0.1".to_string()
+    } else {
+        sw.nodes.get(&last_mid).and_then(|e| e.coord_ip).ok_or_else(|| anyhow!("{last_mid} has no address for the coordinator"))?.to_string()
+    };
     let host_of = |i: u32| -> String {
-        if i == 0 || i == stage_count - 1 {
+        if i == 0 {
             return a_host.clone();
+        }
+        if i == stage_count - 1 {
+            return tail_host.clone();
         }
         let (n, _, h) = &parts[i as usize - 1];
         // The coordinator's own stage: reached at the address the asker uses for it.
@@ -1395,8 +1460,8 @@ pub fn open_private(shared: &Shared, engine: &crate::stage::EngineConfig, asker:
             members.push(n.clone());
         }
     }
-    let last_mid = &parts[parts.len() - 1].0;
-    let _ = a_tx.send(Message::PrivateAssign {
+    let last_mid = &last_mid;
+    let assign = Message::PrivateAssign {
         ring,
         model,
         model_id,
@@ -1414,10 +1479,35 @@ pub fn open_private(shared: &Shared, engine: &crate::stage::EngineConfig, asker:
         head_downstream: addr_of(1),
         head_downstream_tls: fp_of(&parts[0].0)?,
         tail_upstream_tls: fp_of(last_mid)?,
-    });
+    };
+    if let Some(tx) = &a_tx {
+        let _ = tx.send(assign.clone());
+    }
+    // Away: listen where the last middle stage dials the asker's tail, and pass each connection on.
+    let relay = match &away {
+        None => None,
+        Some(w) => {
+            let l = std::net::TcpListener::bind(("0.0.0.0", ring_port(data_port, ring, stage_count - 1))).map_err(|e| anyhow!("cannot listen for the private ring: {e}"))?;
+            l.set_nonblocking(true)?;
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let listener = tokio::spawn(async move {
+                let Ok(l) = tokio::net::TcpListener::from_std(l) else { return };
+                while let Ok((s, _)) = l.accept().await {
+                    let _ = s.set_nodelay(true);
+                    if tx.send(s).await.is_err() {
+                        return;
+                    }
+                }
+            })
+            .abort_handle();
+            Some(RingRelay { key: w.key, head_to: addr_of(1), tails: Arc::new(tokio::sync::Mutex::new(rx)), listener })
+        }
+    };
     println!("private ring {ring} for {asker}: its device runs layers 0..{k} and {tail_start}..{n_layer}; {} device(s) run the middle", parts.len());
     if let Some(p) = sw.pipeline_mut() {
-        p.rings.push(PrivateRing { ring, asker: asker.clone(), members, local: local_part });
+        p.rings.push(PrivateRing { ring, asker: asker.clone(), members, local: local_part, away: relay });
+    } else if let Some(r) = relay {
+        r.listener.abort();
     }
-    Ok(())
+    Ok(assign)
 }

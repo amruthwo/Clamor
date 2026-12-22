@@ -1919,8 +1919,9 @@ function privatePanel(st) {
   if (st.state === 'ready') return '';
   const why = `<p class="body-l" style="margin:0">Your device runs the first and last part of the model itself, so your words never leave it; the swarm's other devices, the coordinator included, only see numbers in between.</p>
     <div class="list"><div class="item">${ic('check_circle', 'lead-icon')}<div class="text"><span class="h">Protected</span><span class="s">What you write and what the model answers</span></div></div><div class="item">${ic('visibility', 'lead-icon')}<div class="text"><span class="h">Not hidden</span><span class="s">That you chatted, when, and roughly how long the messages were. <a href="https://github.com/amruthwo/Clamor/blob/main/docs/private-chats.md" target="_blank" rel="noopener">More</a></span></div></div></div>`;
-  const tail = st.state === 'starting' ? '<div class="row muted">' + ic('hourglass_top') + 'Starting: this device is loading its part of the model…</div>'
-    : (st.state === 'failed' ? `<div class="err">${esc(st.message || 'could not start')}</div>` : '') + '<div><button type="button" class="btn filled st" onclick="privateOn()">Turn on private chats</button></div>';
+  const awayNote = whereAmI?.where === 'away' ? `<div class="banner">${ic('public')}<div class="text">Away from home, private chats go through home over Buoy, still encrypted so the coordinator can't read them, but each word takes longer.</div></div>` : '';
+  const tail = awayNote + (st.state === 'starting' ? '<div class="row muted">' + ic('hourglass_top') + 'Starting: this device is loading its part of the model…</div>'
+    : (st.state === 'failed' ? `<div class="err">${esc(st.message || 'could not start')}</div>` : '') + '<div><button type="button" class="btn filled st" onclick="privateOn()">Turn on private chats</button></div>');
   return `<div class="card" style="display:grid;gap:12px;margin-top:auto">${why}${tail}</div>`;
 }
 window.privateOn = async () => { try { await api('/api/private/open', 'POST'); } catch (e) { snack(String(e.message || e)); } loadThread(true); };
@@ -2124,7 +2125,7 @@ function renderBanners() {
   const put = (el, h) => { if (el && el.dataset.h !== h) { el.innerHTML = h; el.dataset.h = h; } };
   // On every tab: the QR code to sign in another device is on Settings and Coord. too.
   // Away from home (Buoy): a quiet note, not a warning.
-  const away = whereAmI?.where === 'away' ? `<div class="banner" style="margin:8px 0">${ic('public')}<div class="text"><b>Away from home</b> · Buoy connected ${whereAmI.path === 'relayed' ? 'through the relay' : whereAmI.path === 'direct' ? 'directly' : 'when needed'}. Private chats work again once you're home.</div></div>` : '';
+  const away = whereAmI?.where === 'away' ? `<div class="banner" style="margin:8px 0">${ic('public')}<div class="text"><b>Away from home</b> · Buoy connected ${whereAmI.path === 'relayed' ? 'through the relay' : whereAmI.path === 'direct' ? 'directly' : 'when needed'}. Private chats are slower away from home.</div></div>` : '';
   put($('banners-chat'), away + html); put($('banners-swarm'), away + html + handoverBanners());
   put($('banners-coord'), html + handoverBanners()); put($('banners-models'), html); put($('banners-settings'), html);
   $('coord-dot').hidden = !joins.length;

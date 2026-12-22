@@ -2633,3 +2633,74 @@ fn the_dashboard_works_away_from_home_over_buoy() {
     drop(coord);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Private chats away from home (Buoy): the asker can't reach the middle's devices, so its two
+/// ring links go through the coordinator, still TLS between the asker and those stages. Here the
+/// middle runs on the coordinator (1..2, dialled by the asker's head through it) and on member b
+/// (2..3, which dials the coordinator to reach the asker's tail). The text stays on the asker.
+#[test]
+fn private_chats_work_away_from_home_over_buoy() {
+    let dir = std::env::temp_dir().join(format!("clamor-node-private-away-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    if python_fixture(&dir).is_none() {
+        return;
+    }
+    let models = dir.display().to_string();
+    let empty = dir.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let (ctrl, portal, tls, buoy, data, dash, dead) = (free_port(), free_port(), free_port(), free_port(), free_port_run(64), free_port(), free_port());
+    let (ctrl_s, portal_s, tls_s, buoy_s, data_s, dash_s) = (format!("127.0.0.1:{ctrl}"), format!("127.0.0.1:{portal}"), format!("127.0.0.1:{tls}"), buoy.to_string(), data.to_string(), format!("127.0.0.1:{dash}"));
+    let coord_cfg = cfg_dir(&dir, "coordinator");
+    let coord = spawn(&dir, "coordinator", &["coordinator", "--swarm", "home", "--passphrase", "private-test", "--id", "coord", "--bind", &ctrl_s, "--portal", &portal_s, "--portal-tls", &tls_s, "--buoy-port", &buoy_s, "--models", &models, "--data-port", &data_s, "--quick-bench", "--no-update-check", "--config-dir", &coord_cfg, "--participation", "full", "--allow-battery"]);
+    wait_for("the portal", Duration::from_secs(120), &[&coord], || TcpStream::connect(("127.0.0.1", portal)).is_ok());
+    let b = spawn(&dir, "b", &["join", &ctrl_s, "--passphrase", "private-test", "--name", "Bo", "--dashboard", "off", "--id", "b", "--models", &empty.display().to_string(), "--cache-dir", &dir.join("cache-b").display().to_string(), "--no-update-check", "--no-mdns", "--config-dir", &cfg_dir(&dir, "b"), "--participation", "full", "--allow-battery"]);
+    let asker = |addr: &str| spawn(&dir, "a", &["join", addr, "--passphrase", "private-test", "--name", "Ada", "--dashboard", &dash_s, "--id", "a", "--models", &empty.display().to_string(), "--cache-dir", &dir.join("cache-a").display().to_string(), "--no-update-check", "--no-mdns", "--config-dir", &cfg_dir(&dir, "a"), "--participation", "full", "--allow-battery"]);
+    let a = asker(&ctrl_s);
+    wait_for("the members", Duration::from_secs(60), &[&coord, &a, &b], || {
+        let (_, r) = http(portal, "GET", "/api/roster", None);
+        ["a", "b"].iter().all(|id| r["nodes"].as_array().is_some_and(|ns| ns.iter().any(|n| n["id"] == *id && n["state"] == "ready")))
+    });
+    let (st, r) = http(portal, "POST", "/api/pipeline", Some(json!({ "model": "tiny.gguf", "ctx": 64, "stages": [{ "node": "coord", "layers": [0, 2] }, { "node": "b", "layers": [2, 4] }] })));
+    assert_eq!(st, 200, "{r}");
+    wait_for("the pipeline", Duration::from_secs(180), &[&coord, &a, &b], || http(portal, "GET", "/api/pipeline", None).1["ready"] == true);
+    assert_eq!(http(portal, "POST", "/api/buoy", Some(json!({ "on": true, "relay": { "kind": "none" } }))).0, 200);
+    wait_for("Buoy on", Duration::from_secs(30), &[&coord, &a], || http(dash, "GET", "/api/here", None).1["buoy"] == true);
+
+    // Once at home: the device fetches its two ends (kept for next time).
+    let ready = |a: &Proc| {
+        assert_eq!(http(dash, "POST", "/api/private/open", None).0, 200);
+        wait_for("private chats", Duration::from_secs(120), &[&coord, a, &b], || {
+            let (_, r) = http(dash, "GET", "/api/private/status", None);
+            assert_ne!(r["state"], "failed", "{r}");
+            r["state"] == "ready"
+        });
+    };
+    ready(&a);
+    assert_eq!(http(dash, "POST", "/api/private/close", None).0, 200);
+
+    // Away from home.
+    drop(a);
+    let a = asker(&format!("127.0.0.1:{dead}"));
+    wait_for("the dashboard over Buoy", Duration::from_secs(60), &[&coord, &a], || http(dash, "GET", "/api/me", None).0 == 200);
+    assert_eq!(http(dash, "GET", "/api/here", None).1["where"], "away");
+    ready(&a);
+    let (_, r) = http(dash, "GET", "/api/private/status", None);
+    assert_eq!(r["layers_here"], json!([1, 3, 4]), "{r}");
+    let (_, c) = http(dash, "POST", "/api/private/chats", None);
+    let id = c["id"].as_str().unwrap().to_string();
+    let secret = "walrus-lantern-pebble";
+    let (st, text) = http_raw(dash, "POST", &format!("/api/private/chats/{id}/messages"), Some(json!({ "content": secret })));
+    assert_eq!(st, 200, "{text}");
+    let done: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    assert!(done["done"]["error"].is_null() && done["done"]["tok_s"].as_f64().is_some_and(|t| t > 0.0), "{done}");
+    // The coordinator passed the links along but never had the text.
+    let leaked = walk(Path::new(&coord_cfg)).into_iter().filter(|p| std::fs::read(p).is_ok_and(|b| String::from_utf8_lossy(&b).contains(secret))).collect::<Vec<_>>();
+    assert!(leaked.is_empty(), "the coordinator stored the private text: {leaked:?}");
+    assert!(!coord.log().contains(secret) && !b.log().contains(secret));
+    assert_eq!(http(dash, "POST", "/api/private/close", None).0, 200);
+    drop(a);
+    drop(b);
+    drop(coord);
+    let _ = std::fs::remove_dir_all(&dir);
+}

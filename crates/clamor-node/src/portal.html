@@ -558,6 +558,7 @@ pre.log { margin:0; padding:12px 14px; border-radius:12px; background:var(--surf
         <div id="banners-settings"></div>
         <div class="card hero row" style="gap:16px;flex-wrap:nowrap" id="me-card"></div>
         <div id="this-device-wrap"><div class="section-title" id="this-device-title">This device</div><div class="list" id="this-device"></div></div>
+        <div id="away-wrap" hidden><div class="section-title">Buoy · away from home</div><div class="list" id="away-here"></div></div>
         <div><div class="section-title">Swarm</div><div class="list">
           <button class="item st" onclick="inviteSheet('device')"><svg class="i lead-icon"><use href="#i-mobile_arrow_down"/></svg><div class="text"><span class="h">Add one of my devices</span><span class="s">A one-time code, linked to you</span></div><svg class="i trail"><use href="#i-chevron_right"/></svg></button>
           <button class="item st" id="signout" hidden onclick="signOut()"><svg class="i lead-icon"><use href="#i-logout"/></svg><div class="text"><span class="h">Sign out</span><span class="s">Of this browser</span></div></button>
@@ -1282,18 +1283,26 @@ async function renderBuoy(force) {
   const box = $('coord-buoy'); if (!box) return;
   const owner = me.role === 'owner', st = buoy.status, set = buoy.settings;
   const state = !set.on ? 'Off. Devices can reach the swarm only at home.'
+    : st.state === 'on' && st.message ? 'On, but: ' + st.message
     : st.state === 'on' ? `On. Your devices can use the swarm from anywhere${set.relay.kind === 'none' ? ' they can connect to directly' : ''}.`
     : st.state === 'failed' ? 'Not working: ' + (st.message || 'unknown error') : 'Starting…';
   const away = buoy.devices.filter(d => d.away);
   box.innerHTML = `<label class="item ${owner ? 'st' : ''}">${ic('public', 'lead-icon')}<div class="text"><span class="h">Buoy: use the swarm away from home</span><span class="s">${esc(state)}</span></div><span class="switch"><input type="checkbox" ${set.on ? 'checked' : ''} ${owner ? '' : 'disabled title="Only the swarm\'s owner"'} onchange="setBuoy(this.checked)"></span></label>`
     + (set.on ? `<button class="item st" onclick="relaySheet()">${ic('swap_horiz', 'lead-icon')}<div class="text"><span class="h">${esc(relayName(set.relay))}</span><span class="s">${set.relay.kind === 'none' ? 'Works only where devices can reach home directly' : 'Used only when devices can\'t connect directly. It can\'t read anything'}</span></div>${ic('chevron_right', 'trail')}</button>`
-      + buoy.devices.map(d => `<label class="item ${me.role !== 'member' ? 'st' : ''}">${ic(nodes[d.name] ? devIcon(nodes[d.name]) : 'computer', 'lead-icon')}<div class="text"><span class="h">${esc(d.name)}${d.person ? ' <span class="muted">· ' + esc(d.person) + '</span>' : ''}</span><span class="s">${d.away ? `Away from home now · ${d.away.path === 'relayed' ? 'through the relay' : 'directly'}` : d.allowed ? 'Allowed away from home' : 'Only at home'}</span></div><span class="switch"><input type="checkbox" ${d.allowed ? 'checked' : ''} ${me.role !== 'member' ? '' : 'disabled'} onchange='setBuoyDevice(${js(d.key)}, this.checked)'></span></label>`).join('') : '')
+      + `<button class="item st" onclick="checkBuoy(this)">${ic('check_circle', 'lead-icon')}<div class="text"><span class="h">Check</span><span class="s" id="buoy-check">${esc(buoyCheck || 'Make sure devices can reach home from outside')}</span></div></button>`
+      + buoy.devices.map(d => `<label class="item ${me.role !== 'member' ? 'st' : ''}">${ic(nodes[d.name] ? devIcon(nodes[d.name]) : 'computer', 'lead-icon')}<div class="text"><span class="h">${esc(d.name)}${d.person ? ' <span class="muted">· ' + esc(d.person) + '</span>' : ''}</span><span class="s">${d.away ? `Away from home now · ${d.away.path === 'relayed' ? 'through the relay' : 'directly'}` : !d.allowed ? 'Only at home' : d.knows_way ? 'Allowed away from home · knows the way' : 'Allowed · needs to be home once to learn the way'}</span></div><span class="switch"><input type="checkbox" ${d.allowed ? 'checked' : ''} ${me.role !== 'member' ? '' : 'disabled'} onchange='setBuoyDevice(${js(d.key)}, this.checked)'></span></label>`).join('') : '')
     + `<div class="item"><div class="text"><span class="s">${away.length ? plural(away.length, 'device') + ' connected from away. ' : ''}Only devices that joined at home can connect, and everything they send is encrypted end to end. <a href="https://github.com/amruthwo/Clamor/blob/main/docs/away-from-home.md" target="_blank" rel="noopener">How it works</a></span></div></div>`;
 }
 window.setBuoy = async on => {
   try { await api('/api/buoy', 'POST', { on }); snack(on ? 'Switching Buoy on…' : 'Buoy is off'); } catch (e) { snack(String(e.message || e)); }
   await renderBuoy(true);
   if (on) setTimeout(() => renderBuoy(true), 4000);
+};
+let buoyCheck = '';
+window.checkBuoy = async el => {
+  buoyCheck = 'Checking…'; $('buoy-check').textContent = buoyCheck; el.disabled = true;
+  try { const r = await api('/api/buoy/check', 'POST'); buoyCheck = (r.ok ? '✓ ' : '✗ ') + r.message + (r.ms ? ` (${(r.ms / 1000).toFixed(1)} s)` : ''); } catch (e) { buoyCheck = '✗ ' + (e.message || e); }
+  el.disabled = false; renderBuoy();
 };
 window.setBuoyDevice = async (key, allowed) => {
   try { await api('/api/buoy/devices/' + encodeURIComponent(key), 'POST', { allowed }); } catch (e) { snack(String(e.message || e)); }
@@ -1443,6 +1452,7 @@ function renderSettings() {
     $('this-device').innerHTML = deviceSettingsHtml(here, 'td');
     bindDeviceSettings(here, 'td');
   }
+  renderAwayHere();
   const coord = roster.nodes.find(n => n.is_coordinator);
   // In the app: this device's Clamor (the app updates it); in a browser: the coordinator's.
   $('version').textContent = 'Clamor ' + ((inApp && appState.version) || coord?.build?.version || '');
@@ -2165,7 +2175,23 @@ $('si-pin').onsubmit = async e => {
   if (r.ok) { try { sessionStorage.removeItem('clamor-signin'); } catch {} location.reload(); } else $('si-err').textContent = await r.text();
 };
 let busy = false, lastPlan = 0, knownNodes = null;
-let whereAmI = null;
+let whereAmI = null, hereCheck = '';
+// Settings, on a device of the swarm: can it use the swarm away from home, and how is it connected.
+function renderAwayHere() {
+  const w = whereAmI, box = $('away-here');
+  $('away-wrap').hidden = !w;
+  if (!w || !box) return;
+  const state = !w.buoy ? "Off: the swarm's owner can switch it on (Coordinator, Buoy)"
+    : w.where === 'away' ? `Away from home now · ${w.path === 'relayed' ? 'through the relay' : w.path === 'direct' ? 'connected directly' : 'connects when needed'}`
+    : 'On: this device can use the swarm when it is out of the house';
+  box.innerHTML = `<div class="item">${ic('public', 'lead-icon')}<div class="text"><span class="h">${w.where === 'away' ? 'Away from home' : 'At home'}</span><span class="s">${esc(state)}</span></div></div>`
+    + (w.buoy ? `<button class="item st" onclick="checkHere(this)">${ic('check_circle', 'lead-icon')}<div class="text"><span class="h">Check</span><span class="s" id="here-check">${esc(hereCheck || 'Try the way home through the relay, as from outside')}</span></div></button>` : '');
+}
+window.checkHere = async el => {
+  hereCheck = 'Checking…'; $('here-check').textContent = hereCheck; el.disabled = true;
+  try { const r = await fetch('/api/here/check', { method: 'POST' }).then(r => r.json()); hereCheck = (r.ok ? '✓ ' : '✗ ') + r.message + (r.ms ? ` (${(r.ms / 1000).toFixed(1)} s)` : ''); } catch (e) { hereCheck = '✗ ' + (e.message || e); }
+  el.disabled = false; renderAwayHere();
+};
 async function refresh() {
   if (busy) return; busy = true;
   try {

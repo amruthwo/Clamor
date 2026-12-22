@@ -102,6 +102,7 @@ pub async fn serve(bind: String, tls_bind: String, shared: Shared) -> anyhow::Re
         .route("/api/joins/{id}/{decision}", post(decide_join))
         .route("/api/buoy", get(crate::buoy::api_status).post(crate::buoy::api_set))
         .route("/api/buoy/devices/{key}", post(crate::buoy::api_device))
+        .route("/api/buoy/check", post(crate::buoy::api_check))
         .route("/api/buoy/private", post(crate::buoy::api_private_open))
         .route("/api/buoy/private/close", post(crate::buoy::api_private_close))
         .route("/api/buoy/ring/{ring}/{end}", post(crate::buoy::api_ring_link))

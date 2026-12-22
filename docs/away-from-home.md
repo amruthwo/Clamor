@@ -19,6 +19,14 @@ Clamor calls this **Buoy**. It is **off until the swarm's owner switches it on**
   Removing a device from the swarm does too.
 - The card shows which devices are connected from away right now, and whether directly or through
   the relay.
+- Each device says whether it **knows the way home** (it has been told the current relay) or
+  **needs to be home once** to learn it.
+- **Check** dials home the way a device away from home would (through the relay only) and says
+  whether it got through. On a device, the same check is in **Settings → Buoy · away from home**:
+  try it at home before you leave. It can't prove that a direct connection will work from
+  outside (that depends on the network you're on), but the relay is what devices fall back on.
+- If the coordinator can't reach the relay, the card says so (devices away from home can then
+  only connect directly) and Clamor keeps trying.
 
 ## What works away from home
 

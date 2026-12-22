@@ -128,11 +128,18 @@ pub async fn bind_home(key: &ed25519_dalek::SigningKey, port: u16, relay: RelayM
 }
 
 /// How devices reach this endpoint: its relay and direct addresses.
-pub fn hint_of(ep: &Endpoint) -> BuoyHint {
-    let a = ep.addr();
-    let mut addrs: Vec<String> = a.ip_addrs().map(|s| s.to_string()).collect();
+/// What devices are told: the chosen relay (where they look for home, also while the coordinator
+/// can't reach it: once it can, they meet there), and this endpoint's direct addresses.
+pub fn hint_of(ep: &Endpoint, relay: Option<&str>) -> BuoyHint {
+    let mut addrs: Vec<String> = ep.addr().ip_addrs().map(|s| s.to_string()).collect();
     addrs.sort();
-    BuoyHint { relay: a.relay_urls().next().map(|u| u.to_string()), addrs }
+    BuoyHint { relay: relay.and_then(|u| parse_relay(u).ok()).map(|u| u.to_string()), addrs }
+}
+
+/// A warning for the dashboard when the coordinator isn't connected to its relay.
+fn relay_warning(ep: &Endpoint, relay: Option<&str>) -> Option<String> {
+    let url = relay?;
+    ep.addr().relay_urls().next().is_none().then(|| format!("Can't reach the relay ({url}) right now, so devices away from home can only connect directly. Clamor keeps trying."))
 }
 
 /// The closest of iroh's public relays: bind once with all of them and see which one the
@@ -301,6 +308,21 @@ impl Away {
         Ok((raw[split + 4..].to_vec(), s))
     }
 
+    /// The same way home, through the relay only (as from a network that allows no direct
+    /// connection): for checking, at home, that the relay path works. Direct addresses only when
+    /// there is no relay.
+    pub fn relay_only(&self) -> Away {
+        let hint = BuoyHint { relay: self.hint.relay.clone(), addrs: if self.hint.relay.is_some() { Vec::new() } else { self.hint.addrs.clone() } };
+        Away { key: self.key.clone(), coordinator: self.coordinator, hint, conn: Default::default() }
+    }
+
+    /// Close the connection (a checking `Away` when done).
+    pub async fn close(&self) {
+        if let Some((ep, _)) = self.conn.lock().await.take() {
+            ep.close().await;
+        }
+    }
+
     /// "direct", "relayed", or None when not connected.
     pub async fn path(&self) -> Option<&'static str> {
         let c = self.conn.lock().await;
@@ -415,8 +437,10 @@ pub async fn run_home(shared: crate::coordinator::Shared, app: axum::Router, por
             // Wait (briefly) to be connected to the relay, so the hint carries it.
             let _ = tokio::time::timeout(Duration::from_secs(10), ep.online()).await;
         }
-        let mut hint = hint_of(&ep);
-        set_state(&shared, "on", None, Some(hint.clone()), port);
+        let relay = settings.relay.url().map(str::to_string);
+        let mut hint = hint_of(&ep, relay.as_deref());
+        let mut warning = relay_warning(&ep, relay.as_deref());
+        set_state(&shared, "on", warning.clone(), Some(hint.clone()), port);
         tell_devices(&shared, Some(hint.clone()));
         let mut tick = tokio::time::interval(Duration::from_secs(30));
         loop {
@@ -430,11 +454,14 @@ pub async fn run_home(shared: crate::coordinator::Shared, app: axum::Router, por
                     close_disallowed(&shared);
                 }
                 _ = tick.tick() => {
-                    let now = hint_of(&ep);
-                    if now != hint {
-                        hint = now;
-                        set_state(&shared, "on", None, Some(hint.clone()), port);
-                        tell_devices(&shared, Some(hint.clone()));
+                    let (now, warn) = (hint_of(&ep, relay.as_deref()), relay_warning(&ep, relay.as_deref()));
+                    if now != hint || warn != warning {
+                        let tell = now != hint;
+                        (hint, warning) = (now, warn);
+                        set_state(&shared, "on", warning.clone(), Some(hint.clone()), port);
+                        if tell {
+                            tell_devices(&shared, Some(hint.clone()));
+                        }
                     }
                     refresh_visitors(&shared);
                 }
@@ -486,12 +513,36 @@ fn close_disallowed(shared: &crate::coordinator::Shared) {
 
 /// Tell connected devices (those that understand it) how to reach home now.
 pub fn tell_devices(shared: &crate::coordinator::Shared, hint: Option<BuoyHint>) {
-    let sw = shared.lock().unwrap();
+    let mut sw = shared.lock().unwrap();
+    let mut told_keys = Vec::new();
     for e in sw.nodes.values() {
         if e.build.as_ref().is_some_and(|b| b.features.iter().any(|f| f == "buoy")) {
             if let Some(tx) = &e.tx {
-                let _ = tx.send(clamor_proto::Message::Buoy { hint: hint.clone() });
+                if tx.send(clamor_proto::Message::Buoy { hint: hint.clone() }).is_ok() {
+                    told_keys.extend(e.key.clone());
+                }
             }
+        }
+    }
+    if let Some(h) = &hint {
+        for k in told_keys {
+            told(&mut sw.auth, &k, h);
+        }
+    }
+}
+
+/// How a hint's relay is remembered per device: its address, or "none" (direct only).
+pub fn relay_label(hint: &BuoyHint) -> String {
+    hint.relay.clone().unwrap_or_else(|| "none".into())
+}
+
+/// Device `key` was told `hint`: it knows the way home (until the relay changes).
+pub fn told(auth: &mut crate::coordinator::SwarmAuth, key: &str, hint: &BuoyHint) {
+    let label = relay_label(hint);
+    if let Some(d) = auth.profile.approved.iter_mut().find(|d| d.key == key) {
+        if d.buoy_relay.as_deref() != Some(label.as_str()) {
+            d.buoy_relay = Some(label);
+            auth.save();
         }
     }
 }
@@ -537,7 +588,7 @@ mod tests {
         let (a, b) = (ed25519_dalek::SigningKey::from_bytes(&[7; 32]), ed25519_dalek::SigningKey::from_bytes(&[8; 32]));
         for (k, who) in [(&a, "pa"), (&b, "pb")] {
             profile.people.push(Person { id: who.into(), name: who.into(), role: Role::Member, pin: None, created_unix: 0, reply_style: None, answer_style: None, thinking: None, effort: None, last_model: None, mcp: Vec::new(), online: false, api_keys: Vec::new() });
-            profile.approved.push(crate::auth::ApprovedDevice { key: crate::auth::key_hex(&k.verifying_key()), name: who.into(), approved_unix: 0, person: who.into(), stay_home: false });
+            profile.approved.push(crate::auth::ApprovedDevice { key: crate::auth::key_hex(&k.verifying_key()), name: who.into(), approved_unix: 0, person: who.into(), stay_home: false, buoy_relay: None });
         }
         profile.buoy = Settings { on: true, relay: Relay::None };
         let engine = crate::stage::EngineConfig { models_dir: dir.join("models"), device: "cpu".into(), threads: 1, cache_dir: dir.join("cache"), share_key: None, swarm_id: None, cache_max: 0, tls: None };
@@ -675,7 +726,8 @@ pub async fn api_status(axum::extract::State(shared): axum::extract::State<crate
         .map(|d| {
             let away = sw.buoy.status.visitors.iter().find(|v| v.key == d.key);
             let person = p.person(&d.person).map(|x| x.name.clone());
-            serde_json::json!({ "key": d.key, "name": p.device_names.get(&d.name).cloned().unwrap_or_else(|| d.name.clone()), "person": person, "allowed": !d.stay_home, "away": away.map(|v| serde_json::json!({ "since": v.since, "path": v.path })) })
+            let knows = sw.buoy.status.hint.as_ref().is_some_and(|h| d.buoy_relay.as_deref() == Some(relay_label(h).as_str()));
+            serde_json::json!({ "key": d.key, "name": p.device_names.get(&d.name).cloned().unwrap_or_else(|| d.name.clone()), "person": person, "allowed": !d.stay_home, "knows_way": knows, "away": away.map(|v| serde_json::json!({ "since": v.since, "path": v.path })) })
         })
         .collect();
     serde_json::json!({ "settings": p.buoy, "status": sw.buoy.status, "devices": devices }).into()
@@ -816,4 +868,49 @@ pub async fn api_ring_link(axum::extract::State(shared): axum::extract::State<cr
         .header(axum::http::header::UPGRADE, "clamor-link")
         .body(axum::body::Body::empty())
         .unwrap()
+}
+
+// ------------------------------------------------------------------------------- checking
+
+/// POST /api/buoy/check (admins): can a device away from home reach the coordinator? Dials it
+/// the way such a device would: through the relay only (or directly to its addresses when there
+/// is no relay), with a throwaway key, so being turned away proves the way works. It can't prove
+/// a direct path from outside the house: that depends on the network a device is on.
+pub async fn api_check(axum::extract::State(shared): axum::extract::State<crate::coordinator::Shared>) -> axum::Json<serde_json::Value> {
+    let (hint, coordinator) = {
+        let sw = shared.lock().unwrap();
+        (sw.buoy.status.hint.clone().filter(|_| sw.auth.profile.buoy.on), sw.auth.key.verifying_key())
+    };
+    let Some(hint) = hint else {
+        return serde_json::json!({ "ok": false, "message": "Buoy is not on" }).into();
+    };
+    let t0 = std::time::Instant::now();
+    let r = check_reach(&hint, &coordinator).await;
+    let ms = t0.elapsed().as_millis() as u64;
+    match r {
+        Ok(()) => serde_json::json!({ "ok": true, "ms": ms, "message": if hint.relay.is_some() { "Devices away from home can reach home through the relay" } else { "Reached home directly (from this network)" } }),
+        Err(e) => serde_json::json!({ "ok": false, "ms": ms, "message": match &hint.relay { Some(u) => format!("Not through the relay ({u}): {e:#}"), None => format!("{e:#}") } }),
+    }
+    .into()
+}
+
+async fn check_reach(hint: &BuoyHint, coordinator: &ed25519_dalek::VerifyingKey) -> Result<()> {
+    let stranger = ed25519_dalek::SigningKey::from_bytes(&crate::auth::random_bytes::<32>());
+    let away = Away::new(stranger, &crate::auth::key_hex(coordinator), hint.clone())?.relay_only();
+    let r = async {
+        let conn = away.connection().await?;
+        // The coordinator turns a stranger away right after the handshake: that answer is the proof.
+        let _ = tokio::time::timeout(Duration::from_secs(10), conn.closed()).await;
+        match turned_away(&conn) {
+            Some(_) => Ok(()),
+            None if conn.close_reason().is_none() => Ok(()),
+            None => Err(anyhow!("the connection closed without an answer")),
+        }
+    }
+    .await;
+    away.close().await;
+    match r {
+        Err(e) if e.to_string().contains("does not let this device in") => Ok(()),
+        r => r,
+    }
 }

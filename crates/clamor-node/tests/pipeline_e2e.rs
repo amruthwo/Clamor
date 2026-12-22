@@ -2612,6 +2612,14 @@ fn the_dashboard_works_away_from_home_over_buoy() {
     let (st, r) = http(portal, "POST", "/api/buoy", Some(json!({ "on": true, "relay": { "kind": "none" } })));
     assert_eq!(st, 200, "{r}");
     wait_for("the member hears Buoy is on", Duration::from_secs(30), &[&coord, &m], || http(dash, "GET", "/api/here", None).1["buoy"] == true);
+    // It knows the way home now, and both checks (the coordinator's, and the device's own, through
+    // the way it would use from outside) reach home.
+    let (_, b) = http(portal, "GET", "/api/buoy", None);
+    assert_eq!(b["devices"][0]["knows_way"], true, "{b}");
+    let (_, c) = http(portal, "POST", "/api/buoy/check", None);
+    assert_eq!(c["ok"], true, "{c}");
+    let (_, c) = http(dash, "POST", "/api/here/check", None);
+    assert_eq!(c["ok"], true, "{c}");
 
     // Away from home: the coordinator's address no longer answers.
     drop(m);
@@ -2629,6 +2637,9 @@ fn the_dashboard_works_away_from_home_over_buoy() {
     let (st, r) = http(portal, "POST", &format!("/api/buoy/devices/{key}"), Some(json!({ "allowed": false })));
     assert_eq!(st, 200, "{r}");
     wait_for("m is turned away", Duration::from_secs(30), &[&coord, &m], || http_raw(dash, "GET", "/api/me", None).1.contains("does not let this device in"));
+    let (_, c) = http(dash, "POST", "/api/here/check", None);
+    assert_eq!(c["ok"], false, "kept at home: {c}");
+    assert!(c["message"].as_str().unwrap_or_default().contains("does not let this device in"), "{c}");
     drop(m);
     drop(coord);
     let _ = std::fs::remove_dir_all(&dir);

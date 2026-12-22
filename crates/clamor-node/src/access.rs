@@ -126,6 +126,7 @@ pub fn required(method: &Method, path: &str) -> Option<Role> {
         | ("DELETE", ["api", "mcp", _])
         | ("POST", ["api", "mcp", _, "refresh"])
         | ("POST", ["api", "buoy", "devices", _])
+        | ("POST", ["api", "buoy", "check"])
         | ("DELETE", ["api", "pipeline"]) => Some(Role::Admin),
         _ => Some(Role::Member),
     }

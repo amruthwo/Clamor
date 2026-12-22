@@ -35,6 +35,8 @@ pub struct Caller {
     /// The device asking, when known: the coordinator itself, or a device that signed the request
     /// (its app). A browser session does not say.
     pub device: Option<String>,
+    /// The signing device's key (hex), when a device signed the request.
+    pub key: Option<String>,
 }
 
 pub const SESSION_COOKIE: &str = "clamor_session";
@@ -51,7 +53,7 @@ fn loopback_is_owner() -> bool {
 
 pub fn identify(sw: &Swarm, peer: SocketAddr, via: Via, method: &Method, path_q: &str, headers: &HeaderMap) -> Option<Caller> {
     let profile = &sw.auth.profile;
-    let as_caller = |id: &str, how, device: Option<String>| profile.person(id).map(|p| Caller { person: p.id.clone(), name: p.name.clone(), role: p.role, how, device });
+    let as_caller = |id: &str, how, device: Option<String>| profile.person(id).map(|p| Caller { person: p.id.clone(), name: p.name.clone(), role: p.role, how, device, key: None });
     // A device's signature: the device in the roster with this key (connected first) gives its
     // current id, which can differ from the name it was first approved under.
     let by_signature = |h: &str, allowed: &dyn Fn(&str) -> bool| {
@@ -61,9 +63,9 @@ pub fn identify(sw: &Swarm, peer: SocketAddr, via: Via, method: &Method, path_q:
             .and_then(|key| {
                 let in_roster = sw.nodes.iter().filter(|(_, e)| e.key.as_deref() == Some(key.as_str())).max_by_key(|(_, e)| e.tx.is_some()).map(|(id, _)| id.0.clone());
                 let device = in_roster.or_else(|| profile.approved.iter().find(|d| d.key == key).map(|d| d.name.clone()));
-                profile.person_of_key(&key).map(|p| (p.id.clone(), device))
+                profile.person_of_key(&key).map(|p| (p.id.clone(), device, key))
             })
-            .and_then(|(id, device)| as_caller(&id, "device", device))
+            .and_then(|(id, device, key)| as_caller(&id, "device", device).map(|c| Caller { key: Some(key), ..c }))
     };
     // Away from home: only the connection's own device, by its signature. Nothing else counts
     // (no API keys, sessions, or "the coordinator machine itself").

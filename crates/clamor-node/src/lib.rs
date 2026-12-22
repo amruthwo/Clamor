@@ -20,6 +20,7 @@ pub mod rates;
 pub mod router;
 mod gpu;
 mod member;
+mod sync;
 mod neighbour;
 mod people;
 mod pipeline;

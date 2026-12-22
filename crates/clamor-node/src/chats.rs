@@ -17,6 +17,9 @@ pub const GROUP: &str = "group";
 pub struct ChatMsg {
     /// "user" or "assistant".
     pub role: String,
+    /// Private chats synced across a person's devices (sync.rs): the message's id there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
     pub content: String,
     /// Who wrote it (user messages).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -166,6 +169,51 @@ impl Chats {
         if id != GROUP && self.convs.remove(id).is_some() {
             let _ = std::fs::remove_file(self.dir.join(format!("{id}.json")));
         }
+    }
+
+    /// A person's own conversations, whole (private chats on a device: what sync.rs sends).
+    pub fn owned(&self, person: &str) -> Vec<Conversation> {
+        self.convs.values().filter(|c| c.owner.as_deref() == Some(person)).cloned().collect()
+    }
+
+    /// Gives the person's messages their sync ids (once, kept).
+    pub fn ensure_sids(&mut self, person: &str) {
+        let ids: Vec<String> = self.convs.values().filter(|c| c.owner.as_deref() == Some(person) && c.messages.iter().any(|m| m.sid.is_none())).map(|c| c.id.clone()).collect();
+        for id in ids {
+            if let Some(c) = self.convs.get_mut(&id) {
+                for m in c.messages.iter_mut().filter(|m| m.sid.is_none()) {
+                    m.sid = Some(hex::encode(crate::auth::random_bytes::<8>()));
+                }
+            }
+            self.save(&id);
+        }
+    }
+
+    /// A conversation from another device (sync.rs): made here, or its title and model updated.
+    pub fn put_conv(&mut self, id: &str, person: &str, title: &str, updated: u64, model: Option<String>) {
+        let c = self.convs.entry(id.to_string()).or_insert_with(|| Conversation { id: id.into(), title: title.into(), owner: Some(person.into()), messages: Vec::new(), updated, model: None });
+        c.title = title.into();
+        c.model = model;
+        c.updated = c.updated.max(updated);
+        self.save(id);
+    }
+
+    /// A message from another device (sync.rs), in time order; once (by its sync id). Returns
+    /// whether it was new here.
+    pub fn insert_msg(&mut self, id: &str, person: &str, msg: ChatMsg) -> bool {
+        let c = self.convs.entry(id.to_string()).or_insert_with(|| Conversation { id: id.into(), title: "Private chat".into(), owner: Some(person.into()), messages: Vec::new(), updated: msg.at, model: None });
+        if msg.sid.is_some() && c.messages.iter().any(|m| m.sid == msg.sid) {
+            return false;
+        }
+        let at = c.messages.iter().rposition(|m| m.at <= msg.at).map(|i| i + 1).unwrap_or(0);
+        c.updated = c.updated.max(msg.at);
+        c.messages.insert(at, msg);
+        if c.messages.len() > KEEP {
+            let drop = c.messages.len() - KEEP;
+            c.messages.drain(..drop);
+        }
+        self.save(id);
+        true
     }
 
     /// Pictures (their ids) that conversation `id` refers to.

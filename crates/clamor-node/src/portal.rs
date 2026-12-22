@@ -103,6 +103,10 @@ pub async fn serve(bind: String, tls_bind: String, shared: Shared) -> anyhow::Re
         .route("/api/buoy", get(crate::buoy::api_status).post(crate::buoy::api_set))
         .route("/api/buoy/devices/{key}", post(crate::buoy::api_device))
         .route("/api/buoy/check", post(crate::buoy::api_check))
+        .route("/api/sync/hello", post(sync_hello))
+        .route("/api/sync/box", post(sync_box))
+        .route("/api/sync/log", get(sync_log).post(sync_push).layer(axum::extract::DefaultBodyLimit::max(crate::sync::MAX_REQUEST)))
+        .route("/api/sync/compact", post(sync_compact).layer(axum::extract::DefaultBodyLimit::max(crate::sync::MAX_REQUEST)))
         .route("/api/buoy/private", post(crate::buoy::api_private_open))
         .route("/api/buoy/private/close", post(crate::buoy::api_private_close))
         .route("/api/buoy/ring/{ring}/{end}", post(crate::buoy::api_ring_link))
@@ -1433,6 +1437,7 @@ async fn person_remove(State(shared): State<Shared>, Extension(caller): Extensio
     let keys = sw.auth.remove_person(&id);
     let gone = sw.chats.pictures_of_person(&id);
     sw.chats.remove_person(&id);
+    crate::sync::forget_person(&sw.auth.config_dir, &sw.auth.profile.swarm_id, &id);
     tidy_pictures(&sw, gone);
     let gone: Vec<NodeId> = sw.nodes.iter().filter(|(_, e)| e.key.as_ref().is_some_and(|k| keys.contains(k))).map(|(n, _)| n.clone()).collect();
     for n in &gone {
@@ -2273,4 +2278,59 @@ mod tests {
         assert!(!page.contains("<!--ICONS-->"));
         assert!(page.contains("<symbol id=\"i-crab-fill\""));
     }
+}
+
+// ---------------------------------------------------------------- private chats on a person's devices
+
+/// Only a device's own app syncs (it signs with its key); the pieces are sealed, the coordinator
+/// only keeps them (sync.rs).
+fn sync_asker(caller: &Caller) -> Result<crate::sync::Asker, (StatusCode, String)> {
+    match &caller.key {
+        Some(key) => Ok(crate::sync::Asker { person: caller.person.clone(), key: key.clone() }),
+        None => Err((StatusCode::FORBIDDEN, "private chats sync between a person's own devices (their apps), not browsers".into())),
+    }
+}
+
+fn sync_place(shared: &Shared) -> (std::path::PathBuf, String) {
+    let sw = shared.lock().unwrap();
+    (sw.auth.config_dir.clone(), sw.auth.profile.swarm_id.clone())
+}
+
+async fn sync_hello(State(shared): State<Shared>, Extension(caller): Extension<Caller>, Json(req): Json<crate::sync::HelloReq>) -> ApiResult {
+    let who = sync_asker(&caller)?;
+    let (dir, id, approved, names) = {
+        let sw = shared.lock().unwrap();
+        (sw.auth.config_dir.clone(), sw.auth.profile.swarm_id.clone(), sw.auth.profile.approved.clone(), sw.auth.profile.device_names.clone())
+    };
+    tokio::task::spawn_blocking(move || crate::sync::hello(&dir, &id, &approved, &names, &who, req)).await.unwrap().map(Json).map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))
+}
+
+async fn sync_box(State(shared): State<Shared>, Extension(caller): Extension<Caller>, Json(req): Json<crate::sync::BoxReq>) -> ApiResult {
+    let who = sync_asker(&caller)?;
+    let (dir, id) = sync_place(&shared);
+    tokio::task::spawn_blocking(move || crate::sync::put_box(&dir, &id, &who, req)).await.unwrap().map(|_| Json(json!({ "ok": true }))).map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))
+}
+
+#[derive(Deserialize)]
+struct AfterQ {
+    #[serde(default)]
+    after: u64,
+}
+
+async fn sync_log(State(shared): State<Shared>, Extension(caller): Extension<Caller>, Query(q): Query<AfterQ>) -> ApiResult {
+    let who = sync_asker(&caller)?;
+    let (dir, id) = sync_place(&shared);
+    Ok(Json(tokio::task::spawn_blocking(move || crate::sync::log_after(&dir, &id, &who, q.after)).await.unwrap()))
+}
+
+async fn sync_push(State(shared): State<Shared>, Extension(caller): Extension<Caller>, Json(req): Json<crate::sync::PushReq>) -> ApiResult {
+    let who = sync_asker(&caller)?;
+    let (dir, id) = sync_place(&shared);
+    tokio::task::spawn_blocking(move || crate::sync::push(&dir, &id, &who, req)).await.unwrap().map(|head| Json(json!({ "head": head }))).map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))
+}
+
+async fn sync_compact(State(shared): State<Shared>, Extension(caller): Extension<Caller>, Json(req): Json<crate::sync::CompactReq>) -> ApiResult {
+    let who = sync_asker(&caller)?;
+    let (dir, id) = sync_place(&shared);
+    tokio::task::spawn_blocking(move || crate::sync::compact(&dir, &id, &who, req)).await.unwrap().map(|_| Json(json!({ "ok": true }))).map_err(|e| (StatusCode::CONFLICT, format!("{e:#}")))
 }

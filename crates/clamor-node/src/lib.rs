@@ -352,6 +352,12 @@ pub fn shutdown() {
     SHUTDOWN.notify_waiters();
 }
 
+/// The device's network changed (the Android app hears of it): a member that is away tries the
+/// home network at once, instead of at its next retry.
+pub fn network_changed() {
+    member::network_changed();
+}
+
 /// Resolves when the node should stop: Ctrl-C, or `shutdown()`.
 pub(crate) async fn stop_requested() {
     let asked = async {

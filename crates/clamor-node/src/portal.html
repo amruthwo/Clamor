@@ -144,7 +144,7 @@ input[type=range] { width:100%; accent-color:var(--primary); margin:4px 0 0; }
 
 /* Shell */
 .app { height:100dvh; display:grid; grid-template-columns:1fr; grid-template-rows:1fr auto; grid-template-areas:"main" "nav"; }
-.nav { grid-area:nav; display:flex; justify-content:space-around; background:var(--surface-container); padding:12px 4px calc(16px + env(safe-area-inset-bottom)); }
+.nav { --nav-bg:var(--surface-container); grid-area:nav; display:flex; justify-content:space-around; background:var(--surface-container); padding:12px 4px calc(16px + env(safe-area-inset-bottom)); }
 .nav .fab-slot { display:none; }
 .nav a { flex:1; max-width:110px; display:flex; flex-direction:column; align-items:center; gap:4px; color:var(--on-surface-variant); text-decoration:none; font-size:12px; font-weight:500; letter-spacing:.5px; }
 .nav a .pill { width:56px; height:32px; border-radius:16px; display:grid; place-items:center; transition:background .2s; position:relative; }
@@ -152,6 +152,8 @@ input[type=range] { width:100%; accent-color:var(--primary); margin:4px 0 0; }
 .nav a[aria-current="page"] { color:var(--on-surface); }
 .nav a[aria-current="page"] .pill { background:var(--secondary-container); color:var(--on-secondary-container); }
 .nav a[aria-current="page"] .on { display:inline-block; } .nav a[aria-current="page"] .off { display:none; }
+.nav .buoybadge { position:absolute; right:2px; top:-6px; width:20px; height:20px; border-radius:50%; display:grid; place-items:center; background:var(--primary-container); color:var(--on-primary-container); --buoy-in:var(--primary-container); box-shadow:0 0 0 2px var(--nav-bg, var(--surface-container)); }
+.nav .buoybadge .i { width:14px; height:14px; }
 .nav .dotbadge { position:absolute; top:2px; right:12px; width:8px; height:8px; border-radius:50%; background:var(--error); }
 main { grid-area:main; min-height:0; position:relative; }
 .screen { position:absolute; inset:0; display:flex; flex-direction:column; min-height:0; }
@@ -170,7 +172,7 @@ main { grid-area:main; min-height:0; position:relative; }
 .avatar.sm { width:32px; height:32px; font-size:13px; }
 @media (min-width:600px) {
   .app { grid-template-columns:80px 1fr; grid-template-rows:1fr; grid-template-areas:"nav main"; }
-  .nav { flex-direction:column; justify-content:flex-start; gap:12px; padding:calc(12px + env(safe-area-inset-top)) 0 16px; background:var(--surface); }
+  .nav { --nav-bg:var(--surface); flex-direction:column; justify-content:flex-start; gap:12px; padding:calc(12px + env(safe-area-inset-top)) 0 16px; background:var(--surface); }
   .nav .fab-slot { display:grid; place-items:center; margin-bottom:28px; }
   .nav a { flex:none; max-width:none; }
   .scroll { padding:0 24px 24px; }
@@ -420,7 +422,7 @@ pre.log { margin:0; padding:12px 14px; border-radius:12px; background:var(--surf
   <nav class="nav" aria-label="Main">
     <div class="fab-slot"><button class="fab square st" title="New chat" onclick="go('chat');newChat()"><svg class="i"><use href="#i-edit_square"/></svg></button></div>
     <a href="#chat" data-nav="chat"><span class="pill st"><svg class="i off"><use href="#i-chat_bubble"/></svg><svg class="i on"><use href="#i-chat_bubble-fill"/></svg></span>Chat</a>
-    <a href="#swarm" data-nav="swarm"><span class="pill st"><svg class="i off"><use href="#i-hub"/></svg><svg class="i on"><use href="#i-hub-fill"/></svg></span>Swarm</a>
+    <a href="#swarm" data-nav="swarm"><span class="pill st"><svg class="i off"><use href="#i-hub"/></svg><svg class="i on"><use href="#i-hub-fill"/></svg><i class="buoybadge" id="buoy-badge" hidden title="Away from home: connected over Buoy"><svg class="i"><use href="#i-buoy"/></svg></i></span>Swarm</a>
     <a href="#models" data-nav="models"><span class="pill st"><svg class="i off"><use href="#i-neurology"/></svg><svg class="i on"><use href="#i-neurology-fill"/></svg></span>Models</a>
     <a href="#coord" data-nav="coord" id="nav-coord" hidden title="Coordinator: for the swarm's owner and admins"><span class="pill st"><svg class="i off"><use href="#i-crab"/></svg><svg class="i on"><use href="#i-crab-fill"/></svg><i class="dotbadge" id="coord-dot" hidden></i></span>Coord.</a>
     <a href="#settings" data-nav="settings"><span class="pill st"><svg class="i off"><use href="#i-settings"/></svg><svg class="i on"><use href="#i-settings-fill"/></svg><i class="dotbadge" id="settings-dot" hidden></i></span>Settings</a>
@@ -686,6 +688,7 @@ const isMine = n => !!(me && n.person && n.person[0] === me.id);
 const dn = id => (nodes[id] && nodes[id].label) || id;
 const canEdit = n => !!me && (me.role !== 'member' || isMine(n));
 function devState(n) {
+  if (n.state === 'away' && n.buoy) return ['Buoy', 'neutral', `away from home, using the swarm over Buoy (${n.buoy === 'relayed' ? 'through the relay' : 'directly'})`];
   if (n.state === 'away') return ['Away', 'neutral', n.note || 'offline'];
   if (n.paused) return ['Paused', 'warn', n.paused];
   if (n.state === 'busy') return ['Working', 'ok', 'running part of the model'];
@@ -1287,13 +1290,14 @@ async function renderBuoy(force) {
     : st.state === 'on' ? `On. Your devices can use the swarm from anywhere${set.relay.kind === 'none' ? ' they can connect to directly' : ''}.`
     : st.state === 'failed' ? 'Not working: ' + (st.message || 'unknown error') : 'Starting…';
   const away = buoy.devices.filter(d => d.away);
-  box.innerHTML = `<label class="item ${owner ? 'st' : ''}">${ic('public', 'lead-icon')}<div class="text"><span class="h">Buoy: use the swarm away from home</span><span class="s">${esc(state)}</span></div><span class="switch"><input type="checkbox" ${set.on ? 'checked' : ''} ${owner ? '' : 'disabled title="Only the swarm\'s owner"'} onchange="setBuoy(this.checked)"></span></label>`
+  box.innerHTML = `<label class="item ${owner ? 'st' : ''}"><svg class="i lead-icon" style="--buoy-in:var(--surface-container-low)"><use href="#i-buoy"/></svg><div class="text"><span class="h">Buoy for everyone in the swarm</span><span class="s">${esc(state)}</span></div><span class="switch"><input type="checkbox" ${set.on ? 'checked' : ''} ${owner ? '' : 'disabled title="Only the swarm\'s owner"'} onchange="setBuoy(this.checked, this)"></span></label>`
     + (set.on ? `<button class="item st" onclick="relaySheet()">${ic('swap_horiz', 'lead-icon')}<div class="text"><span class="h">${esc(relayName(set.relay))}</span><span class="s">${set.relay.kind === 'none' ? 'Works only where devices can reach home directly' : 'Used only when devices can\'t connect directly. It can\'t read anything'}</span></div>${ic('chevron_right', 'trail')}</button>`
       + `<button class="item st" onclick="checkBuoy(this)">${ic('check_circle', 'lead-icon')}<div class="text"><span class="h">Check</span><span class="s" id="buoy-check">${esc(buoyCheck || 'Make sure devices can reach home from outside')}</span></div></button>`
       + buoy.devices.map(d => `<label class="item ${me.role !== 'member' ? 'st' : ''}">${ic(nodes[d.name] ? devIcon(nodes[d.name]) : 'computer', 'lead-icon')}<div class="text"><span class="h">${esc(d.name)}${d.person ? ' <span class="muted">· ' + esc(d.person) + '</span>' : ''}</span><span class="s">${d.away ? `Away from home now · ${d.away.path === 'relayed' ? 'through the relay' : 'directly'}` : !d.allowed ? 'Only at home' : d.knows_way ? 'Allowed away from home · knows the way' : 'Allowed · needs to be home once to learn the way'}</span></div><span class="switch"><input type="checkbox" ${d.allowed ? 'checked' : ''} ${me.role !== 'member' ? '' : 'disabled'} onchange='setBuoyDevice(${js(d.key)}, this.checked)'></span></label>`).join('') : '')
     + `<div class="item"><div class="text"><span class="s">${away.length ? plural(away.length, 'device') + ' connected from away. ' : ''}Only devices that joined at home can connect, and everything they send is encrypted end to end. <a href="https://github.com/amruthwo/Clamor/blob/main/docs/away-from-home.md" target="_blank" rel="noopener">How it works</a></span></div></div>`;
 }
-window.setBuoy = async on => {
+window.setBuoy = async (on, el) => {
+  if (!on && !await confirmDialog('Switch Buoy off for everyone?', "No device in the swarm can use it away from home until it is switched on again. Devices that are away now lose the swarm. (To get this device back on your home network, there's no need: it switches by itself, or use Try home network now in Settings.)", 'Switch off', true)) { if (el) el.checked = true; return; }
   try { await api('/api/buoy', 'POST', { on }); snack(on ? 'Switching Buoy on…' : 'Buoy is off'); } catch (e) { snack(String(e.message || e)); }
   await renderBuoy(true);
   if (on) setTimeout(() => renderBuoy(true), 4000);
@@ -1929,7 +1933,7 @@ function privatePanel(st) {
   if (st.state === 'ready') return '';
   const why = `<p class="body-l" style="margin:0">Your device runs the first and last part of the model itself, so your words never leave it; the swarm's other devices, the coordinator included, only see numbers in between.</p>
     <div class="list"><div class="item">${ic('check_circle', 'lead-icon')}<div class="text"><span class="h">Protected</span><span class="s">What you write and what the model answers</span></div></div><div class="item">${ic('visibility', 'lead-icon')}<div class="text"><span class="h">Not hidden</span><span class="s">That you chatted, when, and roughly how long the messages were. <a href="https://github.com/amruthwo/Clamor/blob/main/docs/private-chats.md" target="_blank" rel="noopener">More</a></span></div></div></div>`;
-  const awayNote = whereAmI?.where === 'away' ? `<div class="banner">${ic('public')}<div class="text">Away from home, private chats go through home over Buoy, still encrypted so the coordinator can't read them, but each word takes longer.</div></div>` : '';
+  const awayNote = whereAmI?.where === 'away' && !localStorage.getItem('clamor.awayNoteSeen') ? `<div class="banner"><svg class="i" style="--buoy-in:var(--surface-container-high)"><use href="#i-buoy"/></svg><div class="text">Away from home, private chats go through home over Buoy, still encrypted so the coordinator can't read them, but each word takes longer.</div><button class="icon-btn st" title="Hide until next time" onclick="localStorage.setItem('clamor.awayNoteSeen','1');this.closest('.banner').remove()">${ic('close')}</button></div>` : '';
   const tail = awayNote + (st.state === 'starting' ? '<div class="row muted">' + ic('hourglass_top') + 'Starting: this device is loading its part of the model…</div>'
     : (st.state === 'failed' ? `<div class="err">${esc(st.message || 'could not start')}</div>` : '') + '<div><button type="button" class="btn filled st" onclick="privateOn()">Turn on private chats</button></div>');
   return `<div class="card" style="display:grid;gap:12px;margin-top:auto">${why}${tail}</div>`;
@@ -2134,9 +2138,11 @@ function renderBanners() {
   // (Approve could not be pressed while the page refreshed every couple of seconds).
   const put = (el, h) => { if (el && el.dataset.h !== h) { el.innerHTML = h; el.dataset.h = h; } };
   // On every tab: the QR code to sign in another device is on Settings and Coord. too.
-  // Away from home (Buoy): a quiet note, not a warning.
-  const away = whereAmI?.where === 'away' ? `<div class="banner" style="margin:8px 0">${ic('public')}<div class="text"><b>Away from home</b> · Buoy connected ${whereAmI.path === 'relayed' ? 'through the relay' : whereAmI.path === 'direct' ? 'directly' : 'when needed'}. Private chats are slower away from home.</div></div>` : '';
-  put($('banners-chat'), away + html); put($('banners-swarm'), away + html + handoverBanners());
+  // Away from home (Buoy): a small buoy on the Swarm tab, and one quiet line on Swarm.
+  const isAway = whereAmI?.where === 'away';
+  $('buoy-badge').hidden = !isAway;
+  const away = isAway ? `<div class="row muted" style="margin:4px 0 8px;gap:8px;flex-wrap:wrap"><svg class="i" style="--buoy-in:var(--surface)"><use href="#i-buoy"/></svg><span><b>Away from home</b> · Buoy, ${whereAmI.path === 'relayed' ? 'through the relay' : whereAmI.path === 'direct' ? 'connected directly' : 'connects when needed'}</span><button class="btn text st" onclick="tryHome(this)">Try home network now</button></div>` : '';
+  put($('banners-chat'), html); put($('banners-swarm'), away + html + handoverBanners());
   put($('banners-coord'), html + handoverBanners()); put($('banners-models'), html); put($('banners-settings'), html);
   $('coord-dot').hidden = !joins.length;
 }
@@ -2175,16 +2181,24 @@ $('si-pin').onsubmit = async e => {
   if (r.ok) { try { sessionStorage.removeItem('clamor-signin'); } catch {} location.reload(); } else $('si-err').textContent = await r.text();
 };
 let busy = false, lastPlan = 0, knownNodes = null;
-let whereAmI = null, hereCheck = '';
+let whereAmI = null, hereCheck = '', tryHomeMsg = '';
+// Back on the home network: the note about slow private chats shows again next time away.
+const sawHome = () => { if (whereAmI?.where === 'home') localStorage.removeItem('clamor.awayNoteSeen'); };
+window.tryHome = async el => {
+  el.disabled = true; tryHomeMsg = 'Looking for the home network…'; if ($('try-home')) $('try-home').textContent = tryHomeMsg; else snack(tryHomeMsg);
+  try { const r = await fetch('/api/here/retry', { method: 'POST' }).then(r => r.json()); tryHomeMsg = r.where === 'home' ? '✓ Connected at home' : '✗ ' + (r.message || 'Home network not found: still using Buoy'); whereAmI = { ...whereAmI, ...r }; } catch (e) { tryHomeMsg = '✗ ' + (e.message || e); }
+  el.disabled = false; snack(tryHomeMsg); renderAwayHere(); renderBanners(); refresh();
+};
 // Settings, on a device of the swarm: can it use the swarm away from home, and how is it connected.
 function renderAwayHere() {
   const w = whereAmI, box = $('away-here');
   $('away-wrap').hidden = !w;
   if (!w || !box) return;
   const state = !w.buoy ? "Off: the swarm's owner can switch it on (Coordinator, Buoy)"
-    : w.where === 'away' ? `Away from home now · ${w.path === 'relayed' ? 'through the relay' : w.path === 'direct' ? 'connected directly' : 'connects when needed'}`
+    : w.where === 'away' ? `Using the swarm over Buoy · ${w.path === 'relayed' ? 'through the relay' : w.path === 'direct' ? 'connected directly' : 'connects when needed'}`
     : 'On: this device can use the swarm when it is out of the house';
-  box.innerHTML = `<div class="item">${ic('public', 'lead-icon')}<div class="text"><span class="h">${w.where === 'away' ? 'Away from home' : 'At home'}</span><span class="s">${esc(state)}</span></div></div>`
+  box.innerHTML = `<div class="item">${w.where === 'away' ? '<svg class="i lead-icon" style="--buoy-in:var(--surface-container-low)"><use href="#i-buoy"/></svg>' : ic('public', 'lead-icon')}<div class="text"><span class="h">${w.where === 'away' ? 'Away from home' : 'At home'}</span><span class="s">${esc(state)}</span></div></div>`
+    + (w.where === 'away' ? `<button class="item st" onclick="tryHome(this)">${ic('refresh', 'lead-icon')}<div class="text"><span class="h">Try home network now</span><span class="s" id="try-home">${esc(tryHomeMsg || 'Back home? Clamor switches by itself within seconds; this tries at once')}</span></div></button>` : '')
     + (w.buoy ? `<button class="item st" onclick="checkHere(this)">${ic('check_circle', 'lead-icon')}<div class="text"><span class="h">Check</span><span class="s" id="here-check">${esc(hereCheck || 'Try the way home through the relay, as from outside')}</span></div></button>` : '');
 }
 window.checkHere = async el => {
@@ -2206,6 +2220,7 @@ async function refresh() {
     handovers = (await api('/api/handovers').catch(() => ({ handovers: [] }))).handovers || [];
     // The app on a member device: at home, or away (over Buoy). Answered by this device itself.
     whereAmI = me.how === 'device' ? await fetch('/api/here').then(r => r.ok ? r.json() : null).catch(() => null) : null;
+    sawHome(); if (whereAmI?.where === 'home') tryHomeMsg = '';
     o = ov; roster = ro; learnNames(ov.models); learnNames([ov.model]); people = ppl.people; pending = pend.pending; joins = jn.joins;
     renderThinkButton();
     if (pl) { plan = pl; lastPlan = Date.now(); }

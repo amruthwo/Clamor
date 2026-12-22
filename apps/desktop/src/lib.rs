@@ -198,6 +198,14 @@ pub extern "system" fn Java_io_github_amruthwo_Clamor_ClamorService_nativeStopNo
     }
 }
 
+/// Android: the phone's network changed (Wi-Fi came or went; ClamorService.nativeNetworkChanged).
+/// Away from home, Clamor tries the home network at once, so coming home is noticed in seconds.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_io_github_amruthwo_Clamor_ClamorService_nativeNetworkChanged(_env: *mut std::ffi::c_void, _this: *mut std::ffi::c_void) {
+    clamor_node::network_changed();
+}
+
 /// Whether the node is still running; records why it stopped if it did.
 fn check_alive(n: &mut Node) -> bool {
     let Some(r) = n.runner.as_mut() else { return false };

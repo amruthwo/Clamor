@@ -124,6 +124,18 @@ pub struct Credentials {
     pub config_dir: std::path::PathBuf,
 }
 
+/// Retries reach the coordinator at least this often: on coming home, the device notices within
+/// seconds (an attempt costs one connection, plus a 2 s look on the local network).
+pub const MAX_RETRY_SECS: u64 = 10;
+/// How long one attempt to reach the coordinator may take to connect.
+pub const CONNECT_SECS: u64 = 3;
+static HOME_NUDGE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// The device's network changed (or the person asked to try now): try the coordinator at once.
+pub fn network_changed() {
+    HOME_NUDGE.notify_one();
+}
+
 /// `rediscover`: when the coordinator cannot be reached, look for the same swarm on the local
 /// network (it may have a new address).
 #[allow(clippy::too_many_arguments)]
@@ -222,8 +234,12 @@ pub async fn join(mut addr: String, creds: Credentials, id: Option<String>, mut 
                 }
             }
         }
-        sleep(Duration::from_secs(backoff)).await;
-        backoff = (backoff * 2).min(30);
+        // Or at once when the network changes (Android tells us) or the person asks.
+        tokio::select! {
+            _ = sleep(Duration::from_secs(backoff)) => {}
+            _ = HOME_NUDGE.notified() => backoff = 1,
+        }
+        backoff = (backoff * 2).min(MAX_RETRY_SECS);
     }
 }
 
@@ -236,7 +252,9 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
     info.perf_cores = Some(clamor_engine_ggml::default_threads() as u32);
     let class = info.class;
 
-    let stream = TcpStream::connect(addr).await?;
+    // A short limit: away from home a connection to the home address can hang for minutes
+    // (until the system gives up), and coming home should be noticed within seconds.
+    let stream = timeout(Duration::from_secs(CONNECT_SECS), TcpStream::connect(addr)).await.map_err(|_| anyhow::anyhow!("no answer from {addr} in {CONNECT_SECS} s"))??;
     stream.set_nodelay(true)?;
     // Encrypted. Any certificate is accepted here: the join handshake below signs this TLS
     // session's exporter, which is what proves who is on the other end.

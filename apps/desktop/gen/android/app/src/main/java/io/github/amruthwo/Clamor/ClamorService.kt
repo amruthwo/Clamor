@@ -11,6 +11,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
@@ -111,6 +113,7 @@ class ClamorService : Service() {
     multicast = wifi.createMulticastLock("clamor-mdns").apply { setReferenceCounted(false); acquire() }
     // The current state arrives at once (the battery broadcast is sticky), then on every change.
     registerReceiver(battery, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+    getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(network)
     handler.post(checkBusy)
   }
 
@@ -156,6 +159,14 @@ class ClamorService : Service() {
 
   /** In the app's library (lib.rs): stops clamor-node, waiting for it. */
   private external fun nativeStopNode()
+  private external fun nativeNetworkChanged()
+
+  /** Wi-Fi came or went: away from home, Clamor tries the home network at once. */
+  private val network = object : ConnectivityManager.NetworkCallback() {
+    override fun onAvailable(n: Network) = nudge()
+    override fun onLost(n: Network) = nudge()
+    private fun nudge() { try { nativeNetworkChanged() } catch (e: UnsatisfiedLinkError) {} }
+  }
 
   private fun holdWake() {
     if (wake?.isHeld == true) return
@@ -178,6 +189,7 @@ class ClamorService : Service() {
 
   override fun onDestroy() {
     try { unregisterReceiver(battery) } catch (_: Exception) {}
+    try { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(network) } catch (_: Exception) {}
     multicast?.let { if (it.isHeld) it.release() }
     handler.removeCallbacks(checkBusy)
     setBusy(false, false)

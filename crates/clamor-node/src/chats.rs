@@ -168,6 +168,21 @@ impl Chats {
         }
     }
 
+    /// Pictures (their ids) that conversation `id` refers to.
+    pub fn pictures_of(&self, id: &str) -> std::collections::HashSet<String> {
+        self.convs.get(id).map(|c| c.messages.iter().flat_map(|m| m.pictures.iter().map(|p| p.id.clone())).collect()).unwrap_or_default()
+    }
+
+    /// Pictures any conversation refers to.
+    pub fn pictures_in_use(&self) -> std::collections::HashSet<String> {
+        self.convs.values().flat_map(|c| c.messages.iter().flat_map(|m| m.pictures.iter().map(|p| p.id.clone()))).collect()
+    }
+
+    /// Pictures of everything a person has (before `remove_person`).
+    pub fn pictures_of_person(&self, person: &str) -> std::collections::HashSet<String> {
+        self.convs.values().filter(|c| c.owner.as_deref() == Some(person)).flat_map(|c| c.messages.iter().flat_map(|m| m.pictures.iter().map(|p| p.id.clone()))).collect()
+    }
+
     /// Forget everything a removed person had.
     pub fn remove_person(&mut self, person: &str) {
         let ids: Vec<String> = self.convs.values().filter(|c| c.owner.as_deref() == Some(person)).map(|c| c.id.clone()).collect();

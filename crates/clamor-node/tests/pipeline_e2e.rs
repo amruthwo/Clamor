@@ -2415,6 +2415,15 @@ fn pictures_reach_a_split_model() {
     let (st, r) = http_raw(portal, "POST", &format!("/api/pictures/{}/read", other_page["id"].as_str().unwrap()), Some(json!({})));
     assert_eq!(st, 409, "{r}");
     assert!(r.contains("start one that can"), "{r}");
+
+    // Deleting the chat deletes its picture (and the page text read from it): no other chat uses it.
+    let pic_url = format!("/api/pictures/{}", pic["id"].as_str().unwrap());
+    assert_eq!(http(portal, "DELETE", &format!("/api/chats/{chat}"), None).0, 200);
+    wait_for("the picture to go", Duration::from_secs(10), &[&coord], || http_binary(portal, "GET", &pic_url, b"").0 == 404);
+    let left: Vec<_> = std::fs::read_dir(Path::new(&cfg_dir(&dir, "coordinator")).join("pictures")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.starts_with(pic["id"].as_str().unwrap())).collect();
+    assert!(left.is_empty(), "left behind: {left:?}");
+    // A picture attached but not sent yet (no chat) stays.
+    assert_eq!(http_binary(portal, "GET", &format!("/api/pictures/{}", other_page["id"].as_str().unwrap()), b"").0, 200);
 }
 
 /// Qwen3-VL pictures across the network: the member needs each picture's grid (its words' RoPE

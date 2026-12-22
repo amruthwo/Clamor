@@ -298,6 +298,7 @@ impl VisionEncoder {
     /// Load the encoder in `path` on ggml device `device` (`crate::CPU_DEVICE` for the CPU), with
     /// `n_threads` CPU threads (0: the performance cores).
     pub fn load(path: &str, device: usize, n_threads: usize) -> Result<Self> {
+        crate::quiet_logs();
         let g = GgufFile::open_with_meta(path)?;
         let hp = VisionHparams::from_gguf(&g)?;
         let names: Vec<String> = g.tensors().into_iter().map(|t| t.name).filter(|n| (n.starts_with("v.") || n.starts_with("mm.")) && !n.starts_with("mm.a.")).collect();

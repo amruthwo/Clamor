@@ -30,9 +30,12 @@ fn main() {
     // AVX/AVX2/FMA), which is several times slower. CLAMOR_GGML_CPU picks a level:
     //   native        tune for this machine (don't copy the binary elsewhere)
     //   x86-64-v3     AVX2, FMA, F16C, BMI2: Intel Haswell (2013) / AMD Zen (2017) and newer
-    //   generic       baseline only (SSE2 on x86, NEON on arm64)
+    //   generic       baseline only (SSE2 on x86, NEON on arm64: e.g. a Raspberry Pi 4)
     //   armv8.x-a...  passed to -march on arm64, e.g. armv8.2-a+dotprod+fp16
-    // Default: x86-64-v3 on x86_64, generic elsewhere. CLAMOR_GGML_NATIVE=1 still means native.
+    // Default: x86-64-v3 on x86_64; armv8.2-a+dotprod+fp16 on arm64, as the releases are built (every
+    // Apple Silicon Mac, phones of recent years, Raspberry Pi 5, ARM servers): ggml's fast quantized
+    // kernels, and its repacked weights, need dot-product instructions (2.5x faster prompts on an
+    // M1). Generic elsewhere. CLAMOR_GGML_NATIVE=1 still means native.
     println!("cargo:rerun-if-env-changed=CLAMOR_GGML_CPU");
     println!("cargo:rerun-if-env-changed=CLAMOR_GGML_NATIVE");
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
@@ -40,9 +43,13 @@ fn main() {
         (Ok(l), _) => l,
         (Err(_), Ok("1")) => "native".to_string(),
         _ if arch == "x86_64" => "x86-64-v3".to_string(),
+        _ if arch == "aarch64" => "armv8.2-a+dotprod+fp16".to_string(),
         _ => "generic".to_string(),
     };
     cfg.define("GGML_NATIVE", if level == "native" { "ON" } else { "OFF" });
+    // Always set (empty unless chosen): CMake keeps a value from an earlier build in its cache, so
+    // a "generic" build after an armv8.2-a one silently kept dot-product instructions.
+    cfg.define("GGML_CPU_ARM_ARCH", if level.starts_with("armv") { level.as_str() } else { "" });
     match level.as_str() {
         "native" | "generic" => {}
         "x86-64-v3" if arch == "x86_64" => {
@@ -50,9 +57,7 @@ fn main() {
                 cfg.define(o, "ON");
             }
         }
-        l if l.starts_with("armv") && arch == "aarch64" => {
-            cfg.define("GGML_CPU_ARM_ARCH", l);
-        }
+        l if l.starts_with("armv") && arch == "aarch64" => {}
         l => panic!("CLAMOR_GGML_CPU={l} does not apply to target arch {arch}"),
     }
 

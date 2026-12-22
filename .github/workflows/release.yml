@@ -32,7 +32,7 @@ jobs:
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, variant: vulkan, cpu: armv8.2-a+dotprod+fp16, features: vulkan }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, variant: cpu, cpu: armv8.2-a+dotprod+fp16, features: "" }
           # Apple's arm64 default already includes dotprod/fp16 (it targets the M1).
-          - { os: macos-15, target: aarch64-apple-darwin, variant: metal, cpu: generic, features: metal }
+          - { os: macos-15, target: aarch64-apple-darwin, variant: metal, cpu: armv8.2-a+dotprod+fp16, features: metal }
           - { os: windows-2022, target: x86_64-pc-windows-msvc, variant: vulkan, cpu: x86-64-v3, features: vulkan }
           - { os: windows-2022, target: x86_64-pc-windows-msvc, variant: cpu, cpu: x86-64-v3, features: "" }
           # Android (Termux) until the app exists.

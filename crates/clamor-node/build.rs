@@ -11,6 +11,7 @@ fn main() {
     let cpu = env::var("CLAMOR_GGML_CPU").unwrap_or_else(|_| match env::var("CLAMOR_GGML_NATIVE").as_deref() {
         Ok("1") => "native".into(),
         _ if arch == "x86_64" => "x86-64-v3".into(),
+        _ if arch == "aarch64" => "armv8.2-a+dotprod+fp16".into(),
         _ => "generic".into(),
     });
     let commit = env::var("GITHUB_SHA").ok().or_else(|| {

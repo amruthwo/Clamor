@@ -595,6 +595,10 @@ pub struct StageOptions {
     /// How the KV cache stores keys and values: F16 halves its memory (what Clamor runs with,
     /// so long contexts fit); F32 is exact (the reference tests).
     pub kv_type: KvType,
+    /// On the CPU, keep quantized matmul weights in ggml's repacked layout where this CPU has
+    /// kernels for it (about 2x faster prompt reading). Off: the plain layout (for comparisons;
+    /// `CLAMOR_NO_REPACK=1` turns it off everywhere).
+    pub repack: bool,
 }
 
 /// The KV cache's element type.
@@ -624,7 +628,7 @@ impl KvType {
 pub const DEFAULT_PREFILL_CHUNK: u32 = 512;
 impl Default for StageOptions {
     fn default() -> Self {
-        Self { device: 0, n_ctx: 0, n_threads: 0, embed: None, prefill_chunk: 0, low_priority: false, kv_type: KvType::F32 }
+        Self { device: 0, n_ctx: 0, n_threads: 0, embed: None, prefill_chunk: 0, low_priority: false, kv_type: KvType::F32, repack: true }
     }
 }
 
@@ -873,6 +877,11 @@ pub struct LlamaStage {
     threadpool: *mut sys::ggml_threadpool,
     w_ctx: *mut sys::ggml_context,
     w_buf: sys::ggml_backend_buffer_t,
+    /// On the CPU: the quantized matmul weights, kept in ggml's "repack" layout (see
+    /// `repack_buft`); null when none are.
+    rp_ctx: *mut sys::ggml_context,
+    rp_buf: sys::ggml_backend_buffer_t,
+    n_repacked: usize,
     tok_embd: Option<T>,
     blocks: Vec<LayerW>,
     out_norm: Option<T>,
@@ -901,12 +910,74 @@ impl Drop for LlamaStage {
             sys::ggml_gallocr_free(self.galloc);
             sys::ggml_backend_buffer_free(self.w_buf);
             sys::ggml_free(self.w_ctx);
+            if !self.rp_buf.is_null() {
+                sys::ggml_backend_buffer_free(self.rp_buf);
+            }
+            if !self.rp_ctx.is_null() {
+                sys::ggml_free(self.rp_ctx);
+            }
             sys::ggml_backend_free(self.backend);
             if !self.threadpool.is_null() {
                 sys::ggml_threadpool_free(self.threadpool);
             }
         }
     }
+}
+
+/// The CPU's "repack" buffer type, if this CPU has one: ggml stores quantized weights placed in it
+/// interleaved for its fastest matrix kernels (several times faster prompt reading on ARM with
+/// dot-product/int8 matmul instructions and on AVX2). Weights placed there can't be read back.
+unsafe fn repack_buft(dev: sys::ggml_backend_dev_t) -> Option<sys::ggml_backend_buffer_type_t> {
+    if std::env::var_os("CLAMOR_NO_REPACK").is_some() {
+        return None;
+    }
+    let name = cname("ggml_backend_dev_get_extra_bufts");
+    let f = sys::ggml_backend_reg_get_proc_address(sys::ggml_backend_dev_backend_reg(dev), name.as_ptr());
+    if f.is_null() {
+        return None;
+    }
+    let f: sys::ggml_backend_dev_get_extra_bufts_t = std::mem::transmute(f);
+    let mut p = f?(dev);
+    while !p.is_null() && !(*p).is_null() {
+        if std::ffi::CStr::from_ptr(sys::ggml_backend_buft_name(*p)).to_bytes() == b"CPU_REPACK" {
+            return Some(*p);
+        }
+        p = p.add(1);
+    }
+    None
+}
+
+/// Whether weight `w` goes in the repack buffer: a quantized matrix (2-D, or 3-D experts) used
+/// only as a matmul's weights (not the word tables, which are looked up by row) whose type and
+/// shape the repack kernels take on this CPU. Asked the way ggml decides: a matmul with `w` in a
+/// (zero-size) repack buffer, offered to the device.
+unsafe fn goes_in_repack(dev: sys::ggml_backend_dev_t, buft: sys::ggml_backend_buffer_type_t, name: &str, w: T) -> bool {
+    if matches!(name, "token_embd.weight" | "per_layer_token_embd.weight") || !sys::ggml_is_quantized((*w).type_.clone()) {
+        return false;
+    }
+    let dims = sys::ggml_n_dims(w);
+    if dims != 2 && !(dims == 3 && name.contains("_exps.")) {
+        return false;
+    }
+    let ctx = sys::ggml_init(sys::ggml_init_params { mem_size: sys::ggml_tensor_overhead() * 8, mem_buffer: null_mut(), no_alloc: true });
+    let op = if dims == 2 {
+        let x = sys::ggml_new_tensor_2d(ctx, sys::ggml_type::GGML_TYPE_F32, (*w).ne[0], 1);
+        sys::ggml_mul_mat(ctx, w, x)
+    } else {
+        let x = sys::ggml_new_tensor_3d(ctx, sys::ggml_type::GGML_TYPE_F32, (*w).ne[0], 2, 1);
+        let ids = sys::ggml_new_tensor_2d(ctx, sys::ggml_type::GGML_TYPE_I32, 2, 1);
+        sys::ggml_mul_mat_id(ctx, w, x, ids)
+    };
+    let dummy = sys::ggml_backend_buft_alloc_buffer(buft, 0);
+    let saved = (*w).buffer;
+    (*w).buffer = dummy;
+    let ok = !dummy.is_null() && sys::ggml_backend_dev_supports_op(dev, op);
+    (*w).buffer = saved;
+    if !dummy.is_null() {
+        sys::ggml_backend_buffer_free(dummy);
+    }
+    sys::ggml_free(ctx);
+    ok
 }
 
 fn cname(s: &str) -> CString {
@@ -1119,6 +1190,7 @@ impl LlamaStage {
         let is_tail = layers.end == hp.n_layer && !(layers == (0..0) && is_head);
 
         unsafe {
+            crate::quiet_logs();
             // CPU_DEVICE reaches the CPU directly: listing devices starts every compiled-in GPU
             // backend, and Metal's start on a hosted Mac's virtual GPU sometimes hangs.
             let dev = if opts.device == crate::CPU_DEVICE { sys::ggml_backend_reg_dev_get(sys::ggml_backend_cpu_reg(), 0) } else { sys::ggml_backend_dev_get(opts.device) };
@@ -1163,6 +1235,9 @@ impl LlamaStage {
                     no_alloc: true,
                 }),
                 w_buf: null_mut(),
+                rp_ctx: null_mut(),
+                rp_buf: null_mut(),
+                n_repacked: 0,
                 tok_embd: None,
                 blocks: Vec::new(),
                 out_norm: None,
@@ -1177,9 +1252,16 @@ impl LlamaStage {
 
             let mut sources: Vec<(T, u64)> = Vec::new();
             let mut by_name: HashMap<String, T> = HashMap::new();
+            let repack = if opts.repack && sys::ggml_backend_is_cpu(backend) { repack_buft(dev) } else { None };
+            if repack.is_some() {
+                stage.rp_ctx = sys::ggml_init(sys::ggml_init_params { mem_size: sys::ggml_tensor_overhead() * (names.len() + 1), mem_buffer: null_mut(), no_alloc: true });
+            }
+            let mut n_repacked = 0;
             for n in &names {
                 let meta = g.meta_tensor(n).ok_or_else(|| Error::Gguf(format!("missing tensor {n}")))?;
-                let t = sys::ggml_dup_tensor(stage.w_ctx, meta);
+                let rp = repack.is_some_and(|b| goes_in_repack(dev, b, n, meta));
+                n_repacked += rp as usize;
+                let t = sys::ggml_dup_tensor(if rp { stage.rp_ctx } else { stage.w_ctx }, meta);
                 let c = cname(n);
                 sys::ggml_set_name(t, c.as_ptr());
                 sources.push((t, g.tensor_file_offset(n).unwrap()));
@@ -1188,6 +1270,13 @@ impl LlamaStage {
             stage.w_buf = sys::ggml_backend_alloc_ctx_tensors(stage.w_ctx, backend);
             if stage.w_buf.is_null() {
                 return Err(Error::Ggml("cannot allocate weights on device".into()));
+            }
+            stage.n_repacked = n_repacked;
+            if let (Some(b), true) = (repack, n_repacked > 0) {
+                stage.rp_buf = sys::ggml_backend_alloc_ctx_tensors_from_buft(stage.rp_ctx, b);
+                if stage.rp_buf.is_null() {
+                    return Err(Error::Ggml("cannot allocate weights on device".into()));
+                }
             }
 
             let mut f = File::open(path).map_err(|e| Error::Gguf(format!("{path}: {e}")))?;
@@ -1434,6 +1523,12 @@ impl LlamaStage {
 
     /// Whether `rewind` can go back to any position. Not with recurrent (delta net) layers: their
     /// state holds every token so far, and only a restart from 0 is possible.
+    /// How many weights are kept in the CPU's repacked layout (0 on GPUs, f32 models, or CPUs
+    /// without repack kernels).
+    pub fn repacked_weights(&self) -> usize {
+        self.n_repacked
+    }
+
     pub fn can_rewind(&self) -> bool {
         !self.hp.has_recurrent_state()
     }

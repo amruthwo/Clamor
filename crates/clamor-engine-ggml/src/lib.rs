@@ -21,6 +21,22 @@ pub mod tools;
 
 pub use chat::{encode_chat, encode_chat_opts, encode_chat_layout, PictureMarks, taking_turns, encode_chat_with_tools, render as render_chat, render_opts, render_with_tools, template_can_skip_thinking, template_efforts, effort_value, EFFORTS, template_supports_tools, ChatMessage, ChatOptions, CHATML};
 pub use cpu::default_threads;
+
+/// ggml's log, without its debug messages (one line per weight when the CPU repacks a model:
+/// hundreds for a big one). Everything else still goes to stderr. Set up on first use.
+pub(crate) fn quiet_logs() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    unsafe extern "C" fn log(level: sys::ggml_log_level, text: *const std::ffi::c_char, _: *mut std::ffi::c_void) {
+        use std::sync::atomic::Ordering;
+        // A continuation belongs to the message before it.
+        let level = if level == sys::ggml_log_level_GGML_LOG_LEVEL_CONT { LAST.load(Ordering::Relaxed) } else { LAST.store(level, Ordering::Relaxed); level };
+        if level != sys::ggml_log_level_GGML_LOG_LEVEL_DEBUG && !text.is_null() {
+            eprint!("{}", unsafe { std::ffi::CStr::from_ptr(text) }.to_string_lossy());
+        }
+    }
+    ONCE.call_once(|| unsafe { sys::ggml_log_set(Some(log), std::ptr::null_mut()) });
+}
 pub use devices::{list_devices, DeviceInfo, DeviceKind};
 
 /// `StageOptions.device` for the CPU, reached without listing devices: that would start every

@@ -358,6 +358,39 @@ fn rejects_bad_inputs() {
     head.forward(1, 4, LlamaInput::Tokens(&[1, 2, 3, 4])).unwrap(); // exactly fills n_ctx = 8
 }
 
+/// The CPU keeps quantized weights in ggml's repacked layout (about 2x faster prompts on ARM with
+/// dot-product instructions, and for Q4 types on AVX2). It must give the same answer as the plain
+/// layout: the same words, logits equal up to the order sums are added in. On 64-bit ARM built with
+/// dot-product instructions the Q8_0 weights must actually be repacked.
+#[test]
+fn repacked_weights_answer_like_plain_ones() {
+    if fixture().is_none() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("clamor-llama-repack-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = dir.join("q8.gguf").display().to_string();
+    let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+    assert!(std::process::Command::new("python3").args([&format!("{tools}/gen_tiny_llama.py"), &model, "--layers", "4", "--q8"]).status().unwrap().success());
+    let run = |repack: bool| {
+        let mut s = LlamaStage::load(&model, 0..4, StageOptions { device: cpu(), n_ctx: 32, repack, ..Default::default() }).unwrap();
+        // A prompt, then a word at a time (the two kernel shapes: many rows, and one).
+        let mut out = logits(s.forward(1, 0, LlamaInput::Tokens(&TOKENS)).unwrap());
+        out.extend(logits(s.forward(1, TOKENS.len() as u32, LlamaInput::Tokens(&[7])).unwrap()));
+        (s.repacked_weights(), out)
+    };
+    let ((n, fast), (n_plain, plain)) = (run(true), run(false));
+    assert_eq!(n_plain, 0);
+    // Q8_0 repacking on ARM needs a build with dot-product instructions (CLAMOR_GGML_CPU).
+    if cfg!(target_arch = "aarch64") && unsafe { clamor_engine_ggml::sys::ggml_cpu_has_dotprod() } != 0 {
+        assert!(n > 0, "no weights were repacked");
+        eprintln!("{n} weights repacked");
+    }
+    let scale = plain.iter().fold(1f32, |m, v| m.max(v.abs()));
+    assert!(max_err(&fast, &plain) / scale < 1e-3, "{n} repacked weights: relative err {}", max_err(&fast, &plain) / scale);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Regression: lm_head tied to token_embd (no output.weight). The tail must load token_embd
 /// even when it is not the head, and a single stage must not load it twice.
 #[test]

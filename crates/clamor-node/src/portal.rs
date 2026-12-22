@@ -243,6 +243,9 @@ struct RosterRow {
     label: Option<String>,
     /// When it was first approved into the swarm (none for the coordinator).
     joined_unix: Option<u64>,
+    /// Using the swarm away from home right now (Buoy): "direct" or "relayed".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    buoy: Option<&'static str>,
 }
 
 fn row(entry: &NodeEntry, id: &NodeId, coordinator: &NodeId, sw: &crate::coordinator::Swarm) -> RosterRow {
@@ -267,6 +270,7 @@ fn row(entry: &NodeEntry, id: &NodeId, coordinator: &NodeId, sw: &crate::coordin
         person,
         label: sw.auth.profile.device_names.get(&id.0).cloned(),
         joined_unix: entry.key.as_deref().and_then(|k| sw.auth.profile.approved.iter().find(|d| d.key == k)).map(|d| d.approved_unix),
+        buoy: entry.key.as_deref().and_then(|k| sw.buoy.status.visitors.iter().find(|v| v.key == k)).map(|v| v.path),
     }
 }
 

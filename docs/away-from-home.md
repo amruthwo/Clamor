@@ -30,8 +30,14 @@ Clamor calls this **Buoy**. It is **off until the swarm's owner switches it on**
 
 ## What works away from home
 
-In the app on your phone or computer, everything works as at home. The app shows "Away from
-home · Buoy connected" while it is away.
+In the app on your phone or computer, everything works as at home. While it is away, a small
+buoy sits on the **Swarm** tab, and the Swarm screen says how it is connected.
+
+**Leaving and coming home** needs nothing from you. Away from home, the device keeps trying the
+home network every few seconds; back on your Wi-Fi it switches to it within about ten seconds (on
+Android, as soon as the phone joins the Wi-Fi). If it seems slow, **Try home network now** (on
+the Swarm screen, and in Settings → Buoy · away from home) tries at once. Don't switch Buoy off
+for this: the switch on the Coordinator screen is for everyone in the swarm.
 
 **Private chats** work too, more slowly. At home, your device and the devices running the middle
 of the model pass numbers straight to each other. Away from home they can't reach each other, so

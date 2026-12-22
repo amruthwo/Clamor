@@ -2724,3 +2724,105 @@ fn private_chats_work_away_from_home_over_buoy() {
     drop(coord);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The way to the coordinator's control port, as a device's network sees it: at home it gets
+/// through; away, nothing answers there (connections are refused, and open ones end).
+struct HomeNetwork {
+    home: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    open: std::sync::Arc<std::sync::Mutex<Vec<TcpStream>>>,
+    /// Attempts to reach home while away.
+    knocks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl HomeNetwork {
+    fn new(listen: u16, to: u16) -> Self {
+        let home = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let open = std::sync::Arc::new(std::sync::Mutex::new(Vec::<TcpStream>::new()));
+        let l = std::net::TcpListener::bind(("127.0.0.1", listen)).unwrap();
+        let knocks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (h, o, k) = (home.clone(), open.clone(), knocks.clone());
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let Ok(c) = c else { continue };
+                if !h.load(std::sync::atomic::Ordering::SeqCst) {
+                    k.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    continue; // dropped: closed at once
+                }
+                let Ok(up) = TcpStream::connect(("127.0.0.1", to)) else { continue };
+                o.lock().unwrap().extend([c.try_clone().unwrap(), up.try_clone().unwrap()]);
+                let (mut c2, mut up2) = (c.try_clone().unwrap(), up.try_clone().unwrap());
+                let (mut c, mut up) = (c, up);
+                std::thread::spawn(move || { let _ = std::io::copy(&mut c, &mut up); let _ = up.shutdown(std::net::Shutdown::Both); });
+                std::thread::spawn(move || { let _ = std::io::copy(&mut up2, &mut c2); let _ = c2.shutdown(std::net::Shutdown::Both); });
+            }
+        });
+        HomeNetwork { home, open, knocks }
+    }
+    fn leave(&self) {
+        self.home.store(false, std::sync::atomic::Ordering::SeqCst);
+        for s in self.open.lock().unwrap().drain(..) {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+    fn come_back(&self) {
+        self.home.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Coming home is noticed within seconds, not minutes: while away, a device tries the home
+/// network at least every 10 s (each attempt limited to a few seconds), and "Try home network
+/// now" (POST /api/here/retry) tries at once. Before, retries backed off to 30 s, and one attempt
+/// made away from home could hang for about two minutes.
+#[test]
+fn coming_home_is_noticed_within_seconds() {
+    let dir = std::env::temp_dir().join(format!("clamor-node-home-again-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let models = dir.display().to_string();
+    let (ctrl, portal, tls, buoy, data, dash, lan) = (free_port(), free_port(), free_port(), free_port(), free_port_run(4), free_port(), free_port());
+    let (ctrl_s, portal_s, tls_s, buoy_s, data_s, dash_s) = (format!("127.0.0.1:{ctrl}"), format!("127.0.0.1:{portal}"), format!("127.0.0.1:{tls}"), buoy.to_string(), data.to_string(), format!("127.0.0.1:{dash}"));
+    let coord = spawn(&dir, "coordinator", &["coordinator", "--swarm", "t", "--passphrase", "tiny-test-words", "--id", "coord", "--bind", &ctrl_s, "--portal", &portal_s, "--portal-tls", &tls_s, "--buoy-port", &buoy_s, "--models", &models, "--data-port", &data_s, "--quick-bench", "--no-update-check", "--config-dir", &cfg_dir(&dir, "coordinator"), "--participation", "full", "--allow-battery"]);
+    wait_for("the portal", Duration::from_secs(120), &[&coord], || TcpStream::connect(("127.0.0.1", portal)).is_ok());
+    let net = HomeNetwork::new(lan, ctrl);
+    let lan_s = format!("127.0.0.1:{lan}");
+    let m = spawn(&dir, "m", &["join", &lan_s, "--passphrase", "tiny-test-words", "--id", "m", "--dashboard", &dash_s, "--models", &models, "--no-update-check", "--no-mdns", "--config-dir", &cfg_dir(&dir, "m"), "--participation", "full", "--allow-battery"]);
+    wait_for("m joins", Duration::from_secs(120), &[&coord, &m], || http(portal, "GET", "/api/roster", None).1["nodes"].as_array().is_some_and(|ns| ns.iter().any(|n| n["id"] == "m" && n["state"] == "ready")));
+    let (st, r) = http(portal, "POST", "/api/buoy", Some(json!({ "on": true, "relay": { "kind": "none" } })));
+    assert_eq!(st, 200, "{r}");
+    wait_for("the member hears Buoy is on", Duration::from_secs(30), &[&coord, &m], || http(dash, "GET", "/api/here", None).1["buoy"] == true);
+    let at = |w: &str| http(dash, "GET", "/api/here", None).1["where"] == w;
+
+    // Away for long enough that the old retries would have backed off to their longest (30 s);
+    // then it still tries home at least every 10 s.
+    net.leave();
+    wait_for("m notices it is away", Duration::from_secs(90), &[&coord, &m], || at("away"));
+    // The device list says it is using the swarm over Buoy (not just "away"), once it has used it.
+    let _ = http(dash, "GET", "/api/me", None);
+    let buoy_of_m = || http(portal, "GET", "/api/roster", None).1["nodes"].as_array().and_then(|ns| ns.iter().find(|n| n["id"] == "m").map(|n| n["buoy"].clone()));
+    wait_for("the roster shows m on Buoy", Duration::from_secs(30), &[&coord, &m], || buoy_of_m() == Some(json!("direct")));
+    std::thread::sleep(Duration::from_secs(45));
+    let before = net.knocks.load(std::sync::atomic::Ordering::SeqCst);
+    std::thread::sleep(Duration::from_secs(35));
+    let knocks = net.knocks.load(std::sync::atomic::Ordering::SeqCst) - before;
+    assert!(knocks >= 3, "tried home only {knocks} times in 35 s");
+    assert!(at("away"));
+
+    // Home again: noticed by itself within one retry (10 s) plus the handshake.
+    net.come_back();
+    let back = Instant::now();
+    wait_for("m notices it is home", Duration::from_secs(25), &[&coord, &m], || at("home"));
+    eprintln!("home again after {:.1} s", back.elapsed().as_secs_f64());
+
+    // Away and home again, asking at once: home within the request.
+    net.leave();
+    wait_for("m notices it is away again", Duration::from_secs(90), &[&coord, &m], || at("away"));
+    let (_, r) = http(dash, "POST", "/api/here/retry", None);
+    assert_eq!(r["where"], "away", "still away: {r}");
+    assert!(r["message"].as_str().unwrap_or_default().contains("still using Buoy"), "{r}");
+    net.come_back();
+    let (_, r) = http(dash, "POST", "/api/here/retry", None);
+    assert_eq!(r["where"], "home", "{r}");
+    drop(m);
+    drop(coord);
+    let _ = std::fs::remove_dir_all(&dir);
+}

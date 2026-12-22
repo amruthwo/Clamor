@@ -55,7 +55,7 @@ pub async fn serve(bind: &str, target: Shared, private: crate::private::Shared) 
         .route("/api/extract", post(crate::extract::handler).layer(axum::extract::DefaultBodyLimit::max(crate::extract::MAX_FILE + (1 << 20))))
         .with_state(private)
         .layer(axum::Extension(target.clone()));
-    let here = axum::Router::new().route("/api/here", get(here)).route("/api/here/check", post(check_away)).with_state(target.clone());
+    let here = axum::Router::new().route("/api/here", get(here)).route("/api/here/check", post(check_away)).route("/api/here/retry", post(retry_home)).with_state(target.clone());
     let app = axum::Router::new().fallback(forward).with_state(target).merge(local).merge(here);
     tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
@@ -64,6 +64,28 @@ pub async fn serve(bind: &str, target: Shared, private: crate::private::Shared) 
     });
     Ok(true)
 }
+
+/// POST /api/here/retry: try the home network now instead of at the next retry, and say within a
+/// few seconds whether this device is back home.
+async fn retry_home(State(target): State<Shared>) -> axum::Json<serde_json::Value> {
+    let home = || target.read().unwrap().as_ref().map(|t| t.home);
+    if home() == Some(true) {
+        return axum::Json(serde_json::json!({ "where": "home" }));
+    }
+    crate::member::network_changed();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(RETRY_WAIT_SECS);
+    while std::time::Instant::now() < until {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        if home() == Some(true) {
+            return axum::Json(serde_json::json!({ "where": "home" }));
+        }
+    }
+    axum::Json(serde_json::json!({ "where": "away", "message": "Home network not found: still using Buoy. Clamor keeps looking every few seconds." }))
+}
+
+/// How long "Try home network now" waits for the coordinator: a connection attempt (3 s), the
+/// encrypted handshake and the welcome, with room to spare.
+const RETRY_WAIT_SECS: u64 = 12;
 
 /// GET /api/here (answered on this device): at home, away (over Buoy, and how), or cut off.
 async fn here(State(target): State<Shared>) -> axum::Json<serde_json::Value> {

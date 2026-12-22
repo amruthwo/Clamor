@@ -93,6 +93,7 @@ pub async fn serve(bind: String, tls_bind: String, shared: Shared) -> anyhow::Re
         .route("/api/chats/{id}/stop", post(stop_chat))
         .route("/api/chats/{id}/topic", post(new_topic))
         .route("/api/chats/{id}/model", post(set_chat_model))
+        .route("/api/chats/{id}/title", post(rename_chat))
         .route("/api/docsearch/read", post(read_document))
         .route("/api/pictures", post(upload_picture).layer(axum::extract::DefaultBodyLimit::max(crate::pictures::MAX_BYTES + (1 << 20))))
         .route("/api/pictures/{id}", get(get_picture))
@@ -1786,6 +1787,17 @@ async fn read_document(State(shared): State<Shared>, Json(req): Json<Value>) -> 
 
 /// Choose the model a conversation talks to (`{"model": "Qwen3-4B..."}`, or null for the default):
 /// anyone who can open it. It is also this person's choice for new chats.
+/// `{"title": "Dune books"}`: rename one of your own chats (the group keeps its name).
+async fn rename_chat(State(shared): State<Shared>, Extension(caller): Extension<Caller>, Path(id): Path<String>, Json(req): Json<Value>) -> ApiResult {
+    let mut sw = shared.lock().unwrap();
+    let c = open_chat(&sw, &id, &caller)?;
+    if c.owner.is_none() {
+        return Err((StatusCode::BAD_REQUEST, "the group chat keeps its name".into()));
+    }
+    let title = sw.chats.rename(&id, req["title"].as_str().unwrap_or("")).ok_or((StatusCode::BAD_REQUEST, "give it a name".to_string()))?;
+    Ok(Json(json!({ "ok": true, "title": title })))
+}
+
 async fn set_chat_model(State(shared): State<Shared>, Extension(caller): Extension<Caller>, Path(id): Path<String>, Json(req): Json<Value>) -> ApiResult {
     let mut sw = shared.lock().unwrap();
     open_chat(&sw, &id, &caller)?;

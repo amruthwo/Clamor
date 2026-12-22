@@ -63,6 +63,11 @@ pub struct ToolUse {
     pub outcome: String,
 }
 
+/// A new personal chat's name, until its first question names it.
+pub const NEW_TITLE: &str = "New chat";
+/// Longest name a chat can be given.
+pub const MAX_TITLE: usize = 80;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Conversation {
     pub id: String,
@@ -87,6 +92,19 @@ const KEEP: usize = 500;
 
 impl Chats {
     /// Choose the model a conversation talks to (None: the asker's last, else the first).
+    /// Rename a personal chat (not the group). Returns the name it got, or None if there is no
+    /// such chat or the name is empty.
+    pub fn rename(&mut self, id: &str, title: &str) -> Option<String> {
+        let t: String = title.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).take(MAX_TITLE).collect();
+        let c = self.convs.get_mut(id).filter(|c| c.owner.is_some())?;
+        if t.is_empty() {
+            return None;
+        }
+        c.title = t.clone();
+        self.save(id);
+        Some(t)
+    }
+
     pub fn set_model(&mut self, id: &str, model: Option<String>) -> bool {
         let Some(c) = self.convs.get_mut(id) else { return false };
         c.model = model;
@@ -132,15 +150,15 @@ impl Chats {
 
     pub fn create(&mut self, person: &str, now: u64) -> String {
         let id = hex::encode(crate::auth::random_bytes::<8>());
-        self.convs.insert(id.clone(), Conversation { id: id.clone(), title: "New chat".into(), owner: Some(person.into()), messages: Vec::new(), updated: now , model: None });
+        self.convs.insert(id.clone(), Conversation { id: id.clone(), title: NEW_TITLE.into(), owner: Some(person.into()), messages: Vec::new(), updated: now , model: None });
         self.save(&id);
         id
     }
 
     pub fn append(&mut self, id: &str, msg: ChatMsg) {
         let Some(c) = self.convs.get_mut(id) else { return };
-        // A personal chat is named after its first question.
-        if c.owner.is_some() && c.messages.is_empty() && msg.role == "user" {
+        // A personal chat is named after its first question (unless it was renamed already).
+        if c.owner.is_some() && c.messages.is_empty() && msg.role == "user" && c.title == NEW_TITLE {
             // Documents in the message ("--- file: NAME ---" ... ) do not make a title: the
             // question does, or else the first file's name.
             let question = msg.content.split("\n\n--- file: ").next().unwrap_or("").trim();
@@ -388,5 +406,19 @@ mod tests {
         g.owner = Some("bea".into());
         assert_eq!(model_messages(&g)[0].content, "hi");
         assert_eq!(tidy_reply(&g, "Bea: hi"), "Bea: hi", "personal chats are left alone");
+    }
+
+    #[test]
+    fn a_renamed_chat_keeps_its_name() {
+        let dir = std::env::temp_dir().join(format!("clamor-chats-rename-{}", std::process::id()));
+        let mut c = Chats::load(&dir, "s");
+        let id = c.create("bea", 1);
+        assert_eq!(c.rename(&id, "  Dune   books \n").as_deref(), Some("Dune books"));
+        c.append(&id, ChatMsg { role: "user".into(), content: "What about the books after Chapterhouse?".into(), at: 2, ..Default::default() });
+        assert_eq!(c.list("bea")[0]["title"], "Dune books", "the first question must not undo a rename");
+        assert!(c.rename(&id, "   ").is_none(), "no empty names");
+        assert!(c.rename(GROUP, "Ours").is_none(), "the group keeps its name");
+        assert_eq!(c.rename(&id, &"x".repeat(200)).unwrap().chars().count(), MAX_TITLE);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

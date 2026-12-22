@@ -53,6 +53,7 @@ pub async fn serve(bind: &str, target: Shared, private: crate::private::Shared) 
         .route("/api/private/chats/{id}", get(private_get).delete(private_delete))
         .route("/api/private/chats/{id}/messages", post(private_send))
         .route("/api/private/chats/{id}/stop", post(private_stop))
+        .route("/api/private/chats/{id}/title", post(private_rename))
         // Documents are read here too, on this device: a file attached in the app never leaves it.
         .route("/api/extract", post(crate::extract::handler).layer(axum::extract::DefaultBodyLimit::max(crate::extract::MAX_FILE + (1 << 20))))
         .with_state(private)
@@ -416,6 +417,15 @@ async fn private_delete(State(p): P, axum::extract::Path(id): axum::extract::Pat
     p.chats.as_mut().unwrap().delete(&id);
     crate::sync::nudge();
     Ok(axum::Json(serde_json::json!({ "ok": true })))
+}
+
+/// Rename a private chat (it goes to the person's linked devices like any change).
+async fn private_rename(State(p): P, axum::extract::Path(id): axum::extract::Path<String>, axum::Json(req): axum::Json<serde_json::Value>) -> Result<axum::Json<serde_json::Value>, ApiError> {
+    let mut p = p.lock().unwrap();
+    open(&p, &id)?;
+    let title = p.chats.as_mut().unwrap().rename(&id, req["title"].as_str().unwrap_or("")).ok_or((StatusCode::BAD_REQUEST, "give it a name".to_string()))?;
+    crate::sync::nudge();
+    Ok(axum::Json(serde_json::json!({ "ok": true, "title": title })))
 }
 
 #[derive(serde::Deserialize)]

@@ -533,7 +533,7 @@ pre.log { margin:0; padding:12px 14px; border-radius:12px; background:var(--surf
         <div><div class="section-title">People</div><div class="list" id="coord-people"></div></div>
         <div><div class="section-title">Devices</div><div class="list" id="coord-devices"></div></div>
         <div><div class="section-title">Tools (MCP)</div><div class="list" id="coord-tools"></div></div>
-        <div id="buoy-wrap"><div class="section-title">Away from home</div><div class="list" id="coord-buoy"></div></div>
+        <div id="buoy-wrap"><div class="section-title">Buoy · away from home</div><div class="list" id="coord-buoy"></div></div>
         <div><div class="section-title">Swarm</div><div class="list">
           <div class="item"><svg class="i lead-icon"><use href="#i-badge"/></svg><div class="text"><span class="h" id="coord-name"></span><span class="s">The swarm's name</span></div></div>
           <div class="item" style="opacity:.55"><svg class="i lead-icon"><use href="#i-move_up"/></svg><div class="text"><span class="h">Move coordinator to…</span><span class="s">Coming later</span></div></div>
@@ -1285,13 +1285,13 @@ async function renderBuoy(force) {
     : st.state === 'on' ? `On. Your devices can use the swarm from anywhere${set.relay.kind === 'none' ? ' they can connect to directly' : ''}.`
     : st.state === 'failed' ? 'Not working: ' + (st.message || 'unknown error') : 'Starting…';
   const away = buoy.devices.filter(d => d.away);
-  box.innerHTML = `<label class="item ${owner ? 'st' : ''}">${ic('public', 'lead-icon')}<div class="text"><span class="h">Use the swarm away from home</span><span class="s">${esc(state)}</span></div><span class="switch"><input type="checkbox" ${set.on ? 'checked' : ''} ${owner ? '' : 'disabled title="Only the swarm\'s owner"'} onchange="setBuoy(this.checked)"></span></label>`
+  box.innerHTML = `<label class="item ${owner ? 'st' : ''}">${ic('public', 'lead-icon')}<div class="text"><span class="h">Buoy: use the swarm away from home</span><span class="s">${esc(state)}</span></div><span class="switch"><input type="checkbox" ${set.on ? 'checked' : ''} ${owner ? '' : 'disabled title="Only the swarm\'s owner"'} onchange="setBuoy(this.checked)"></span></label>`
     + (set.on ? `<button class="item st" onclick="relaySheet()">${ic('swap_horiz', 'lead-icon')}<div class="text"><span class="h">${esc(relayName(set.relay))}</span><span class="s">${set.relay.kind === 'none' ? 'Works only where devices can reach home directly' : 'Used only when devices can\'t connect directly. It can\'t read anything'}</span></div>${ic('chevron_right', 'trail')}</button>`
       + buoy.devices.map(d => `<label class="item ${me.role !== 'member' ? 'st' : ''}">${ic(nodes[d.name] ? devIcon(nodes[d.name]) : 'computer', 'lead-icon')}<div class="text"><span class="h">${esc(d.name)}${d.person ? ' <span class="muted">· ' + esc(d.person) + '</span>' : ''}</span><span class="s">${d.away ? `Away from home now · ${d.away.path === 'relayed' ? 'through the relay' : 'directly'}` : d.allowed ? 'Allowed away from home' : 'Only at home'}</span></div><span class="switch"><input type="checkbox" ${d.allowed ? 'checked' : ''} ${me.role !== 'member' ? '' : 'disabled'} onchange='setBuoyDevice(${js(d.key)}, this.checked)'></span></label>`).join('') : '')
     + `<div class="item"><div class="text"><span class="s">${away.length ? plural(away.length, 'device') + ' connected from away. ' : ''}Only devices that joined at home can connect, and everything they send is encrypted end to end. <a href="https://github.com/amruthwo/Clamor/blob/main/docs/away-from-home.md" target="_blank" rel="noopener">How it works</a></span></div></div>`;
 }
 window.setBuoy = async on => {
-  try { await api('/api/buoy', 'POST', { on }); snack(on ? 'Switching on away-from-home use…' : 'Away-from-home use is off'); } catch (e) { snack(String(e.message || e)); }
+  try { await api('/api/buoy', 'POST', { on }); snack(on ? 'Switching Buoy on…' : 'Buoy is off'); } catch (e) { snack(String(e.message || e)); }
   await renderBuoy(true);
   if (on) setTimeout(() => renderBuoy(true), 4000);
 };
@@ -1301,7 +1301,7 @@ window.setBuoyDevice = async (key, allowed) => {
 };
 window.relaySheet = () => {
   const r = buoy.settings.relay, owner = me.role === 'owner';
-  overlay(`<h2>Relay</h2><div class="body">
+  overlay(`<h2>Buoy relay</h2><div class="body">
     <div class="body-s muted">Your devices first try to connect straight to home. When a network doesn't allow that (often mobile data), a relay passes their encrypted traffic along. It can't read your chats, but it sees which devices connect, when, how much they send, and their internet addresses.</div>
     <div class="seg" id="rl-kind"><button type="button" class="st" data-v="public" aria-pressed="${r.kind === 'public'}">Public</button><button type="button" class="st" data-v="own" aria-pressed="${r.kind === 'own'}">Your own</button><button type="button" class="st" data-v="none" aria-pressed="${r.kind === 'none'}">None</button></div>
     <div class="body-s muted" id="rl-help"></div>
@@ -2124,7 +2124,7 @@ function renderBanners() {
   const put = (el, h) => { if (el && el.dataset.h !== h) { el.innerHTML = h; el.dataset.h = h; } };
   // On every tab: the QR code to sign in another device is on Settings and Coord. too.
   // Away from home (Buoy): a quiet note, not a warning.
-  const away = whereAmI?.where === 'away' ? `<div class="banner" style="margin:8px 0">${ic('public')}<div class="text"><b>Away from home</b> · connected ${whereAmI.path === 'relayed' ? 'through the relay' : whereAmI.path === 'direct' ? 'directly' : 'when needed'}. Private chats work again once you're home.</div></div>` : '';
+  const away = whereAmI?.where === 'away' ? `<div class="banner" style="margin:8px 0">${ic('public')}<div class="text"><b>Away from home</b> · Buoy connected ${whereAmI.path === 'relayed' ? 'through the relay' : whereAmI.path === 'direct' ? 'directly' : 'when needed'}. Private chats work again once you're home.</div></div>` : '';
   put($('banners-chat'), away + html); put($('banners-swarm'), away + html + handoverBanners());
   put($('banners-coord'), html + handoverBanners()); put($('banners-models'), html); put($('banners-settings'), html);
   $('coord-dot').hidden = !joins.length;

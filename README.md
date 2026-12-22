@@ -107,7 +107,7 @@ that drops off can rejoin later without benchmarking again.
 | **Tools and apps** | Tool calls for every family Clamor runs (online lookup, MCP servers); OpenAI-compatible API with chat, tools, pictures and embeddings |
 | **Apps** | Desktop app (Linux: Flatpak, .deb, .rpm, AppImage; macOS; Windows) and an Android app, the same Material 3 design on every screen size; they update themselves when you agree |
 | **Security** | Encrypted connections between devices, device keys, people with roles, sign-in for browsers |
-| **Away from home** | Use the swarm from anywhere in the app (off until the owner switches it on): direct connections through home routers, an encrypted relay when needed ([how](docs/away-from-home.md)) |
+| **Away from home** | Buoy: use the swarm from anywhere in the app (off until the owner switches it on): direct connections through home routers, an encrypted relay when needed ([how](docs/away-from-home.md)) |
 | **Command line** | `clamor-node` for servers and scripts (Linux, macOS, Windows, Android in Termux), updates itself (signed) |
 
 CI runs the tests on Linux (x86_64 and arm64), Windows and macOS, and builds every installer and the Android app.

@@ -9,7 +9,7 @@
 - [Embedding models and long documents](embeddings.md): search vectors for apps
   (`/v1/embeddings`), and how chats answer questions about documents too long to read whole.
 - [Faster replies with a draft model](speculative-decoding.md): speculative decoding, when it helps and how to turn it off.
-- [Away from home](away-from-home.md): using the swarm from anywhere; relays, what they
+- [Buoy: away from home](away-from-home.md): using the swarm from anywhere; relays, what they
   see, and which devices may.
 - [Device settings](device-settings.md): how much of each device Clamor may use, pausing,
   battery, priority, and where settings are kept.

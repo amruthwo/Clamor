@@ -162,7 +162,7 @@ pub async fn join(mut addr: String, creds: Credentials, id: Option<String>, mut 
     // has it on), without waiting to reach the coordinator on the local network.
     if let Some(t) = remembered_target(&creds, &addr) {
         if t.away.is_some() {
-            println!("the swarm's dashboard on this device also works away from home");
+            println!("the swarm's dashboard on this device also works away from home (Buoy)");
         }
         *dash.write().unwrap() = Some(t);
     }
@@ -603,7 +603,7 @@ async fn session(addr: &str, creds: &Credentials, allowed: &share::AllowedKeys, 
                             if let Some(t) = dash.write().unwrap().as_mut() {
                                 t.away = away_from(&key, &p.coordinator_key, hint.clone());
                             }
-                            println!("{}", if hint.is_some() { "this device can use the swarm away from home" } else { "using the swarm away from home is off" });
+                            println!("{}", if hint.is_some() { "this device can use the swarm away from home (Buoy)" } else { "Buoy (away from home) is off" });
                             p.buoy = hint;
                             let _ = p.save(&creds.config_dir);
                         }

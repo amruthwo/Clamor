@@ -106,7 +106,7 @@ async fn forward(State(target): State<Shared>, req: Request) -> Response {
     };
     match result {
         Ok(r) => r,
-        Err(e) if t.away.is_none() && !t.home => (StatusCode::BAD_GATEWAY, format!("cannot reach the swarm: this device is away from home, and the swarm's owner has not switched on using it away from home ({e:#})")).into_response(),
+        Err(e) if t.away.is_none() && !t.home => (StatusCode::BAD_GATEWAY, format!("cannot reach the swarm: this device is away from home, and the swarm's owner has not switched Buoy on ({e:#})")).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, format!("cannot reach the coordinator's dashboard: {e:#}")).into_response(),
     }
 }

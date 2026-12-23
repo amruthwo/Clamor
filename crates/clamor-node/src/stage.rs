@@ -310,7 +310,7 @@ pub async fn start(cfg: &EngineConfig, a: &Assignment, progress: impl FnMut(u64,
 
     // Test hook: listen somewhere else, so the previous stage cannot reach this one (a firewall).
     let port = a.listen_port + std::env::var("CLAMOR_TEST_LISTEN_OFFSET").ok().and_then(|v| v.parse::<u16>().ok()).unwrap_or(0);
-    let listener = TcpListener::bind(("0.0.0.0", port)).await.with_context(|| format!("binding data port {port}"))?;
+    let listener = bind_data_port(port).await?;
     let downstream = if a.stage_count == 1 {
         None
     } else {
@@ -409,6 +409,23 @@ pub struct ComputeThread {
     jobs: std::sync::mpsc::Sender<Job>,
     /// Test hook (CLAMOR_TEST_SLOW_MS_PER_LAYER): a slow device, this long per word.
     slow: Option<Duration>,
+}
+
+/// Listen on a stage's data port. A stage of this device's that just stopped (the model was
+/// started again, say by Molt or after a failure) may still hold the port for a moment: wait for
+/// it rather than failing the new start.
+pub async fn bind_data_port(port: u16) -> Result<TcpListener> {
+    let mut tries = 0;
+    loop {
+        match TcpListener::bind(("0.0.0.0", port)).await {
+            Ok(l) => return Ok(l),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tries < 40 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(e) => return Err(anyhow::Error::new(e).context(format!("binding data port {port}"))),
+        }
+    }
 }
 
 /// A stage's compute threads: what the coordinator asked for (Molt), never more than the owner's
@@ -594,7 +611,7 @@ pub async fn start_part(cfg: &EngineConfig, exec: &ComputeThread, r: RingPart) -
     use clamor_transport::tls::parse_fingerprint;
     let id = cfg.tls.clone().ok_or_else(|| anyhow!("no TLS certificate"))?;
     let tls = clamor_transport::link::LinkTls { identity: id, upstream: parse_fingerprint(&r.upstream_tls)?, downstream: parse_fingerprint(&r.downstream_tls)? };
-    let listener = TcpListener::bind(("0.0.0.0", r.listen_port)).await.with_context(|| format!("binding data port {}", r.listen_port))?;
+    let listener = bind_data_port(r.listen_port).await?;
     let downstream = lookup_host(&r.downstream).await?.next().ok_or_else(|| anyhow!("cannot resolve {}", r.downstream))?;
     let cfg = StageConfig {
         stage_index: r.stage_index,
@@ -663,4 +680,22 @@ fn link_tls(cfg: &EngineConfig, a: &Assignment) -> Result<Option<std::sync::Arc<
     };
     use clamor_transport::tls::parse_fingerprint;
     Ok(Some(std::sync::Arc::new(clamor_transport::link::LinkTls { identity: id.clone(), upstream: parse_fingerprint(up)?, downstream: parse_fingerprint(down)? })))
+}
+
+#[cfg(test)]
+mod port_tests {
+    /// A stage that just stopped may hold its data port a moment longer: the next stage on that
+    /// port waits for it (a restart failed with "Address already in use" on CI before).
+    #[tokio::test]
+    async fn a_data_port_still_held_by_a_stopping_stage_is_waited_for() {
+        let old = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let port = old.local_addr().unwrap().port();
+        let freed = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            drop(old);
+        });
+        let l = super::bind_data_port(port).await.expect("bound once the old stage let go");
+        assert_eq!(l.local_addr().unwrap().port(), port);
+        freed.join().unwrap();
+    }
 }

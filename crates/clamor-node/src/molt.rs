@@ -444,10 +444,13 @@ async fn tune(shared: &Shared, model: &str) -> Result<String> {
     };
     set_doing(shared, format!("Measuring {}…", crate::models::display_name(model)));
     let mut best = measure(shared, epoch).await?;
-    report.speed = Some(best.speed);
     // The reference: the starting layout's replies, and its own predictions of their words.
     let reference = best.texts.clone();
     let base_checks = check(shared, epoch, &reference).await?;
+    // Its speed measured again, now warm: every try is measured after its own check, and a
+    // freshly started model is slower at first (that once made a try look faster than it was).
+    best.speed = measure(shared, epoch).await?.speed;
+    report.speed = Some(best.speed);
     let mut current = Learned::of(shared.lock().unwrap().pipelines.iter().find(|p| p.epoch == epoch).unwrap());
     let started_as = current.clone();
     let mut tried: BTreeSet<String> = BTreeSet::new();

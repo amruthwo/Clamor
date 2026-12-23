@@ -253,9 +253,16 @@ impl Away {
         let mut s = self.open().await?;
         let auth = crate::auth::sign_share_request(&self.key, &format!("{method} {path}"));
         let head = format!("{method} {path} HTTP/1.0\r\nHost: clamor\r\n{}: {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", crate::auth::SHARE_AUTH_HEADER, body.len());
-        s.write_all(head.as_bytes()).await?;
-        s.write_all(body.as_bytes()).await?;
-        s.flush().await?;
+        // A refusal can arrive while the request is still being written: explain that too.
+        let sent: std::io::Result<()> = async {
+            s.write_all(head.as_bytes()).await?;
+            s.write_all(body.as_bytes()).await?;
+            s.flush().await
+        }
+        .await;
+        if let Err(e) = sent {
+            return Err(self.explain(e.into()).await);
+        }
         let mut raw = Vec::new();
         match tokio::time::timeout(Duration::from_secs(120), s.read_to_end(&mut raw)).await {
             Ok(Ok(_)) => {}

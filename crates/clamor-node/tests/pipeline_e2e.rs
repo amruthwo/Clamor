@@ -2922,7 +2922,7 @@ fn private_chats_follow_a_person_to_their_linked_devices() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Molt: with one device slow (a test hook makes b's layers take 30 ms each per word), Molt moves
+/// Molt: with one device slow (a test hook makes b's layers take 100 ms each per word), Molt moves
 /// a layer off b, keeps it only because it is faster AND writes the same words, logs it in plain
 /// words; Undo puts the model back as it was. Answers match numpy's greedy all along.
 #[test]
@@ -2939,7 +2939,7 @@ fn molt_moves_layers_off_a_slow_device_and_undo_puts_them_back() {
     let coord = spawn_env(&dir, "coordinator", &["coordinator", "--passphrase", "tiny-test-words", "--id", "coord", "--bind", &ctrl_s, "--portal", &portal_s, "--models", &models, "--data-port", &data_s, "--quick-bench", "--no-update-check", "--config-dir", &cfg_dir(&dir, "coordinator"), "--participation", "full", "--allow-battery", "--priority", "normal"], molt_env);
     wait_for("the portal", Duration::from_secs(120), &[&coord], || TcpStream::connect(("127.0.0.1", portal)).is_ok());
     let a = spawn(&dir, "member-a", &["join", &ctrl_s, "--passphrase", "tiny-test-words", "--id", "a", "--models", &models, "--no-update-check", "--config-dir", &cfg_dir(&dir, "member-a"), "--participation", "full", "--allow-battery", "--priority", "normal"]);
-    let b = spawn_env(&dir, "member-b", &["join", &ctrl_s, "--passphrase", "tiny-test-words", "--id", "b", "--models", &models, "--no-update-check", "--config-dir", &cfg_dir(&dir, "member-b"), "--participation", "full", "--allow-battery", "--priority", "normal"], &[("CLAMOR_TEST_SLOW_MS_PER_LAYER", "30")]);
+    let b = spawn_env(&dir, "member-b", &["join", &ctrl_s, "--passphrase", "tiny-test-words", "--id", "b", "--models", &models, "--no-update-check", "--config-dir", &cfg_dir(&dir, "member-b"), "--participation", "full", "--allow-battery", "--priority", "normal"], &[("CLAMOR_TEST_SLOW_MS_PER_LAYER", "100")]);
     let all = [&coord, &a, &b];
     wait_for("members to finish the muster", Duration::from_secs(120), &all, || {
         let (_, r) = http(portal, "GET", "/api/roster", None);

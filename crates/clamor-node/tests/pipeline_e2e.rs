@@ -2987,7 +2987,10 @@ fn molt_moves_layers_off_a_slow_device_and_undo_puts_them_back() {
     assert_eq!(tries[0]["outcome"], "kept", "{molt}");
     wait_ready("the tuned pipeline");
     let tuned = layout();
-    assert_eq!(tuned[0], ("a".to_string(), 0, 3), "a layer moved off the slow device: {tuned:?}");
+    // Molt may keep more changes after the first (another layer that measured faster), so only
+    // the point of the test is checked: the slow device b ends with fewer layers than its 2.
+    let on_b = tuned.iter().filter(|(n, _, _)| n == "b").map(|(_, s, e)| e - s).sum::<u64>();
+    assert!(on_b < 2, "a layer moved off the slow device: {tuned:?}");
     assert_eq!(http(portal, "GET", "/api/pipeline", None).1["pipeline"]["tuned"], true, "the model shows it was tuned");
     assert_eq!(answer(), greedy, "a tuned model writes the same words");
 
